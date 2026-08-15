@@ -1,0 +1,118 @@
+# matrix-stream
+
+Drive the Adafruit Matrix Portal M4 (64×32 HUB75 matrix) from
+[Chromatik](https://chromatik.co) — or anything that speaks OPC — over **USB
+serial** instead of WiFi.
+
+```
+Chromatik ──OPC/TCP (localhost:7890)──▶ bridge.py ──USB CDC serial──▶ MatrixPortal M4
+ (any OPC sender)                       (Mac, uv)    4 KB RGB565/frame   (CircuitPython 9.2.8)
+```
+
+## Why this exists
+
+Two hard constraints killed the obvious "Chromatik → ArtNet → WiFi" path:
+
+1. **The board can't take network video.** The M4 talks to its ESP32 WiFi
+   co-processor over SPI via `adafruit_esp32spi`. Sustained UDP floods wedge
+   the NINA firmware (documented upstream, e.g. ESP32SPI issue #135); past
+   experiments in `../chromatik/` topped out at ~10 Hz polling before
+   timeouts. Chromatik's 40+ fps multi-universe ArtNet crashed it instantly.
+2. **Chromatik's free license caps network output at 1,000 pixels.** The
+   matrix is 2,048. The fixture therefore defaults to **32×16 = 512 px** and
+   the bridge upscales 2×. A Lite license ($99, 5,000 px) unlocks native
+   64×32: set `columns=64`, `rows=32` in the fixture inspector — nothing else
+   changes.
+
+USB serial has none of these problems: flow-controlled, no ESP32 involvement,
+and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
+
+## Components
+
+| Path | Runs on | Purpose |
+|---|---|---|
+| `device/boot.py` | MatrixPortal | Enables the `usb_cdc` **data** channel (2nd serial port). Runs only on hard reset. |
+| `device/code.py` | MatrixPortal | Frame receiver: framed RGB565 → `memoryview(RGBMatrix)` blit → `refresh()`. Zero per-pixel Python. |
+| `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → serial writer. Self-contained `uv` script (pyserial, numpy). |
+| `run-bridge.sh` | Mac | Launcher: pre-flight checks + auto-restart on device unplug. |
+| `fixtures/MatrixPortal.lxf` | Chromatik | Parameterized grid fixture (installed to `~/Chromatik/Fixtures/`). |
+| `chromatik/MatrixPortal.lxp` | Chromatik | Ready-to-open project: fixture added, output pre-enabled (copy in `~/Chromatik/Projects/`). |
+
+## Quick start
+
+1. Plug in the display (mounts as CIRCUITPY; `code.py`/`boot.py` already deployed).
+2. ```sh
+   ./run-bridge.sh
+   ```
+3. In Chromatik: **File → Open Project → `MatrixPortal.lxp`**, play any pattern.
+
+No Chromatik? Standalone test:
+
+```sh
+./run-bridge.sh --test plasma --fps 30     # also: --test sweep
+```
+
+Useful flags (pass through the launcher): `--port /dev/cu.usbmodemXXX` if
+auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
+
+## Wire protocol (bridge → device)
+
+```
+0xA5 0x5A <len_lo> <len_hi> <payload>
+```
+
+Payload: `4096` bytes = 64×32 pixels, RGB565 **little-endian**, row-major,
+top-left first — exactly the native `rgbmatrix.RGBMatrix` framebuffer layout,
+so the device does a single C-level copy per frame. The device resyncs on the
+magic bytes after any stream corruption and skips frames with unexpected
+lengths.
+
+OPC input accepted by the bridge (`SET_PIXEL_COLORS`, command 0, any channel):
+
+| Pixels | Interpreted as | Action |
+|---|---|---|
+| 2048 | 64×32 | native |
+| 512 | 32×16 | 2× upscale (free-license default) |
+| 128 | 16×8 | 4× upscale |
+
+Other sizes are dropped and reported in the bridge stats line.
+
+## Performance (measured 2026-08-15)
+
+- Device blit + refresh sustains **50 fps** (USB CDC ~205 KB/s) with zero drops.
+- At the 30 fps fixture cap: bridge in=out ≈ 27–30 fps, device matches, 0 drops.
+- Reader/writer decoupling: if a sender outruns the device, the bridge drops
+  to the latest frame (realtime semantics) — senders are never back-pressured,
+  the board can never be flooded.
+
+## Device maintenance
+
+- **Update `code.py`**: copy to `/Volumes/CIRCUITPY/` and `sync`; CircuitPython
+  auto-reloads. No reset needed.
+- **Update `boot.py`**: requires a hard reset to take effect. `sync`, then
+  **eject the volume** (`diskutil unmount /Volumes/CIRCUITPY`), then press
+  RESET (or run `microcontroller.reset()` from the REPL).
+- **Serial console** (logs, `rx N fps` reports): first CDC port at 115200,
+  e.g. `screen /dev/cu.usbmodem101 115200`. The data channel enumerates as the
+  second port (`…103`).
+- **Restore the original weather display** (full pre-project snapshot,
+  checksum-verified):
+  ```sh
+  rsync -rt --exclude='.fseventsd' --exclude='.Trashes' \
+      ../backups/CIRCUITPY-20260815/ /Volumes/CIRCUITPY/
+  ```
+
+## Troubleshooting
+
+- **Only one `usbmodem` port** → `boot.py` hasn't run: press RESET once
+  (eject first if you just copied files).
+- **`[opc] client connected` never appears** → check Chromatik's log
+  (`~/Chromatik/Logs/`). `Network output is disabled due to license
+  restrictions` means the loaded model exceeds 1,000 points — use the provided
+  project/fixture at 32×16, or buy Lite for 64×32.
+- **`address already in use`** → another bridge instance is holding :7890.
+- **Panel frozen** → last received frame persists by design; check bridge
+  stats for `in 0.0 fps` (sender stopped) vs serial errors (launcher restarts
+  automatically).
+- **Colors/orientation wrong** → fixture wiring is row-major top-left;
+  `byteOrder` in the `.lxf` is `rgb`. Adjust there, not on the device.
