@@ -12,3 +12,8 @@ __pycache__/
 # Secrets: WiFi credentials + OpenWeather API key.
 # Kept on disk (needed for device restore), never committed.
 settings.toml
+
+# Standalone git repos, tracked by their own .git (not this repo).
+# Adafruit_CircuitPython_MatrixPortal is a clone of upstream.
+/Adafruit_CircuitPython_MatrixPortal/
+/chromatik/
