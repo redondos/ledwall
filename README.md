@@ -81,6 +81,21 @@ periodic (text-over-sweep: 6s = three 2s bar sweeps per text cycle) at
 Non-periodic patterns (fire, plasma backgrounds) render `--seconds` worth
 with a visible seam at the wrap.
 
+### Power (read this before unplugging)
+
+The board has **no battery**: unplugging = off, screen dark. The GIF lives
+on flash and resumes automatically ~2 s after power returns — from *any*
+USB-C power source, Mac not required.
+
+Power budget matters: the MatrixPortal drives the panel straight from USB
+VBUS, and a 64×32 panel can draw well over 1.5 A on bright frames. Use a
+**5 V / 2 A+ wall adapter** and a real cable. Weak sources brown the board
+out during panel inrush, which drops CircuitPython into safe mode
+(user code stops, panel stays dark, onboard NeoPixel blinks **yellow**).
+Some power banks also sleep on "low" loads. The Mac's USB-C port is a
+known-good supply.
+
+
 ## Wire protocol (bridge → device)
 
 ```
@@ -146,3 +161,8 @@ Other sizes are dropped and reported in the bridge stats line.
   automatically).
 - **Colors/orientation wrong** → fixture wiring is row-major top-left;
   `byteOrder` in the `.lxf` is `rgb`. Adjust there, not on the device.
+- **Panel dark on wall power** → no battery: it must stay plugged into 5 V.
+  If it *is* powered and dark, check the onboard NeoPixel: blinking yellow =
+  safe mode from a brown-out during panel inrush — use a 5 V/2 A+ adapter and
+  a data-rated cable, then press RESET. Steady/off LED with a dark panel:
+  reconnect to the Mac and read the serial console.
