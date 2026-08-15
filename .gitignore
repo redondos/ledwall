@@ -1,0 +1,14 @@
+# macOS metadata
+.DS_Store
+._*
+__MACOSX/
+.fseventsd/
+
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Secrets: WiFi credentials + OpenWeather API key.
+# Kept on disk (needed for device restore), never committed.
+settings.toml
