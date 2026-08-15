@@ -1,0 +1,46 @@
+{
+  "label": "MatrixPortal",
+  "tags": [ "matrix", "grid" ],
+
+  "parameters": {
+    "columns": {
+      "type": "int", "default": 32, "min": 16, "max": 64,
+      "label": "Columns", "description": "Grid width in pixels. 32 fits the free-license 1000px output cap (bridge upscales 2x); 64 is native with a Lite+ license"
+    },
+    "rows": {
+      "type": "int", "default": 16, "min": 8, "max": 32,
+      "label": "Rows", "description": "Grid height in pixels. Keep at columns/2: 16 with 32 columns, 32 with 64 columns"
+    },
+    "host": {
+      "type": "string", "default": "127.0.0.1",
+      "label": "Bridge host", "description": "Host running matrix-stream bridge.py"
+    },
+    "fps": {
+      "type": "int", "default": 30, "min": 1, "max": 60,
+      "label": "FPS", "description": "Output frame-rate cap"
+    }
+  },
+
+  "components": [
+    {
+      "type": "strip",
+      "instances": "$rows",
+      "numPoints": "$columns",
+      "spacing": 1,
+      "x": 0,
+      "y": "$rows - 1 - $instance"
+    }
+  ],
+
+  "outputs": [
+    {
+      "protocol": "opc",
+      "transport": "tcp",
+      "host": "$host",
+      "port": 7890,
+      "channel": 0,
+      "byteOrder": "rgb",
+      "fps": "$fps"
+    }
+  ]
+}
