@@ -49,7 +49,7 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 No Chromatik? Standalone test:
 
 ```sh
-./run-bridge.sh --test plasma --fps 30     # also: --test sweep
+./run-bridge.sh --test fire --fps 30       # also: plasma, sweep
 ```
 
 Useful flags (pass through the launcher): `--port /dev/cu.usbmodemXXX` if

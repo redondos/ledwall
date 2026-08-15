@@ -153,8 +153,27 @@ def opc_reader(listen: str, port: int, mailbox: LatestFrame, stats: dict):
 
 def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict):
     yy, xx = np.mgrid[0:HEIGHT, 0:WIDTH].astype(np.float32)
+    if pattern == "fire":
+        # Doom-style fire: heat propagates upward with random decay and
+        # lateral wander; palette runs black -> red -> orange -> yellow -> white.
+        rng = np.random.default_rng()
+        heat = np.zeros((HEIGHT + 1, WIDTH), dtype=np.int16)
+        stops = [0.0, 0.25, 0.55, 0.85, 1.0]
+        ramp = np.linspace(0.0, 1.0, 256)
+        palette = np.stack(
+            [
+                np.interp(ramp, stops, [0, 160, 255, 255, 255]),
+                np.interp(ramp, stops, [0, 20, 110, 210, 255]),
+                np.interp(ramp, stops, [0, 0, 10, 60, 220]),
+            ],
+            axis=1,
+        ).astype(np.uint8)
+        row_idx = np.arange(HEIGHT)[:, None]
+        col_base = np.arange(WIDTH)[None, :]
     print(f"[test] generating '{pattern}' at {fps} fps")
     t0 = time.monotonic()
+    period = 1.0 / fps
+    next_t = t0
     while True:
         t = time.monotonic() - t0
         if pattern == "sweep":
@@ -162,6 +181,13 @@ def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict):
             px = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
             px[:, col] = (255, 255, 255)
             px[:, (col - 1) % WIDTH] = (60, 60, 60)
+        elif pattern == "fire":
+            heat[HEIGHT] = rng.integers(170, 256, WIDTH)  # flickering fuel row
+            shift = rng.integers(-1, 2, (HEIGHT, WIDTH))
+            decay = rng.integers(0, 14, (HEIGHT, WIDTH), dtype=np.int16)
+            src = heat[1:][row_idx, (col_base + shift) % WIDTH]
+            np.clip(src - decay, 0, 255, out=heat[:HEIGHT])
+            px = palette[heat[:HEIGHT].astype(np.uint8)]
         else:  # plasma
             v = (
                 np.sin(xx / 7.0 + t * 2.1)
@@ -174,7 +200,12 @@ def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict):
             px = np.dstack((r, g, b))
         stats["rx"] += 1
         mailbox.put(rgb888_to_frame(px.tobytes()))
-        time.sleep(max(0.0, 1.0 / fps - (time.monotonic() - t0 - t)))
+        next_t += period
+        delay = next_t - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        else:
+            next_t = time.monotonic()  # fell behind; resynchronize, don't burst
 
 
 def main():
@@ -182,7 +213,8 @@ def main():
     ap.add_argument("--port", help="usb_cdc data serial port (auto-detect if omitted)")
     ap.add_argument("--listen", default="127.0.0.1", help="OPC bind address")
     ap.add_argument("--opc-port", type=int, default=7890, help="OPC TCP port")
-    ap.add_argument("--test", nargs="?", const="plasma", choices=["plasma", "sweep"],
+    ap.add_argument("--test", nargs="?", const="plasma",
+                    choices=["plasma", "sweep", "fire"],
                     help="generate a test animation instead of serving OPC")
     ap.add_argument("--fps", type=float, default=30.0, help="test-mode frame rate")
     args = ap.parse_args()
