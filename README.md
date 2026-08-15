@@ -50,6 +50,9 @@ No Chromatik? Standalone test:
 
 ```sh
 ./run-bridge.sh --test fire --fps 30       # also: plasma, sweep
+./run-bridge.sh --test text --text "LAST CALL" --bg sweep
+# text mode: caption blurs in -> holds -> blurs out over a moving background
+# (--bg plasma|sweep); auto-sized static if it fits, marquee if wider.
 ```
 
 Useful flags (pass through the launcher): `--port /dev/cu.usbmodemXXX` if
@@ -58,14 +61,18 @@ auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
 ## Wire protocol (bridge → device)
 
 ```
-0xA5 0x5A <len_lo> <len_hi> <payload>
+A5 5A C3 3C <len_lo> <len_hi> <~len_lo> <~len_hi> <payload>
 ```
 
-Payload: `4096` bytes = 64×32 pixels, RGB565 **little-endian**, row-major,
-top-left first — exactly the native `rgbmatrix.RGBMatrix` framebuffer layout,
-so the device does a single C-level copy per frame. The device resyncs on the
-magic bytes after any stream corruption and skips frames with unexpected
-lengths.
+The 8-byte header is self-validating (4-byte magic + length + length
+complement), so payload bytes that happen to contain the magic can never be
+mistaken for a frame boundary. Payload: `4096` bytes = 64×32 pixels, RGB565
+**little-endian**, row-major, top-left first — exactly the native
+`rgbmatrix.RGBMatrix` framebuffer layout, so the device does a single C-level
+copy per frame. After any stream interruption the device rescans for a valid
+header at C speed (`bytes.find`), costing at most one frame; the bridge also
+sends an 8 KB zero preamble on connect so a device stuck mid-frame always
+realigns. Frames with valid headers but unsupported lengths are skipped.
 
 OPC input accepted by the bridge (`SET_PIXEL_COLORS`, command 0, any channel):
 

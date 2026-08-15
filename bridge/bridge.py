@@ -4,6 +4,7 @@
 # dependencies = [
 #     "pyserial>=3.5",
 #     "numpy>=1.26",
+#     "pillow>=10.0",
 # ]
 # ///
 """Chromatik -> MatrixPortal USB bridge.
@@ -23,22 +24,31 @@ free-tier 1000-pixel output cap), 16x8 (4x upscale).
 
     ./bridge.py                      # OPC server on :7890 -> auto-detected port
     ./bridge.py --test plasma        # built-in animation, no Chromatik needed
+    ./bridge.py --test text --text "LAST CALL"   # caption blurring in/out over plasma
     ./bridge.py --port /dev/cu.usbmodemXXX --fps 30
 """
 
 import argparse
+import math
 import socket
 import sys
 import threading
 import time
 
 import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 import serial
 from serial.tools import list_ports
 
 WIDTH, HEIGHT = 64, 32
-MAGIC = b"\xa5\x5a"
+MAGIC = b"\xa5\x5a\xc3\x3c"
 FRAME_BYTES = WIDTH * HEIGHT * 2
+# Self-validating header: magic + length + length complement.
+FRAME_HEADER = (
+    MAGIC
+    + FRAME_BYTES.to_bytes(2, "little")
+    + (FRAME_BYTES ^ 0xFFFF).to_bytes(2, "little")
+)
 # OPC pixel count -> (w, h, upscale factor)
 SIZES = {2048: (64, 32, 1), 512: (32, 16, 2), 128: (16, 8, 4)}
 
@@ -151,7 +161,102 @@ def opc_reader(listen: str, port: int, mailbox: LatestFrame, stats: dict):
             print("[opc] client disconnected")
 
 
-def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict):
+def _plasma(xx, yy, t) -> np.ndarray:
+    """Classic 3-wave plasma, float32 HxWx3 in 0..255."""
+    v = (
+        np.sin(xx / 7.0 + t * 2.1)
+        + np.sin(yy / 4.0 - t * 1.7)
+        + np.sin((xx + yy) / 9.0 + t)
+    )
+    return np.dstack(
+        (
+            (np.sin(v * np.pi) + 1) * 127.5,
+            (np.sin(v * np.pi + 2.1) + 1) * 127.5,
+            (np.sin(v * np.pi + 4.2) + 1) * 127.5,
+        )
+    ).astype(np.float32)
+
+
+_FONT_CANDIDATES = (
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Tahoma Bold.ttf",
+    "/Library/Fonts/Arial Bold.ttf",
+)
+
+# Text cycle: blur in -> hold sharp -> blur out -> background only.
+TEXT_IN, TEXT_HOLD, TEXT_OUT, TEXT_GAP = 1.2, 2.5, 1.2, 1.1
+TEXT_PERIOD = TEXT_IN + TEXT_HOLD + TEXT_OUT + TEXT_GAP
+BLUR_RADII = (0.0, 0.6, 1.2, 2.0, 3.0, 4.5, 6.0)
+TEXT_COLOR = np.array([255, 255, 235], dtype=np.float32)
+MARQUEE_PX_PER_S = 22
+
+
+def _find_font(size: int):
+    for path in _FONT_CANDIDATES:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def _measure(font, text: str) -> tuple[int, int, tuple]:
+    bbox = ImageDraw.Draw(Image.new("L", (1, 1))).textbbox((0, 0), text, font=font)
+    return bbox[2] - bbox[0], bbox[3] - bbox[1], bbox
+
+
+def _build_text_levels(text: str) -> tuple[np.ndarray, int, bool]:
+    """Render text once at every blur level.
+
+    Returns (levels[L, HEIGHT, strip_w] float32 0..1, strip_w, static).
+    Static & centered when it fits the panel; otherwise a marquee strip
+    with a half-panel gap before the wrap.
+    """
+    font = None
+    static = False
+    for size in range(20, 9, -1):
+        candidate = _find_font(size)
+        tw, th, bbox = _measure(candidate, text)
+        if tw <= WIDTH - 2 and th <= HEIGHT - 2:
+            font, static = candidate, True
+            break
+    if font is None:
+        font = _find_font(14)
+        tw, th, bbox = _measure(font, text)
+    strip_w = WIDTH if static else tw + WIDTH // 2
+    img = Image.new("L", (strip_w, HEIGHT), 0)
+    draw = ImageDraw.Draw(img)
+    x = ((strip_w - tw) // 2 if static else 0) - bbox[0]
+    y = (HEIGHT - th) // 2 - bbox[1]
+    draw.text((x, y), text, fill=255, font=font)
+    levels = []
+    for radius in BLUR_RADII:
+        blurred = img if radius == 0 else img.filter(ImageFilter.GaussianBlur(radius))
+        a = np.asarray(blurred, dtype=np.float32) / 255.0
+        peak = a.max()
+        if peak > 0:
+            a /= peak  # keep mid-blur glow visible; fade is alpha's job
+        levels.append(a)
+    return np.stack(levels), strip_w, static
+
+
+def _text_phase(tc: float) -> tuple[float, float]:
+    """Cycle position -> (sharpness, alpha), both 0..1 cosine-eased."""
+    if tc < TEXT_IN:
+        k = tc / TEXT_IN
+    elif tc < TEXT_IN + TEXT_HOLD:
+        k = 1.0
+    elif tc < TEXT_IN + TEXT_HOLD + TEXT_OUT:
+        k = 1.0 - (tc - TEXT_IN - TEXT_HOLD) / TEXT_OUT
+    else:
+        return 0.0, 0.0
+    eased = 0.5 - 0.5 * math.cos(math.pi * k)
+    return eased, eased
+
+
+def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict,
+                   text: str = "", bg: str = "plasma"):
     yy, xx = np.mgrid[0:HEIGHT, 0:WIDTH].astype(np.float32)
     if pattern == "fire":
         # Doom-style fire: heat propagates upward with random decay and
@@ -170,6 +275,13 @@ def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict):
         ).astype(np.uint8)
         row_idx = np.arange(HEIGHT)[:, None]
         col_base = np.arange(WIDTH)[None, :]
+    elif pattern == "text":
+        text_levels, text_strip_w, text_static = _build_text_levels(text)
+        text_cols = np.arange(WIDTH)
+        print(
+            "[test] text %r: %s, strip %dpx"
+            % (text, "static" if text_static else "marquee", text_strip_w)
+        )
     print(f"[test] generating '{pattern}' at {fps} fps")
     t0 = time.monotonic()
     period = 1.0 / fps
@@ -188,16 +300,25 @@ def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict):
             src = heat[1:][row_idx, (col_base + shift) % WIDTH]
             np.clip(src - decay, 0, 255, out=heat[:HEIGHT])
             px = palette[heat[:HEIGHT].astype(np.uint8)]
+        elif pattern == "text":
+            if bg == "sweep":
+                base = np.zeros((HEIGHT, WIDTH, 3), dtype=np.float32)
+                col = int(t * 30) % WIDTH
+                base[:, col] = (110, 110, 110)
+                base[:, (col - 1) % WIDTH] = (30, 30, 30)
+            else:  # plasma, dimmed under the text
+                base = _plasma(xx, yy, t) * 0.35
+            bg_px = base
+            sharp, alpha = _text_phase(t % TEXT_PERIOD)
+            if alpha > 0.0:
+                xoff = 0 if text_static else int(t * MARQUEE_PX_PER_S) % text_strip_w
+                cols = (text_cols + xoff) % text_strip_w
+                level = round((1.0 - sharp) * (len(BLUR_RADII) - 1))
+                a = (text_levels[level][:, cols] * alpha)[:, :, None]
+                bg_px = bg_px * (1.0 - a) + TEXT_COLOR * a
+            px = bg_px.astype(np.uint8)
         else:  # plasma
-            v = (
-                np.sin(xx / 7.0 + t * 2.1)
-                + np.sin(yy / 4.0 - t * 1.7)
-                + np.sin((xx + yy) / 9.0 + t)
-            )
-            r = ((np.sin(v * np.pi) + 1) * 127.5).astype(np.uint8)
-            g = ((np.sin(v * np.pi + 2.1) + 1) * 127.5).astype(np.uint8)
-            b = ((np.sin(v * np.pi + 4.2) + 1) * 127.5).astype(np.uint8)
-            px = np.dstack((r, g, b))
+            px = _plasma(xx, yy, t).astype(np.uint8)
         stats["rx"] += 1
         mailbox.put(rgb888_to_frame(px.tobytes()))
         next_t += period
@@ -214,21 +335,30 @@ def main():
     ap.add_argument("--listen", default="127.0.0.1", help="OPC bind address")
     ap.add_argument("--opc-port", type=int, default=7890, help="OPC TCP port")
     ap.add_argument("--test", nargs="?", const="plasma",
-                    choices=["plasma", "sweep", "fire"],
+                    choices=["plasma", "sweep", "fire", "text"],
                     help="generate a test animation instead of serving OPC")
+    ap.add_argument("--text", default="LAST CALL",
+                    help="caption for --test text (blurs in and out)")
+    ap.add_argument("--bg", default="plasma", choices=["plasma", "sweep"],
+                    help="background for --test text")
     ap.add_argument("--fps", type=float, default=30.0, help="test-mode frame rate")
     args = ap.parse_args()
 
     dev = find_data_port(args.port)
     ser = serial.Serial(dev, baudrate=115200, write_timeout=5)
     print(f"[serial] streaming to {dev}")
+    # Flush pad: a device desynced by a mid-frame interruption scans past
+    # zeros (which cannot contain the magic) and locks onto the next header.
+    ser.write(b"\x00" * 8192)
 
     mailbox = LatestFrame()
     stats = {"rx": 0, "tx": 0, "badsize": None}
 
     if args.test:
         src = threading.Thread(
-            target=test_generator, args=(args.test, args.fps, mailbox, stats), daemon=True
+            target=test_generator,
+            args=(args.test, args.fps, mailbox, stats, args.text, args.bg),
+            daemon=True
         )
     else:
         src = threading.Thread(
@@ -237,7 +367,7 @@ def main():
         )
     src.start()
 
-    header = MAGIC + FRAME_BYTES.to_bytes(2, "little")
+    header = FRAME_HEADER
     last_report = time.monotonic()
     try:
         while True:

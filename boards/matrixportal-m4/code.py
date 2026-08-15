@@ -1,11 +1,16 @@
 # MatrixPortal M4: USB-serial frame receiver for 64x32 HUB75 matrix.
 #
-# Protocol (host -> usb_cdc.data): 0xA5 0x5A <len_lo> <len_hi> <payload>
+# Protocol (host -> usb_cdc.data), 8-byte header + payload:
+#   A5 5A C3 3C <len_lo> <len_hi> <~len_lo> <~len_hi> <payload>
+# The length complement makes headers self-validating: payload bytes that
+# happen to contain the magic cannot masquerade as a frame boundary.
 # Payload: 4096 bytes = 64x32 RGB565 little-endian, row-major, top-left first.
 #
 # Fast path: memoryview(RGBMatrix) is the writable RGB565 framebuffer
 # (typecode 'H'); full-frame slice assignment is a C-level copy, and
 # matrix.refresh() swaps Protomatter's double buffer atomically (no tearing).
+# Resync after stream interruption scans with bytes.find() (C speed) and
+# costs at most one frame.
 
 import array
 import time
@@ -18,6 +23,7 @@ import usb_cdc
 WIDTH = 64
 HEIGHT = 32
 FRAME_BYTES = WIDTH * HEIGHT * 2  # RGB565
+MAGIC = b"\xa5\x5a\xc3\x3c"
 
 displayio.release_displays()
 matrix = rgbmatrix.RGBMatrix(
@@ -54,32 +60,49 @@ if ser is None:
 
 ser.timeout = None  # blocking reads: readinto() completes the whole buffer
 
-header = bytearray(4)
+header = bytearray(8)
+chunk = bytearray(1024)
+chunk_mv = memoryview(chunk)
 
 
-def resync():
-    """Scan the byte stream for the frame magic; return declared length."""
-    prev = -1
-    one = bytearray(1)
-    while True:
-        ser.readinto(one)
-        b = one[0]
-        if prev == 0xA5 and b == 0x5A:
-            ser.readinto(header)  # reuse first 2 slots for length
-            return header[0] | (header[1] << 8)
-        prev = b
+def parse_len(h):
+    """Validated payload length from an 8-byte header, or -1."""
+    if h[0] != 0xA5 or h[1] != 0x5A or h[2] != 0xC3 or h[3] != 0x3C:
+        return -1
+    length = h[4] | (h[5] << 8)
+    if (length ^ 0xFFFF) != (h[6] | (h[7] << 8)):
+        return -1
+    return length
 
 
 def discard(n):
-    """Drop n payload bytes (frame size we don't support)."""
-    scratch = memoryview(frame)  # element-granular; n is always even
+    """Consume and drop n bytes."""
     while n > 0:
-        chunk = min(n // 2, len(frame))
-        if chunk == 0:
-            ser.read(1)
+        m = n if n < 1024 else 1024
+        ser.readinto(chunk_mv[:m])
+        n -= m
+
+
+def resync():
+    """Scan for a valid header, skip that frame, return at a frame boundary."""
+    buf = b""
+    while True:
+        i = buf.find(MAGIC)
+        if i >= 0 and len(buf) >= i + 8:
+            length = parse_len(memoryview(buf)[i:i + 8])
+            if length < 0:
+                buf = buf[i + 1:]
+                continue
+            have = len(buf) - i - 8
+            if have >= length:
+                buf = buf[i + 8 + length:]  # whole frame already buffered; skip it
+                continue
+            discard(length - have)
             return
-        ser.readinto(scratch[:chunk])
-        n -= chunk * 2
+        if len(buf) > 8192:
+            buf = buf[-3:]  # keep a possible partial magic
+        ser.readinto(chunk)
+        buf += bytes(chunk)
 
 
 print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES))
@@ -89,13 +112,12 @@ t0 = time.monotonic()
 
 while True:
     ser.readinto(header)
-    if header[0] == 0xA5 and header[1] == 0x5A:
-        length = header[2] | (header[3] << 8)
-    else:
-        length = resync()
-
+    length = parse_len(header)
+    if length < 0:
+        resync()
+        continue
     if length != FRAME_BYTES:
-        discard(length)
+        discard(length)  # valid header, size we don't support
         continue
 
     ser.readinto(frame)
