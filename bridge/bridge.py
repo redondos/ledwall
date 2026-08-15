@@ -255,9 +255,28 @@ def _text_phase(tc: float) -> tuple[float, float]:
     return eased, eased
 
 
-def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict,
-                   text: str = "", bg: str = "plasma"):
+def make_test_renderer(pattern: str, text: str = "", bg: str = "plasma"):
+    """Build a frame renderer: (render(t) -> HxWx3 uint8, loop_seconds).
+
+    loop_seconds is the exact period after which the animation repeats
+    seamlessly, or None for non-periodic patterns (fire, plasma).
+    """
     yy, xx = np.mgrid[0:HEIGHT, 0:WIDTH].astype(np.float32)
+    # Sweep bar at 32 px/s: crosses the 64px panel in exactly 2s, which
+    # divides the 6s text cycle -> seamless GIF loops.
+    sweep_px_per_s = 32
+
+    if pattern == "sweep":
+
+        def render(t):
+            col = int(t * sweep_px_per_s) % WIDTH
+            px = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+            px[:, col] = (255, 255, 255)
+            px[:, (col - 1) % WIDTH] = (60, 60, 60)
+            return px
+
+        return render, WIDTH / sweep_px_per_s
+
     if pattern == "fire":
         # Doom-style fire: heat propagates upward with random decay and
         # lateral wander; palette runs black -> red -> orange -> yellow -> white.
@@ -275,50 +294,97 @@ def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict,
         ).astype(np.uint8)
         row_idx = np.arange(HEIGHT)[:, None]
         col_base = np.arange(WIDTH)[None, :]
-    elif pattern == "text":
+
+        def render(t):
+            heat[HEIGHT] = rng.integers(170, 256, WIDTH)  # flickering fuel row
+            shift = rng.integers(-1, 2, (HEIGHT, WIDTH))
+            decay = rng.integers(0, 14, (HEIGHT, WIDTH), dtype=np.int16)
+            src = heat[1:][row_idx, (col_base + shift) % WIDTH]
+            np.clip(src - decay, 0, 255, out=heat[:HEIGHT])
+            return palette[heat[:HEIGHT].astype(np.uint8)]
+
+        return render, None
+
+    if pattern == "text":
         text_levels, text_strip_w, text_static = _build_text_levels(text)
         text_cols = np.arange(WIDTH)
         print(
             "[test] text %r: %s, strip %dpx"
             % (text, "static" if text_static else "marquee", text_strip_w)
         )
-    print(f"[test] generating '{pattern}' at {fps} fps")
-    t0 = time.monotonic()
-    period = 1.0 / fps
-    next_t = t0
-    while True:
-        t = time.monotonic() - t0
-        if pattern == "sweep":
-            col = int(t * 30) % WIDTH
-            px = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
-            px[:, col] = (255, 255, 255)
-            px[:, (col - 1) % WIDTH] = (60, 60, 60)
-        elif pattern == "fire":
-            heat[HEIGHT] = rng.integers(170, 256, WIDTH)  # flickering fuel row
-            shift = rng.integers(-1, 2, (HEIGHT, WIDTH))
-            decay = rng.integers(0, 14, (HEIGHT, WIDTH), dtype=np.int16)
-            src = heat[1:][row_idx, (col_base + shift) % WIDTH]
-            np.clip(src - decay, 0, 255, out=heat[:HEIGHT])
-            px = palette[heat[:HEIGHT].astype(np.uint8)]
-        elif pattern == "text":
+
+        def render(t):
             if bg == "sweep":
                 base = np.zeros((HEIGHT, WIDTH, 3), dtype=np.float32)
-                col = int(t * 30) % WIDTH
+                col = int(t * sweep_px_per_s) % WIDTH
                 base[:, col] = (110, 110, 110)
                 base[:, (col - 1) % WIDTH] = (30, 30, 30)
             else:  # plasma, dimmed under the text
                 base = _plasma(xx, yy, t) * 0.35
-            bg_px = base
             sharp, alpha = _text_phase(t % TEXT_PERIOD)
             if alpha > 0.0:
                 xoff = 0 if text_static else int(t * MARQUEE_PX_PER_S) % text_strip_w
                 cols = (text_cols + xoff) % text_strip_w
                 level = round((1.0 - sharp) * (len(BLUR_RADII) - 1))
                 a = (text_levels[level][:, cols] * alpha)[:, :, None]
-                bg_px = bg_px * (1.0 - a) + TEXT_COLOR * a
-            px = bg_px.astype(np.uint8)
-        else:  # plasma
-            px = _plasma(xx, yy, t).astype(np.uint8)
+                base = base * (1.0 - a) + TEXT_COLOR * a
+            return base.astype(np.uint8)
+
+        # Loops when the bg loop divides the text cycle: static sweep-bg does
+        # (2s into 6s); marquee or plasma bg is non-periodic in general.
+        loops = bg == "sweep" and text_static
+        return render, TEXT_PERIOD if loops else None
+
+    def render(t):  # plasma
+        return _plasma(xx, yy, t).astype(np.uint8)
+
+    return render, None
+
+
+def export_gif(path: str, pattern: str, text: str, bg: str, fps: float,
+               seconds: float | None):
+    """Render one loop (or `seconds`) of a test pattern to an animated GIF."""
+    render, loop_s = make_test_renderer(pattern, text, bg)
+    duration_ms = 1000.0 / fps
+    if abs(duration_ms - round(duration_ms / 10) * 10) > 1e-6:
+        print(f"[gif] note: GIF timing is centisecond-quantized; "
+              f"prefer --fps 10/20/25/50 (got {fps})")
+    total_s = seconds or loop_s
+    if total_s is None:
+        total_s = 6.0
+        print(f"[gif] '{pattern}' does not loop seamlessly; rendering {total_s}s")
+    n = max(1, round(total_s * fps))
+    frames = [
+        Image.fromarray(render(i / fps), "RGB").convert(
+            "P", palette=Image.Palette.ADAPTIVE
+        )
+        for i in range(n)
+    ]
+    frames[0].save(
+        path,
+        save_all=True,
+        append_images=frames[1:],
+        duration=round(duration_ms),
+        loop=0,
+        optimize=True,
+    )
+    import os
+
+    size = os.path.getsize(path)
+    print(f"[gif] wrote {path}: {n} frames @ {fps:g} fps "
+          f"({total_s:g}s loop), {size / 1024:.0f} KB")
+
+
+def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict,
+                   text: str = "", bg: str = "plasma"):
+    render, _ = make_test_renderer(pattern, text, bg)
+    print(f"[test] generating '{pattern}' at {fps} fps")
+    t0 = time.monotonic()
+    period = 1.0 / fps
+    next_t = t0
+    while True:
+        t = time.monotonic() - t0
+        px = render(t)
         stats["rx"] += 1
         mailbox.put(rgb888_to_frame(px.tobytes()))
         next_t += period
@@ -342,7 +408,21 @@ def main():
     ap.add_argument("--bg", default="plasma", choices=["plasma", "sweep"],
                     help="background for --test text")
     ap.add_argument("--fps", type=float, default=30.0, help="test-mode frame rate")
+    ap.add_argument("--gif", metavar="PATH",
+                    help="render one seamless loop of the --test pattern to an "
+                         "animated GIF and exit (no device needed)")
+    ap.add_argument("--gif-fps", type=float, default=25.0,
+                    help="GIF frame rate; use 10/20/25/50 for exact GIF timing")
+    ap.add_argument("--seconds", type=float,
+                    help="override GIF length for non-looping patterns")
     args = ap.parse_args()
+
+    if args.gif:
+        if not args.test:
+            sys.exit("--gif requires --test <pattern>")
+        export_gif(args.gif, args.test, args.text, args.bg, args.gif_fps,
+                   args.seconds)
+        return
 
     dev = find_data_port(args.port)
     ser = serial.Serial(dev, baudrate=115200, write_timeout=5)

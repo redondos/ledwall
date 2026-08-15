@@ -1,22 +1,29 @@
-# MatrixPortal M4: USB-serial frame receiver for 64x32 HUB75 matrix.
+# MatrixPortal M4: dual-mode display for 64x32 HUB75 matrix.
 #
-# Protocol (host -> usb_cdc.data), 8-byte header + payload:
+# Modes, switched automatically:
+#   gif    -- no USB stream: loop /play.gif from flash (gifio.OnDiskGif),
+#             so the board runs standalone on any USB power source.
+#   stream -- bytes arriving on usb_cdc.data: live frames from bridge.py.
+#             3s of silence falls back to gif mode.
+#
+# Stream protocol (host -> usb_cdc.data), 8-byte header + payload:
 #   A5 5A C3 3C <len_lo> <len_hi> <~len_lo> <~len_hi> <payload>
 # The length complement makes headers self-validating: payload bytes that
 # happen to contain the magic cannot masquerade as a frame boundary.
 # Payload: 4096 bytes = 64x32 RGB565 little-endian, row-major, top-left first.
 #
-# Fast path: memoryview(RGBMatrix) is the writable RGB565 framebuffer
-# (typecode 'H'); full-frame slice assignment is a C-level copy, and
-# matrix.refresh() swaps Protomatter's double buffer atomically (no tearing).
-# Resync after stream interruption scans with bytes.find() (C speed) and
-# costs at most one frame.
+# Fast paths: memoryview(RGBMatrix).cast("B") is the writable framebuffer
+# (single C-level copy per streamed frame; refresh() swaps Protomatter's
+# double buffer atomically). GIF frames decode in C via gifio into a
+# displayio TileGrid (RGB565_SWAPPED). Resync after stream interruption
+# scans with bytes.find() at C speed and costs at most one frame.
 
-import array
 import time
 
 import board
 import displayio
+import framebufferio
+import gifio
 import rgbmatrix
 import usb_cdc
 
@@ -24,6 +31,8 @@ WIDTH = 64
 HEIGHT = 32
 FRAME_BYTES = WIDTH * HEIGHT * 2  # RGB565
 MAGIC = b"\xa5\x5a\xc3\x3c"
+GIF_PATH = "/play.gif"
+IDLE_S = 3.0  # stream silence before falling back to gif
 
 displayio.release_displays()
 matrix = rgbmatrix.RGBMatrix(
@@ -39,30 +48,45 @@ matrix = rgbmatrix.RGBMatrix(
     latch_pin=board.MTX_LAT,
     output_enable_pin=board.MTX_OE,
 )
-fb = memoryview(matrix)  # RGB565 framebuffer, WIDTH*HEIGHT uint16
+display = framebufferio.FramebufferDisplay(matrix, auto_refresh=False)
+fb = memoryview(matrix).cast("B")  # byte view of the RGB565 framebuffer
 
-frame = array.array("H", (0 for _ in range(WIDTH * HEIGHT)))
+rxbuf = bytearray(FRAME_BYTES)
+rxmv = memoryview(rxbuf)
+header = bytearray(8)
+hmv = memoryview(header)
+chunk = bytearray(1024)
+chunk_mv = memoryview(chunk)
 
-# Startup splash: dim blue->red diagonal gradient = "receiver alive, no data yet".
+# Startup splash: dim blue->red diagonal gradient = "alive, no gif, no data".
 for y in range(HEIGHT):
-    base = y * WIDTH
     for x in range(WIDTH):
-        frame[base + x] = ((x >> 2) << 11) | (y >> 1)
-fb[:] = frame
+        v = ((x >> 2) << 11) | (y >> 1)
+        i = (y * WIDTH + x) * 2
+        rxbuf[i] = v & 0xFF
+        rxbuf[i + 1] = v >> 8
+fb[:] = rxbuf
 matrix.refresh()
 
 ser = usb_cdc.data
-if ser is None:
-    # boot.py did not run (or data channel disabled): nothing to receive.
-    print("usb_cdc.data is None -- press RESET so boot.py enables it")
-    while True:
-        time.sleep(1)
+if ser is not None:
+    ser.timeout = 0.25  # short waits so idle detection stays responsive
+else:
+    print("usb_cdc.data disabled; gif-only mode (RESET runs boot.py)")
 
-ser.timeout = None  # blocking reads: readinto() completes the whole buffer
 
-header = bytearray(8)
-chunk = bytearray(1024)
-chunk_mv = memoryview(chunk)
+def read_exact(mv):
+    """Fill mv from the stream; False once silent for IDLE_S."""
+    got = 0
+    last = time.monotonic()
+    while got < len(mv):
+        n = ser.readinto(mv[got:])
+        if n:
+            got += n
+            last = time.monotonic()
+        elif time.monotonic() - last >= IDLE_S:
+            return False
+    return True
 
 
 def parse_len(h):
@@ -76,57 +100,119 @@ def parse_len(h):
 
 
 def discard(n):
-    """Consume and drop n bytes."""
+    """Consume and drop n bytes; False on idle timeout."""
     while n > 0:
         m = n if n < 1024 else 1024
-        ser.readinto(chunk_mv[:m])
+        if not read_exact(chunk_mv[:m]):
+            return False
         n -= m
+    return True
 
 
 def resync():
-    """Scan for a valid header, skip that frame, return at a frame boundary."""
+    """Position the stream at a frame boundary; False on idle timeout."""
     buf = b""
+    last = time.monotonic()
     while True:
-        i = buf.find(MAGIC)
-        if i >= 0 and len(buf) >= i + 8:
+        while True:
+            i = buf.find(MAGIC)
+            if i < 0 or len(buf) < i + 8:
+                break
             length = parse_len(memoryview(buf)[i:i + 8])
             if length < 0:
                 buf = buf[i + 1:]
                 continue
             have = len(buf) - i - 8
             if have >= length:
-                buf = buf[i + 8 + length:]  # whole frame already buffered; skip it
+                buf = buf[i + 8 + length:]  # whole frame buffered; skip it
                 continue
-            discard(length - have)
-            return
+            return discard(length - have)
         if len(buf) > 8192:
             buf = buf[-3:]  # keep a possible partial magic
-        ser.readinto(chunk)
-        buf += bytes(chunk)
+        n = ser.readinto(chunk)
+        if n:
+            buf += bytes(chunk_mv[:n])
+            last = time.monotonic()
+        elif time.monotonic() - last >= IDLE_S:
+            return False
+
+
+def stream_until_idle():
+    """Live mode: blit frames until the stream goes silent."""
+    print("stream: live")
+    frames = 0
+    t0 = time.monotonic()
+    while True:
+        if not read_exact(hmv):
+            print("stream: idle, back to gif")
+            return
+        length = parse_len(header)
+        if length < 0:
+            if not resync():
+                print("stream: idle during resync, back to gif")
+                return
+            continue
+        if length != FRAME_BYTES:
+            if not discard(length):
+                return
+            continue
+        if not read_exact(rxmv):
+            return
+        fb[:] = rxbuf
+        matrix.refresh()
+        frames += 1
+        now = time.monotonic()
+        if now - t0 >= 5:
+            print("rx %.1f fps" % (frames / (now - t0)))
+            frames = 0
+            t0 = now
+
+
+def play_gif_until_stream():
+    """Loop the on-flash gif until stream bytes arrive. False if no gif."""
+    try:
+        gif = gifio.OnDiskGif(GIF_PATH)
+    except OSError:
+        return False
+    print("gif: playing %s (%dx%d, %d frames)"
+          % (GIF_PATH, gif.width, gif.height, gif.frame_count))
+    group = displayio.Group()
+    group.append(
+        displayio.TileGrid(
+            gif.bitmap,
+            pixel_shader=displayio.ColorConverter(
+                input_colorspace=displayio.Colorspace.RGB565_SWAPPED
+            ),
+        )
+    )
+    display.root_group = group
+    try:
+        next_t = time.monotonic()
+        while ser is None or ser.in_waiting == 0:
+            delay = gif.next_frame()
+            display.refresh(minimum_frames_per_second=0)
+            next_t += delay
+            d = next_t - time.monotonic()
+            if d > 0:
+                time.sleep(d)
+            else:
+                next_t = time.monotonic()
+    finally:
+        display.root_group = displayio.Group()  # detach gif bitmap
+        gif.deinit()
+    print("gif: stream data arrived")
+    return True
 
 
 print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES))
 
-frames = 0
-t0 = time.monotonic()
-
 while True:
-    ser.readinto(header)
-    length = parse_len(header)
-    if length < 0:
-        resync()
+    had_gif = play_gif_until_stream()
+    if ser is None:
+        # gif-only mode; if the gif is missing keep the splash and retry.
+        time.sleep(1)
         continue
-    if length != FRAME_BYTES:
-        discard(length)  # valid header, size we don't support
+    if not had_gif and ser.in_waiting == 0:
+        time.sleep(0.25)  # no gif on flash: wait quietly for a stream
         continue
-
-    ser.readinto(frame)
-    fb[:] = frame
-    matrix.refresh()
-
-    frames += 1
-    now = time.monotonic()
-    if now - t0 >= 5:
-        print("rx %.1f fps" % (frames / (now - t0)))
-        frames = 0
-        t0 = now
+    stream_until_idle()

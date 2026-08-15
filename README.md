@@ -32,11 +32,12 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 | Path | Runs on | Purpose |
 |---|---|---|
 | `device/boot.py` | MatrixPortal | Enables the `usb_cdc` **data** channel (2nd serial port). Runs only on hard reset. |
-| `device/code.py` | MatrixPortal | Frame receiver: framed RGB565 → `memoryview(RGBMatrix)` blit → `refresh()`. Zero per-pixel Python. |
+| `device/code.py` | MatrixPortal | Dual-mode: loops `/play.gif` from flash when idle (standalone, no Mac needed); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
 | `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → serial writer. Self-contained `uv` script (pyserial, numpy). |
 | `run-bridge.sh` | Mac | Launcher: pre-flight checks + auto-restart on device unplug. |
 | `fixtures/MatrixPortal.lxf` | Chromatik | Parameterized grid fixture (installed to `~/Chromatik/Fixtures/`). |
 | `chromatik/MatrixPortal.lxp` | Chromatik | Ready-to-open project: fixture added, output pre-enabled (copy in `~/Chromatik/Projects/`). |
+| `gifs/` | — | Exported pattern loops (`bridge.py --gif`); copy to CIRCUITPY as `play.gif`. |
 
 ## Quick start
 
@@ -57,6 +58,28 @@ No Chromatik? Standalone test:
 
 Useful flags (pass through the launcher): `--port /dev/cu.usbmodemXXX` if
 auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
+
+## Untethered mode (GIF on flash)
+
+The board has 2 MB of flash; a full 6-second seamless loop of the text
+pattern is ~110 KB. Export any test pattern and park it on the device:
+
+```sh
+uv run bridge/bridge.py --test text --text "LAST CALL" --bg sweep \
+    --gif gifs/lastcall.gif
+cp gifs/lastcall.gif /Volumes/CIRCUITPY/play.gif && sync
+```
+
+`code.py` auto-reloads and loops the GIF from flash — after that the board
+runs standalone on any USB power source, no Mac required. When the bridge
+starts streaming, the device switches to live mode automatically and falls
+back to the GIF 3 seconds after the stream stops.
+
+GIF export details: renders exactly one seamless loop when the pattern is
+periodic (text-over-sweep: 6s = three 2s bar sweeps per text cycle) at
+`--gif-fps 25` (GIF timing is centisecond-quantized: use 10/20/25/50).
+Non-periodic patterns (fire, plasma backgrounds) render `--seconds` worth
+with a visible seam at the wrap.
 
 ## Wire protocol (bridge → device)
 
