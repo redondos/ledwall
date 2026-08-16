@@ -35,7 +35,7 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 | `device/code.py` | MatrixPortal | Tri-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power also polls `led-visualsgen` every 45 s and plays the baked `/server.gif` (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
 | `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → serial writer. Self-contained `uv` script (pyserial, numpy). |
 | `server/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery: imports `bridge.py`'s generators, bakes a 64×32 loop on `POST /pattern`, serves `GET /current.gif` with a strong ETag for the board to poll. See [Server (led-visualsgen)](#server-led-visualsgen). |
-| `server/Dockerfile` | — | `linux/arm64` image for the above. Built from *this* directory, not from `server/` — it copies `bridge/bridge.py` in as well. |
+| `server/Dockerfile` | — | `linux/amd64` image for the above. Built from *this* directory, not from `server/` — it copies `bridge/bridge.py` in as well. |
 | `run-bridge.sh` | Mac | Launcher: pre-flight checks + auto-restart on device unplug. |
 | `sync-gifs.sh` | Mac | Copies `gifs/*.gif` to the device's `/gifs/` playlist, with a flash-space check. |
 | `fixtures/MatrixPortal.lxf` | Chromatik | Parameterized grid fixture (installed to `~/Chromatik/Fixtures/`). |
@@ -431,7 +431,7 @@ existing `CIRCUITPY_WIFI_SSID` / `CIRCUITPY_WIFI_PASSWORD` (which server mode
 reuses; without an SSID it logs one line and stays off):
 
 ```toml
-MATRIX_LED_SERVER = "http://192.0.2.158:8080"   # pinned LoadBalancer IP of led-visualsgen
+MATRIX_LED_SERVER = "http://192.0.2.159:8080"   # pinned LoadBalancer IP of led-visualsgen
 ```
 
 `/lib` must carry `adafruit_esp32spi/`, `adafruit_requests.mpy` and
@@ -503,7 +503,7 @@ uv run server.py --port 8080 --data-dir ./data
 | `GET` | `/healthz` | `ok`. Constant-time, never touches the disk or the bake lock, so it is safe as a liveness probe during a bake. |
 
 ```sh
-S=http://192.0.2.158:8080     # in-cluster: http://led-visualsgen.visuals.svc.cluster.local:8080
+S=http://192.0.2.159:8080     # in-cluster: http://led-visualsgen.visuals.svc.cluster.local:8080
 
 curl -X POST $S/pattern -d '{"test":"particles"}'
 # {"etag": "\"34cc82833d5691fb67e3b91951b42143\"", "bytes": 172372, "seconds": 6.0, "source": "pattern"}
@@ -543,15 +543,17 @@ ETag); hand it back to `If-None-Match` verbatim.
 
 ### Build and push
 
-The image is `linux/arm64` — the cluster node is arm64, so an Apple Silicon
-Mac builds it natively, no buildx and no qemu. Build from **this** directory,
+The image is `linux/amd64` — the cluster node (node1) is amd64, so an
+Apple Silicon Mac cross-builds it under qemu (podman handles this
+transparently; an arm64 build CrashLoops on `exec format error` — 0.1.0 did).
+Build from **this** directory,
 not from `server/`: the image needs `bridge/bridge.py` too.
 
 ```sh
 cd matrix-stream
-docker build --platform linux/arm64 -f server/Dockerfile \
-  -t registry.example.home/led-visualsgen:0.1.0 .
-docker push registry.example.home/led-visualsgen:0.1.0
+docker build --platform linux/amd64 -f server/Dockerfile \
+  -t registry.example.home/led-visualsgen:0.1.1 .
+docker push registry.example.home/led-visualsgen:0.1.1
 ```
 
 `registry.example.home` resolves to the LAN ingress LoadBalancer
@@ -567,9 +569,9 @@ it. Per homelab `docs/infrastructure/docker-registry.md`, add to
 With podman the same doc's flow is a flag instead of a config file:
 
 ```sh
-podman build --platform linux/arm64 -f server/Dockerfile \
-  -t registry.example.home/led-visualsgen:0.1.0 .
-podman push --tls-verify=false registry.example.home/led-visualsgen:0.1.0
+podman build --platform linux/amd64 -f server/Dockerfile \
+  -t registry.example.home/led-visualsgen:0.1.1 .
+podman push --tls-verify=false registry.example.home/led-visualsgen:0.1.1
 ```
 
 That LAN path is for pushing from a Mac. Builds that run *inside* the cluster
@@ -590,7 +592,7 @@ Manifests live in the homelab gitops repo at
 | `values/microk8s.yaml` | Image tag and the pinned LoadBalancer IP. |
 | `resources/global-network-policy.yaml` | Calico: ingress TCP 8080 from the `hermes` namespace and from LAN `192.0.2.0/24`, egress to kube-dns only. |
 
-- LAN: **`192.0.2.158:8080`**, a MetalLB VIP pinned with
+- LAN: **`192.0.2.159:8080`**, a MetalLB VIP pinned with
   `metallb.universe.tf/loadBalancerIPs`. This is the board's
   `MATRIX_LED_SERVER`, so it must never float.
 - In-cluster: `http://led-visualsgen.visuals.svc.cluster.local:8080`, which is
@@ -621,7 +623,7 @@ after a rebuild.
   ```
   and Ctrl-D to soft-reload. The console then prints which file it opened.
 - **Point the board at the cluster**: add `MATRIX_LED_SERVER =
-  "http://192.0.2.158:8080"` to `/Volumes/CIRCUITPY/settings.toml` (the file
+  "http://192.0.2.159:8080"` to `/Volumes/CIRCUITPY/settings.toml` (the file
   that already holds the WiFi credentials; it is gitignored on purpose — the
   repo carries no copy). Unset means "local playlist only", printed once at
   startup.

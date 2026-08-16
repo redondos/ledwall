@@ -6,11 +6,12 @@
 # bridge/bridge.py, which server.py imports rather than duplicating:
 #
 #   cd matrix-stream
-#   docker build --platform linux/arm64 -f server/Dockerfile \
-#     -t registry.example.home/led-visualsgen:0.1.0 .
+#   docker build --platform linux/amd64 -f server/Dockerfile \
+#     -t registry.example.home/led-visualsgen:0.1.1 .
 #
-# The cluster node is arm64, so --platform linux/arm64 is native on an Apple
-# Silicon Mac (no qemu). See matrix-stream/README.md "Server (led-visualsgen)"
+# The cluster node is linux/amd64 — keep --platform linux/amd64 even on an
+# Apple Silicon Mac (qemu cross-build; an arm64 image dies in-cluster with
+# `exec format error`). See matrix-stream/README.md "Server (led-visualsgen)"
 # for the push flow and homelab docs/infrastructure/docker-registry.md for
 # the registry itself.
 FROM python:3.12-slim

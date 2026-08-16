@@ -55,7 +55,7 @@ NVM_SLOT = 1  # nvm[0] is the weather display's metric flag; don't clobber it
 IDLE_S = 3.0  # stream silence before falling back to gif
 
 # Server mode (modality 2). The URL is the pinned LoadBalancer address of the
-# led-visualsgen Service, e.g. MATRIX_LED_SERVER="http://192.0.2.158:8080".
+# led-visualsgen Service, e.g. MATRIX_LED_SERVER="http://192.0.2.159:8080".
 SERVER_BASE = os.getenv("MATRIX_LED_SERVER")
 SERVER_GIF = "/server.gif"  # deliberately outside /gifs: sync-gifs.sh owns that
 SERVER_TMP = "/server.gif.tmp"
