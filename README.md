@@ -32,12 +32,13 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 | Path | Runs on | Purpose |
 |---|---|---|
 | `device/boot.py` | MatrixPortal | Enables the `usb_cdc` **data** channel (2nd serial port). Runs only on hard reset. |
-| `device/code.py` | MatrixPortal | Dual-mode: loops `/play.gif` from flash when idle (standalone, no Mac needed); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
+| `device/code.py` | MatrixPortal | Dual-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
 | `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → serial writer. Self-contained `uv` script (pyserial, numpy). |
 | `run-bridge.sh` | Mac | Launcher: pre-flight checks + auto-restart on device unplug. |
+| `sync-gifs.sh` | Mac | Copies `gifs/*.gif` to the device's `/gifs/` playlist, with a flash-space check. |
 | `fixtures/MatrixPortal.lxf` | Chromatik | Parameterized grid fixture (installed to `~/Chromatik/Fixtures/`). |
 | `chromatik/MatrixPortal.lxp` | Chromatik | Ready-to-open project: fixture added, output pre-enabled (copy in `~/Chromatik/Projects/`). |
-| `gifs/` | — | Exported pattern loops (`bridge.py --gif`); copy to CIRCUITPY as `play.gif`. |
+| `gifs/` | — | The 5-entry device playlist (`0-particles`, then `1-`…`4-lastcall-*`), built by `bridge.py --gif`; `./sync-gifs.sh` puts them on the device. |
 
 ## Quick start
 
@@ -50,10 +51,10 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 No Chromatik? Standalone test:
 
 ```sh
-./run-bridge.sh --test fire --fps 30       # also: plasma, sweep
-./run-bridge.sh --test text --text "LAST CALL" --bg sweep
+./run-bridge.sh --test particles --fps 30   # also: fire, plasma, sweep
+./run-bridge.sh --test text --text "LAST CALL" --bg fire
 # text mode: caption blurs in -> holds -> blurs out over a moving background
-# (--bg plasma|sweep); auto-sized static if it fits, marquee if wider.
+# (--bg plasma|sweep|fire|particles); auto-sized static if it fits, marquee if wider.
 ```
 
 Useful flags (pass through the launcher): `--port /dev/cu.usbmodemXXX` if
@@ -61,13 +62,62 @@ auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
 
 ## Untethered mode (GIF on flash)
 
-The board has 2 MB of flash; a full 6-second seamless loop of the text
-pattern is ~110 KB. Export any test pattern and park it on the device:
+The board has 2 MB of flash (~1.34 MB usable for GIFs alongside the
+weather-display leftovers). Every test pattern exports as a seamless loop; the
+playlist in `gifs/` is what lives on the device (1.02 MB of the budget). The
+numeric filename prefixes fix the button order:
+
+| Button order | File | Pattern | Loop | Size |
+|---|---|---|---|---|
+| 0 | `gifs/0-particles.gif` | `particles` (no caption) | 6 s exact | 168 KB |
+| 1 | `gifs/1-lastcall-particles.gif` | `text --bg particles` | 6 s exact | 168 KB |
+| 2 | `gifs/2-lastcall-sweep.gif` | `text --bg sweep` | 6 s exact (three 2 s bar sweeps per text cycle) | 106 KB |
+| 3 | `gifs/3-lastcall-plasma.gif` | `text --bg plasma` | 12 s exact (2 text cycles per plasma period) | 392 KB |
+| 4 | `gifs/4-lastcall-fire.gif` | `text --bg fire` | 6 s, 0.5 s crossfade wrap | 208 KB |
+
+`particles` is a drifting swarm on black, in the spirit of the Sparkles channel
+in `chromatik/MatrixPortal.lxp`: warm sparks travel in straight lines with a
+perpendicular wobble and a brightness pulse, each glow stretched along its own
+direction of travel so the motion reads on the panel. Positions wrap on the
+panel torus (a spark leaving the right edge glows back in on the left), and
+every motion completes a whole number of cycles per 6 s loop, so the wrap is
+bit-exact with no crossfade and no trail buffer.
+
+### Switching patterns with the side buttons
 
 ```sh
+./sync-gifs.sh          # copy the whole playlist to the device's /gifs/
+```
+
+Then, with no Mac attached (or attached but not streaming):
+
+- **UP** = next pattern, **DOWN** = previous, wrapping around. The device
+  polls the buttons once per GIF frame, so a press lands within ~40 ms.
+- Order is the alphabetical filename order, which the `0-`/`1-` prefixes pin
+  down; renumber the files to reorder.
+- The selection is stored in `microcontroller.nvm[1]`, so it survives
+  unplugging: the board comes back up on the pattern you left it on. (`nvm[0]`
+  is left alone; it belongs to the original weather display.)
+- Buttons do nothing while the bridge is streaming — the host owns the picture
+  then. The remembered pattern returns 3 s after the stream stops.
+- `./sync-gifs.sh gifs/0-particles.gif gifs/2-lastcall-sweep.gif` syncs a
+  subset. The script refuses to copy more than fits and replaces the previous
+  playlist wholesale.
+- Single-GIF layout still works: with no `/gifs/` directory the device plays
+  `/play.gif`, and the buttons have nothing to switch between.
+
+Re-export or roll your own (no device needed):
+
+```sh
+uv run bridge/bridge.py --test particles --gif gifs/0-particles.gif --gif-colors 32
+uv run bridge/bridge.py --test text --text "LAST CALL" --bg particles \
+    --gif gifs/1-lastcall-particles.gif --gif-colors 32
 uv run bridge/bridge.py --test text --text "LAST CALL" --bg sweep \
-    --gif gifs/lastcall.gif
-cp gifs/lastcall.gif /Volumes/CIRCUITPY/play.gif && sync
+    --gif gifs/2-lastcall-sweep.gif
+uv run bridge/bridge.py --test text --text "LAST CALL" --bg plasma \
+    --gif gifs/3-lastcall-plasma.gif --gif-colors 32
+uv run bridge/bridge.py --test text --text "LAST CALL" --bg fire \
+    --gif gifs/4-lastcall-fire.gif --gif-colors 32
 ```
 
 `code.py` auto-reloads and loops the GIF from flash — after that the board
@@ -75,11 +125,31 @@ runs standalone on any USB power source, no Mac required. When the bridge
 starts streaming, the device switches to live mode automatically and falls
 back to the GIF 3 seconds after the stream stops.
 
-GIF export details: renders exactly one seamless loop when the pattern is
-periodic (text-over-sweep: 6s = three 2s bar sweeps per text cycle) at
-`--gif-fps 25` (GIF timing is centisecond-quantized: use 10/20/25/50).
-Non-periodic patterns (fire, plasma backgrounds) render `--seconds` worth
-with a visible seam at the wrap.
+How looping works:
+
+- **Exact loops.** `sweep` (bar at 32 px/s crosses 64 px in 2 s), `plasma`
+  (wave rates are integer harmonics of 2π/12 s), `particles` (every drift,
+  wobble and pulse completes whole cycles in 6 s), and static `text` (6 s cycle,
+  lcm'd with the background period) repeat frame-for-frame, so the wrap is
+  invisible by construction.
+- **Crossfade wrap.** `fire` is stochastic and a marquee's scroll period is
+  arbitrary, so the export renders `--seconds` (default 6) plus pre-roll frames
+  and dissolves the tail into them over `--gif-crossfade` seconds (default
+  0.5, `0` disables). Measured wrap discontinuity for `fire.gif` is *below* the
+  average frame-to-frame delta, i.e. the seam is hidden in the turbulence.
+- **Timing.** `--gif-fps 25` by default; GIF delays are centisecond-quantized,
+  so use 10/20/25/50. On-device decode matches the export rate for every
+  playlist entry (`gif: 25.1 fps`), including 300-frame full-screen plasma —
+  the M4 keeps up.
+- **Size.** `--gif-colors N` sets the per-frame palette; it is the main lever
+  for fitting the playlist, which is why the current five entries are exported
+  at 32 (the caption stays pure white either way). 12 s of plasma-with-caption
+  is 542 KB at 64 colors, 392 KB at 32. The panel runs `bit_depth=4`
+  (16 levels/channel), which by itself costs 7.4/255 mean error, so 64 colors
+  (+1.9) is free and 32 (+4.0) is still below the hardware's own quantization.
+- **Out of space?** `/lib` and `/fonts` on the device (855 KB) belong to the
+  old weather display, not to matrix-stream — deleting them doubles the GIF
+  budget, and `../backups/CIRCUITPY-20260815/` restores them.
 
 ### Power (read this before unplugging)
 
@@ -95,6 +165,69 @@ out during panel inrush, which drops CircuitPython into safe mode
 Some power banks also sleep on "low" loads. The Mac's USB-C port is a
 known-good supply.
 
+
+## Driving Chromatik from an agent (chromatik-mcp)
+
+[chromatik-mcp](https://oveddan.github.io/chromatik-mcp/) runs an MCP server
+*inside* Chromatik, so an agent can compose into the same show you are looking
+at — and, via `get_frame`, actually see the composited output instead of
+guessing. That closes the loop for this project: build a look in Chromatik,
+look at the frame, then bake it to a GIF with `--gif` for the flash playlist.
+
+Installed state on this machine (2026-08-16):
+
+| Piece | Where |
+|---|---|
+| Package | `~/Chromatik/Packages/chromatik-mcp.jar` |
+| Plugin enable flags | `~/Chromatik/.lxpreferences` → `registry.plugins[].enabled = true` |
+| Pinned port | `~/.chromatik-mcp/config.json` → `{"port": 3232, "host": "127.0.0.1"}` |
+| Discovery file | `~/.chromatik-mcp/status.json` (pid, port, url, connected) |
+| Client entry | `~/.claude.json` → `mcpServers.chromatik` = `http://127.0.0.1:3232/mcp` |
+| Agent plugin | `~/src/chromatik-mcp` cloned, symlinked to `~/.claude/skills/chromatik` |
+
+Four things cost real debugging time here; they are worth knowing:
+
+- **The jar needs Chromatik 1.2.2.** It is Java 25 bytecode (class file major
+  69). Chromatik 1.2.1 bundles Java 21 (max 65) and fails every class load with
+  `UnsupportedClassVersionError`, hundreds of lines of it, while still logging
+  the package as "loaded". Each app version carries its own JRE, so the fix is
+  upgrading Chromatik, not installing a JDK.
+- **The plugin ships disabled.** With it disabled, nothing starts and no
+  `status.json` appears — indistinguishable at a glance from the failure above.
+  Enable it in **Preferences → Plugins → Chromatik-MCP**, or set both
+  `registry.plugins[].enabled` flags in `.lxpreferences` **with Chromatik
+  closed** (it rewrites that file on exit and would clobber the edit).
+- **Pin the port.** The server binds an ephemeral port by default, so any static
+  client config goes stale on every Chromatik restart; the agent plugin's
+  bundled connection also assumes 3232 because a plugin manifest cannot run
+  `jq`. With the port pinned, no client config needs touching again.
+- **`status.json` can be stale.** A clean exit rewrites it with
+  `connected: false`, but the file still names a dead port — check `pid`
+  liveness before trusting it.
+
+Quick health check:
+
+```sh
+jq -c '{pid, port, connected}' ~/.chromatik-mcp/status.json
+curl -s -X POST "$(jq -r .url ~/.chromatik-mcp/status.json)" \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}'
+```
+
+Responses come back as SSE (`event: message` / `data: {…}`), and `initialize`
+returns an `Mcp-Session-Id` header that every later call must echo. The server
+is **unauthenticated**, loopback-only by default — do not change `host`.
+
+The tool surface is 102 tools: compose (`add_channel`, `add_pattern`,
+`add_effect`), animate (`add_modulator`, `wire_modulator`), tune
+(`get/set_parameter`, `list_parameters`, `get_component_doc`), map
+(`list_fixtures`, `set_fixture_params`, `reload_fixtures`), perform (snapshots,
+clips, MIDI mappings), inspect (`get_frame`, `get_project_info`,
+`list_channels`), and `save_project`. Full reference:
+[docs/tools.md](https://github.com/oveddan/chromatik-mcp/blob/main/docs/tools.md).
+
+Note that MCP tools and the agent plugin's skills only mount when the *client*
+starts, so a running agent session will not see them until it restarts.
 
 ## Wire protocol (bridge → device)
 
@@ -126,6 +259,10 @@ Other sizes are dropped and reported in the bridge stats line.
 
 - Device blit + refresh sustains **50 fps** (USB CDC ~205 KB/s) with zero drops.
 - At the 30 fps fixture cap: bridge in=out ≈ 27–30 fps, device matches, 0 drops.
+- Chromatik itself is usually the ceiling, not the link: with the six-channel
+  project it delivered ~23 fps (bridge `in` == `out`, device `rx 23 fps`) against
+  the fixture's 30 fps setting. If you want more, raise the fixture's `fps`
+  parameter and watch Chromatik's CPU load — the link measured 50 fps.
 - Reader/writer decoupling: if a sender outruns the device, the bridge drops
   to the latest frame (realtime semantics) — senders are never back-pressured,
   the board can never be flooded.
@@ -137,9 +274,22 @@ Other sizes are dropped and reported in the bridge stats line.
 - **Update `boot.py`**: requires a hard reset to take effect. `sync`, then
   **eject the volume** (`diskutil unmount /Volumes/CIRCUITPY`), then press
   RESET (or run `microcontroller.reset()` from the REPL).
-- **Serial console** (logs, `rx N fps` reports): first CDC port at 115200,
+- **Serial console** (logs, `rx N fps` while streaming, `gif: N fps` while
+  looping from flash): first CDC port at 115200,
   e.g. `screen /dev/cu.usbmodem101 115200`. The data channel enumerates as the
   second port (`…103`).
+- **Change the playlist**: `./sync-gifs.sh` (replaces `/gifs/`, keeps the
+  remembered selection index). The serial console prints
+  `gif: N in playlist` / `gif: playing /gifs/NAME.gif` on every switch.
+- **Force a playlist entry without pressing buttons** (handy for testing): on
+  the console port, Ctrl-C into the REPL, then
+  ```python
+  import microcontroller; microcontroller.nvm[1] = 2   # 0-based playlist index
+  ```
+  and Ctrl-D to soft-reload. The console then prints which file it opened.
+- **`sync-gifs.sh` on a different mount point**: set `CIRCUITPY=/Volumes/OTHER`.
+- **Flash went read-only** (after an unplug, `cp` fails with `Read-only file
+  system`): see Troubleshooting — replugging does not clear it, a reset does.
 - **Restore the original weather display** (full pre-project snapshot,
   checksum-verified):
   ```sh
@@ -156,9 +306,30 @@ Other sizes are dropped and reported in the bridge stats line.
   restrictions` means the loaded model exceeds 1,000 points — use the provided
   project/fixture at 32×16, or buy Lite for 64×32.
 - **`address already in use`** → another bridge instance is holding :7890.
+- **`Read-only file system` when syncing GIFs** → an unplug (or any dirty
+  unmount) leaves the board presenting its flash write-protected;
+  `diskutil info /Volumes/CIRCUITPY` shows `Media Read-Only: Yes` and
+  `storage.getmount('/').readonly` is `True` on the device. Replugging does
+  **not** fix it. Reset the board instead:
+  ```sh
+  diskutil unmount /Volumes/CIRCUITPY
+  # then on the console port: Ctrl-C, and
+  #   import microcontroller; microcontroller.reset()
+  ```
+  It remounts writable within a second or two. Playback and the buttons are
+  unaffected while read-only — only host writes fail.
+- **Stopping the bridge** → Ctrl-C in its terminal is the only clean stop; the
+  launcher deliberately restarts the bridge on any *nonzero* exit, so killing
+  the Python child alone makes it respawn. If the terminal is gone:
+  `pkill -f run-bridge.sh && pkill -f bridge/bridge.py` (supervisor first).
 - **Panel frozen** → last received frame persists by design; check bridge
   stats for `in 0.0 fps` (sender stopped) vs serial errors (launcher restarts
   automatically).
+- **Buttons don't switch patterns** → they only act in GIF mode: stop the
+  bridge and wait 3 s. Check the console for `gif: N in playlist` (N must be
+  > 1; a single `/play.gif` has nothing to switch to) and for
+  `gif: cannot play …` on a corrupt file. Presses register on release-to-press
+  edges, so a stuck/held button steps exactly once.
 - **Colors/orientation wrong** → fixture wiring is row-major top-left;
   `byteOrder` in the `.lxf` is `rgb`. Adjust there, not on the device.
 - **Panel dark on wall power** → no battery: it must stay plugged into 5 V.
