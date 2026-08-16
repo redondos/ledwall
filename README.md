@@ -31,9 +31,11 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 
 | Path | Runs on | Purpose |
 |---|---|---|
-| `device/boot.py` | MatrixPortal | Enables the `usb_cdc` **data** channel (2nd serial port). Runs only on hard reset. |
-| `device/code.py` | MatrixPortal | Dual-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
+| `device/boot.py` | MatrixPortal | Enables the `usb_cdc` **data** channel (2nd serial port) and documents who owns the flash. Runs only on hard reset. |
+| `device/code.py` | MatrixPortal | Tri-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power also polls `led-visualsgen` every 45 s and plays the baked `/server.gif` (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
 | `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → serial writer. Self-contained `uv` script (pyserial, numpy). |
+| `server/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery: imports `bridge.py`'s generators, bakes a 64×32 loop on `POST /pattern`, serves `GET /current.gif` with a strong ETag for the board to poll. See [Server (led-visualsgen)](#server-led-visualsgen). |
+| `server/Dockerfile` | — | `linux/arm64` image for the above. Built from *this* directory, not from `server/` — it copies `bridge/bridge.py` in as well. |
 | `run-bridge.sh` | Mac | Launcher: pre-flight checks + auto-restart on device unplug. |
 | `sync-gifs.sh` | Mac | Copies `gifs/*.gif` to the device's `/gifs/` playlist, with a flash-space check. |
 | `fixtures/MatrixPortal.lxf` | Chromatik | Parameterized grid fixture (installed to `~/Chromatik/Fixtures/`). |
@@ -410,6 +412,194 @@ Other sizes are dropped and reported in the bridge stats line.
   to the latest frame (realtime semantics) — senders are never back-pressured,
   the board can never be flooded.
 
+## Server mode (k8s)
+
+The third way to get pixels on the panel: `led-visualsgen` (namespace
+`visuals`, homelab gitops) bakes a 64×32 GIF loop in the cluster and the
+board fetches it over WiFi — no Mac, no bridge, no cable except power.
+
+Who owns the panel, and the flash, depends only on what is plugged in:
+
+| Situation | Flash owner | What plays | Polling |
+|---|---|---|---|
+| Mac attached (USB data) | the host — `sync-gifs.sh`, `cp code.py` work | live stream when the bridge runs, otherwise `/gifs/` playlist | **off** for the whole session (one `srv:` line says so) |
+| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | `/server.gif` while it is current, otherwise the `/gifs/` playlist | every 45 s (first poll 5 s after boot) |
+| Wall power, server unreachable | CircuitPython | `/server.gif` for two failed polls, then the `/gifs/` playlist | keeps polling at 45 s; a later success (even a `304`) takes the panel back |
+
+Configuration — one new key in `settings.toml` on the device, next to the
+existing `CIRCUITPY_WIFI_SSID` / `CIRCUITPY_WIFI_PASSWORD` (which server mode
+reuses; without an SSID it logs one line and stays off):
+
+```toml
+MATRIX_LED_SERVER = "http://192.0.2.158:8080"   # pinned LoadBalancer IP of led-visualsgen
+```
+
+`/lib` must carry `adafruit_esp32spi/`, `adafruit_requests.mpy` and
+`adafruit_connection_manager.mpy` — the 9.x bundle in `../bundles/` has all
+three, and the original weather-display image already shipped them.
+
+How a poll works: conditional `GET {MATRIX_LED_SERVER}/current.gif` with
+`If-None-Match` from `/server.etag`. `304` costs one frame gap and nothing
+else. `200` is streamed to `/server.gif.tmp` 1 KB at a time (never buffered
+whole — the board has 192 KB of RAM), checked for a `GIF87a`/`GIF89a` magic
+and for `Content-Length` agreement, capped at 700 KB, then renamed over
+`/server.gif` and the new etag persisted. Anything that does not add up
+deletes the temp file and leaves the previous loop playing.
+
+Artifacts the device writes, all outside `/gifs/` so `sync-gifs.sh` and the
+buttons keep their existing meaning:
+
+| Path | Contents |
+|---|---|
+| `/server.gif` | the current bake; played in preference to the playlist |
+| `/server.etag` | the etag it was fetched with, so a reboot does not refetch |
+| `/server.gif.tmp` | download in flight; never left behind on success |
+
+Arbitration, in priority order: **stream beats everything** (a poll is skipped
+outright if `usb_cdc.data` has bytes waiting, and polling never even starts
+while a USB host is attached); a **button press** while the server loop is up
+hands the panel back to the local playlist until a *new* etag lands; **three
+consecutive failures** do the same automatically.
+
+Two consequences worth knowing before you stare at the panel: the poll happens
+between GIF frames, so the loop restarts every 45 s (invisible on a looping
+animation, obvious on a slow pan), and a fresh download freezes the last frame
+for as long as the transfer takes — a few seconds for a large loop over
+ESP32-SPI. Console lines are all prefixed `srv:`.
+
+`boot.py` deliberately does *not* do the read-write remount: CircuitPython
+starts its USB stack after `boot.py` runs, so `supervisor.runtime.usb_connected`
+is `False` there on every boot and remounting would take CIRCUITPY away from
+the Mac permanently. `code.py` does it on the first poll instead, when
+enumeration has settled (`flash_writable()`).
+
+## Server (led-visualsgen)
+
+`server/server.py` is the cluster half of [server mode](#server-mode-k8s): a
+stdlib HTTP service that bakes a 64×32 GIF loop on demand and hands it to the
+board. It **imports** the bridge rather than reimplementing it — `sys.path`
+insert of `../bridge`, then `bridge.export_gif` — so there is exactly one
+copy of the generators and their exact-loop math. `POST /pattern` for
+`particles` returns a file byte-identical to `gifs/0-particles.gif`
+(`34cc8283…`, 172 372 bytes), which is the cheapest possible proof of that.
+
+It runs anywhere Python does, cluster or laptop:
+
+```sh
+cd server
+uv run server.py --port 8080 --data-dir ./data
+# inline deps: numpy, pillow, pyserial. pyserial is dead weight the server
+# never uses — bridge.py imports it at module scope for the USB path.
+```
+
+### API
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/pattern` | Bake `{test,text,bg,seconds,fps,colors}` and replace the current loop. |
+| `PUT` | `/current.gif` | Upload a ready-made GIF instead of baking one. |
+| `GET` | `/current.gif` | What the board polls. Strong `ETag`, `304` on `If-None-Match`, `404` before the first bake. |
+| `GET` | `/status` | `{etag, bytes, updated_at, source}` — `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar. |
+| `GET` | `/healthz` | `ok`. Constant-time, never touches the disk or the bake lock, so it is safe as a liveness probe during a bake. |
+
+```sh
+S=http://192.0.2.158:8080     # in-cluster: http://led-visualsgen.visuals.svc.cluster.local:8080
+
+curl -X POST $S/pattern -d '{"test":"particles"}'
+# {"etag": "\"34cc82833d5691fb67e3b91951b42143\"", "bytes": 172372, "seconds": 6.0, "source": "pattern"}
+
+curl -X POST $S/pattern -d '{"test":"text","text":"LAST CALL","bg":"fire","seconds":4,"fps":20}'
+# {"etag": "\"ba291082ec394711eec528cffb8c8504\"", "bytes": 108233, "seconds": 4.0, "source": "pattern"}
+
+curl -sD- -o loop.gif $S/current.gif | grep -i etag     # ETag: "ba291082ec394711eec528cffb8c8504"
+curl -o /dev/null -w '%{http_code}\n' \
+     -H 'If-None-Match: "ba291082ec394711eec528cffb8c8504"' $S/current.gif   # 304
+
+curl -X PUT $S/current.gif --data-binary @loop.gif      # …"source": "upload"
+curl $S/status
+```
+
+The `etag` in those JSON bodies **includes** its double quotes (it is a strong
+ETag); hand it back to `If-None-Match` verbatim.
+
+### Limits, defaults, failure modes
+
+- **700 KB cap**, enforced on both paths — the board's flash budget, not an
+  HTTP whim. An upload over it is `413`; a *bake* over it is also `413`, with
+  the previous loop left untouched, and the fix is fewer `colors`.
+- Defaults: `fps` 25, `colors` 32, `bg` plasma, and `seconds` unset meaning
+  **one exact loop** (6 s particles/text, 12 s plasma, 2 s sweep; 6 s with a
+  crossfade wrap for the aperiodic fire and marquee cases). Same knobs, same
+  numbers as `bridge.py --gif`; the shipped playlist was baked at `colors 32`.
+- `422` for anything the board could not play: bad magic, a truncated file, or
+  a logical screen that is not 64×32. `400` for bad parameters, including
+  `{"test":"text"}` with no text — it will not silently caption `LAST CALL`.
+- `$DATA_DIR` (`/data` in the cluster) holds `current.gif` plus a
+  `current.json` sidecar. Every write is tmp-file + `os.replace`, so a poller
+  mid-download can never see half a GIF, and the etag survives a pod restart —
+  a board that reboots with a stored etag still gets its `304`.
+- One bake at a time (a lock), ~2 s for a 150-frame loop on an M2. Reads never
+  take that lock, so the board's 45 s poll is never stuck behind hermes.
+
+### Build and push
+
+The image is `linux/arm64` — the cluster node is arm64, so an Apple Silicon
+Mac builds it natively, no buildx and no qemu. Build from **this** directory,
+not from `server/`: the image needs `bridge/bridge.py` too.
+
+```sh
+cd matrix-stream
+docker build --platform linux/arm64 -f server/Dockerfile \
+  -t registry.example.home/led-visualsgen:0.1.0 .
+docker push registry.example.home/led-visualsgen:0.1.0
+```
+
+`registry.example.home` resolves to the LAN ingress LoadBalancer
+(192.0.2.154) and serves HTTPS with the `*.homelab.com` cert, so the
+hostname never matches and the push fails until the daemon is told to trust
+it. Per homelab `docs/infrastructure/docker-registry.md`, add to
+`/etc/docker/daemon.json` and restart Docker:
+
+```json
+{ "insecure-registries": ["registry.example.home"] }
+```
+
+With podman the same doc's flow is a flag instead of a config file:
+
+```sh
+podman build --platform linux/arm64 -f server/Dockerfile \
+  -t registry.example.home/led-visualsgen:0.1.0 .
+podman push --tls-verify=false registry.example.home/led-visualsgen:0.1.0
+```
+
+That LAN path is for pushing from a Mac. Builds that run *inside* the cluster
+push to `docker-registry.tools.svc.cluster.local:5000` over plain HTTP
+(Kaniko) instead; both names front the same storage, and workloads always
+*pull* by the `registry.example.home` name because containerd on the node
+cannot resolve cluster DNS.
+
+### Deployment
+
+Manifests live in the homelab gitops repo at
+`argocd/visuals/led-visualsgen/`:
+
+| File | What it is |
+|---|---|
+| `app.yaml` | Picked up by the `apps-from-local-charts` ApplicationSet (namespace `visuals`, `CreateNamespace=true`). |
+| `led-visualsgen-chart/` | Deployment, Service, PVC. |
+| `values/microk8s.yaml` | Image tag and the pinned LoadBalancer IP. |
+| `resources/global-network-policy.yaml` | Calico: ingress TCP 8080 from the `hermes` namespace and from LAN `192.0.2.0/24`, egress to kube-dns only. |
+
+- LAN: **`192.0.2.158:8080`**, a MetalLB VIP pinned with
+  `metallb.universe.tf/loadBalancerIPs`. This is the board's
+  `MATRIX_LED_SERVER`, so it must never float.
+- In-cluster: `http://led-visualsgen.visuals.svc.cluster.local:8080`, which is
+  what hermes calls.
+- Storage: PVC `led-visualsgen-data` (`nfs`, 100 Mi) at `/data`.
+
+Bump the tag in `values/microk8s.yaml` and the chart's `values.yaml` together
+after a rebuild.
+
 ## Device maintenance
 
 - **Update `code.py`**: copy to `/Volumes/CIRCUITPY/` and `sync`; CircuitPython
@@ -430,6 +620,22 @@ Other sizes are dropped and reported in the bridge stats line.
   import microcontroller; microcontroller.nvm[1] = 2   # 0-based playlist index
   ```
   and Ctrl-D to soft-reload. The console then prints which file it opened.
+- **Point the board at the cluster**: add `MATRIX_LED_SERVER =
+  "http://192.0.2.158:8080"` to `/Volumes/CIRCUITPY/settings.toml` (the file
+  that already holds the WiFi credentials; it is gitignored on purpose — the
+  repo carries no copy). Unset means "local playlist only", printed once at
+  startup.
+- **Force a refetch of the server loop**: on the console port, Ctrl-C into the
+  REPL, then
+  ```python
+  import storage, os
+  storage.remount("/", readonly=False)   # only works on wall power
+  os.remove("/server.etag")              # and /server.gif to start from nothing
+  ```
+  and Ctrl-D. The next poll (≤45 s) downloads unconditionally.
+- **Watch server mode**: every `srv:` line on the console — `srv: new gif, N
+  bytes, etag …` on a fresh bake, `srv: http 503` / `srv: fetch failed …` on a
+  bad poll, `srv: … polling off` when it has given up for the session.
 - **`sync-gifs.sh` on a different mount point**: set `CIRCUITPY=/Volumes/OTHER`.
 - **Flash went read-only** (after an unplug, `cp` fails with `Read-only file
   system`): see Troubleshooting — replugging does not clear it, a reset does.
@@ -487,3 +693,24 @@ Other sizes are dropped and reported in the bridge stats line.
   safe mode from a brown-out during panel inrush — use a 5 V/2 A+ adapter and
   a data-rated cable, then press RESET. Steady/off LED with a dark panel:
   reconnect to the Mac and read the serial console.
+- **Server mode does nothing on wall power** → read the `srv:` lines at
+  startup. `srv: MATRIX_LED_SERVER unset` = no key in `settings.toml`.
+  `srv: no CIRCUITPY_WIFI_SSID …` = credentials missing. `srv: wifi
+  unavailable (…)` = the AP refused us, the ESP32 did not answer, or `/lib`
+  has no `adafruit_esp32spi` — polling is then off until the next reset, by
+  design (the board must never spend show time retrying).
+- **Server mode does nothing with the Mac plugged in** → that is the design:
+  `srv: flash is host-owned (USB attached); polling off`. The host owns
+  CIRCUITPY while enumerated, so the device cannot cache a download. Unplug
+  from the Mac, power from the wall adapter, and it starts polling 5 s after
+  boot.
+- **Panel keeps showing an old loop** → the etag matched, so the server
+  believes nothing changed: check `curl -I http://<LB_IP>:8080/current.gif`
+  against `/server.etag` on the board. Delete `/server.etag` (see Device
+  maintenance) to force a full refetch.
+- **`srv: bad download (N of M bytes)` / `srv: refusing N bytes`** → the
+  transfer was truncated, the body was not a GIF, or the bake exceeded the
+  700 KB flash budget. The previous `/server.gif` keeps playing and the next
+  poll retries; nothing on flash is left half-written.
+- **The loop hitches every 45 s** → that is the poll: the GIF is closed,
+  the conditional GET runs, playback restarts from frame 0. Nothing is wrong.

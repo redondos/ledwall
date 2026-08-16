@@ -1,4 +1,4 @@
-# MatrixPortal M4: dual-mode display for 64x32 HUB75 matrix.
+# MatrixPortal M4: tri-mode display for 64x32 HUB75 matrix.
 #
 # Modes, switched automatically:
 #   gif    -- no USB stream: loop a gif from flash (gifio.OnDiskGif), so the
@@ -7,6 +7,13 @@
 #             is absent. The two side buttons switch pattern: UP = next,
 #             DOWN = previous, effective within one frame. The choice is kept
 #             in microcontroller.nvm so it survives unplugging.
+#   server -- wall power only: every 45 s the board asks led-visualsgen (over
+#             WiFi, conditional GET with If-None-Match) whether a newer loop
+#             has been baked, caches it as /server.gif and plays that instead
+#             of the playlist. A button press drops back to the playlist until
+#             a *new* etag lands; three failed polls in a row do the same.
+#             Never runs while a USB host is attached -- the Mac owns the
+#             flash then, and modalities 1+3 are the point of that cable.
 #   stream -- bytes arriving on usb_cdc.data: live frames from bridge.py.
 #             3s of silence falls back to gif mode. Buttons do nothing here;
 #             the host owns the picture.
@@ -23,7 +30,10 @@
 # displayio TileGrid (RGB565_SWAPPED). Resync after stream interruption
 # scans with bytes.find() at C speed and costs at most one frame.
 
+import gc
 import os
+import storage
+import supervisor
 import time
 
 import board
@@ -43,6 +53,19 @@ GIF_DIR = "/gifs"
 GIF_FALLBACK = "/play.gif"  # single-gif layout, still supported
 NVM_SLOT = 1  # nvm[0] is the weather display's metric flag; don't clobber it
 IDLE_S = 3.0  # stream silence before falling back to gif
+
+# Server mode (modality 2). The URL is the pinned LoadBalancer address of the
+# led-visualsgen Service, e.g. MATRIX_LED_SERVER="http://192.0.2.158:8080".
+SERVER_BASE = os.getenv("MATRIX_LED_SERVER")
+SERVER_GIF = "/server.gif"  # deliberately outside /gifs: sync-gifs.sh owns that
+SERVER_TMP = "/server.gif.tmp"
+ETAG_PATH = "/server.etag"
+POLL_S = 45.0  # steady-state poll interval
+POLL_FIRST_S = 5.0  # first poll shortly after boot, so a fresh bake shows up
+HTTP_TIMEOUT_S = 5.0  # per-socket timeout: a dead server costs one frame gap
+WIFI_TIMEOUT_S = 12.0
+MAX_GIF_BYTES = 700 * 1024  # device flash budget; the server caps at the same
+POLL_FAILS_MAX = 3  # consecutive failures before falling back to the playlist
 
 displayio.release_displays()
 matrix = rgbmatrix.RGBMatrix(
@@ -134,6 +157,255 @@ def remember(index):
 
 
 selected = nvm[NVM_SLOT] if nvm is not None else 0
+
+
+# --------------------------------------------------------------- server mode
+#
+# Modality 2: led-visualsgen bakes a 64x32 loop in the cluster and the board
+# fetches it over WiFi. Everything below is best-effort: any failure leaves
+# the local playlist (modality 3) playing and only costs a console line.
+
+srv_url = (SERVER_BASE.rstrip("/") + "/current.gif") if SERVER_BASE else None
+srv_session = None  # adafruit_requests.Session, built lazily on the first poll
+srv_state = 0  # 0 = untried, 1 = ready, -1 = off for the rest of this session
+srv_etag = None  # last etag we successfully stored, from /server.etag
+srv_have = False  # /server.gif is present and current: play it over the playlist
+srv_override = False  # a button sent us back to the playlist; a new etag clears it
+srv_fails = 0  # consecutive poll failures
+srv_next = time.monotonic() + POLL_FIRST_S
+
+
+def srv_off(why):
+    """Stop polling for this session (one line, then never again)."""
+    global srv_state
+    srv_state = -1
+    print("srv: %s; polling off" % why)
+
+
+def flash_writable():
+    """True once CircuitPython may write to /.
+
+    boot.py cannot make this call: the USB device stack starts after boot.py,
+    so supervisor.runtime.usb_connected is False there on every boot and an
+    unconditional remount would take CIRCUITPY away from the Mac. By the time
+    the first poll is due, enumeration has long settled.
+    """
+    if not storage.getmount("/").readonly:
+        return True
+    if supervisor.runtime.usb_connected:
+        return False  # host owns the flash; never fight it
+    try:
+        storage.remount("/", readonly=False)
+    except (RuntimeError, OSError) as err:
+        print("srv: cannot remount / writable (%s)" % err)
+        return False
+    print("srv: / remounted writable (wall power)")
+    return True
+
+
+def srv_connect():
+    """Bring up the ESP32 co-processor and an HTTP session. False = give up."""
+    global srv_session, srv_state
+    ssid = os.getenv("CIRCUITPY_WIFI_SSID")
+    password = os.getenv("CIRCUITPY_WIFI_PASSWORD")
+    if not ssid:
+        srv_off("no CIRCUITPY_WIFI_SSID in settings.toml")
+        return False
+    try:
+        import adafruit_connection_manager
+        import adafruit_requests
+        from adafruit_esp32spi import adafruit_esp32spi
+
+        esp = adafruit_esp32spi.ESP_SPIcontrol(
+            board.SPI(),
+            digitalio.DigitalInOut(board.ESP_CS),
+            digitalio.DigitalInOut(board.ESP_BUSY),
+            digitalio.DigitalInOut(board.ESP_RESET),
+            digitalio.DigitalInOut(board.ESP_GPIO0),
+        )
+        if not esp.is_connected:
+            esp.connect_AP(ssid, password, timeout_s=WIFI_TIMEOUT_S)
+        pool = adafruit_connection_manager.get_radio_socketpool(esp)
+        ssl_context = adafruit_connection_manager.get_radio_ssl_context(esp)
+        srv_session = adafruit_requests.Session(pool, ssl_context)
+        print("srv: wifi %s, ip %s" % (ssid, esp.pretty_ip(esp.ip_address)))
+    except (ImportError, ValueError, RuntimeError, OSError) as err:
+        # OSError covers ConnectionError (wrong password, no such ssid, AP gone)
+        # and a missing//unresponsive ESP32; ImportError a missing /lib bundle.
+        srv_off("wifi unavailable (%s)" % err)
+        return False
+    srv_state = 1
+    gc.collect()
+    return True
+
+
+def srv_drop_tmp():
+    """Remove a half-written download; a failed poll must change nothing."""
+    try:
+        os.remove(SERVER_TMP)
+    except OSError:
+        pass
+
+
+def srv_discard():
+    """Throw away a cached bake we cannot play; the next poll refetches it."""
+    global srv_have, srv_etag
+    srv_have = False
+    srv_etag = None
+    for path in (SERVER_GIF, ETAG_PATH):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def srv_download(resp, length):
+    """Stream the body into SERVER_TMP. Bytes written, or -1 if it is not a gif.
+
+    Never buffers the whole response: 1 KB at a time, straight to flash.
+    Aborting mid-body leaves unread bytes on the socket; adafruit_requests
+    detects that on the next request (its reused-socket 'H' probe fails),
+    drops the socket and retries once, so the next poll is unaffected.
+    """
+    got = 0
+    bad = False
+    head = b""  # a short first read must not fail the magic check
+    with open(SERVER_TMP, "wb") as out:
+        for part in resp.iter_content(1024):
+            if len(head) < 6:
+                head += part[:6 - len(head)]
+                if len(head) == 6 and head not in (b"GIF87a", b"GIF89a"):
+                    bad = True
+                    break
+            got += len(part)
+            if got > length:
+                bad = True  # server oversold Content-Length; distrust the lot
+                break
+            out.write(part)
+    return -1 if bad or len(head) < 6 else got
+
+
+def srv_store_etag(etag):
+    """Persist the etag next to the gif so a reboot does not refetch it."""
+    global srv_etag
+    srv_etag = etag
+    try:
+        with open(ETAG_PATH, "w") as f:
+            f.write(etag if etag else "")
+    except OSError as err:
+        print("srv: cannot write %s (%s)" % (ETAG_PATH, err))
+
+
+def srv_fetch():
+    """One conditional GET. True when the server answered usefully."""
+    global srv_have, srv_override
+    headers = {"Accept": "image/gif"}
+    if srv_etag and srv_gif_present():
+        headers["If-None-Match"] = srv_etag
+    resp = None
+    try:
+        resp = srv_session.get(srv_url, headers=headers, timeout=HTTP_TIMEOUT_S)
+        code = resp.status_code
+        if code == 304:
+            resp.close()
+            return True
+        if code != 200:
+            resp.close()
+            print("srv: http %d" % code)
+            return False
+        etag = resp.headers.get("etag")
+        length = int(resp.headers.get("content-length") or 0)
+        if length <= 0 or length > MAX_GIF_BYTES:
+            resp.close()
+            print("srv: refusing %d bytes" % length)
+            return False
+        got = srv_download(resp, length)
+        resp.close()
+    except (RuntimeError, OSError, ValueError) as err:
+        if resp is not None:
+            resp.close()
+        srv_drop_tmp()
+        print("srv: fetch failed (%s)" % err)
+        return False
+    finally:
+        gc.collect()
+    if got != length:
+        srv_drop_tmp()
+        print("srv: bad download (%d of %d bytes)" % (got, length))
+        return False
+    try:
+        # FAT has no atomic replace: unlink first, then rename. The window
+        # where neither name exists is microseconds and /server.gif is only
+        # ever opened between frames, never while it is being replaced.
+        try:
+            os.remove(SERVER_GIF)
+        except OSError:
+            pass
+        os.rename(SERVER_TMP, SERVER_GIF)
+    except OSError as err:
+        srv_drop_tmp()
+        print("srv: cannot install %s (%s)" % (SERVER_GIF, err))
+        return False
+    srv_have = True
+    srv_override = False  # a new bake always wins the panel back
+    srv_store_etag(etag)
+    print("srv: new gif, %d bytes, etag %s" % (length, etag))
+    return True
+
+
+def srv_poll():
+    """Ask the server for a newer loop. Never raises; always reschedules."""
+    global srv_next, srv_fails, srv_have
+    srv_next = time.monotonic() + POLL_S
+    if srv_state < 0 or srv_url is None:
+        return
+    if ser is not None and ser.in_waiting:
+        return  # a stream always outranks the server
+    if not flash_writable():
+        srv_off("flash is host-owned (USB attached)")
+        return
+    if srv_state == 0 and not srv_connect():
+        return
+    if srv_fetch():
+        srv_fails = 0
+        if not srv_have:
+            srv_have = srv_gif_present()  # a healthy 304 restores the cached loop
+    else:
+        srv_fails += 1
+        if srv_fails == POLL_FAILS_MAX and srv_have:
+            srv_have = False
+            print("srv: %d failed polls, back to the local playlist" % srv_fails)
+
+
+def srv_due():
+    """True when a poll is owed. Checked once per gif frame; must stay cheap."""
+    return srv_state >= 0 and srv_url is not None and time.monotonic() >= srv_next
+
+
+def srv_showing():
+    """True when the server gif, not the playlist, owns the panel."""
+    return srv_have and not srv_override
+
+
+def srv_gif_present():
+    try:
+        os.stat(SERVER_GIF)
+    except OSError:
+        return False
+    return True
+
+
+if srv_url is None:
+    print("srv: MATRIX_LED_SERVER unset; local playlist only")
+else:
+    srv_have = srv_gif_present()
+    try:
+        with open(ETAG_PATH) as f:
+            srv_etag = f.read(128).strip() or None
+    except OSError:
+        srv_etag = None
+    print("srv: %s, cached gif %s, etag %s"
+          % (srv_url, "yes" if srv_have else "no", srv_etag))
 
 
 def read_exact(mv):
@@ -232,8 +504,8 @@ def stream_until_idle():
 def play_gif(path):
     """Play one gif until interrupted.
 
-    Returns 0 when stream bytes arrive, -1/+1 on a button press, None if the
-    file cannot be decoded.
+    Returns 0 when stream bytes arrive, -1/+1 on a button press, 2 when a
+    server poll is due, None if the file cannot be decoded.
     """
     try:
         gif = gifio.OnDiskGif(path)
@@ -264,6 +536,9 @@ def play_gif(path):
             if step:
                 reason = step
                 break
+            if srv_due():
+                reason = 2  # poll between frames: never mid-decode, never
+                break       # while /server.gif is open
             delay = gif.next_frame()
             display.refresh(minimum_frames_per_second=0)
             shown += 1
@@ -281,35 +556,54 @@ def play_gif(path):
     finally:
         display.root_group = displayio.Group()  # detach gif bitmap
         gif.deinit()
-    print("gif: %s" % ("stream data arrived" if reason == 0 else "button switch"))
+    print("gif: %s" % ("stream data arrived" if reason == 0
+                       else "server poll due" if reason == 2
+                       else "button switch"))
     return reason
 
 
 def gif_mode():
-    """Play the selected gif, honoring the buttons, until the stream starts.
+    """Play the current gif, honoring the buttons, until the stream starts.
 
-    False means there is nothing playable on flash (yet).
+    The server gif (modality 2) outranks the playlist while it is current;
+    a button press hands the panel back to the playlist until a new bake
+    lands. False means there is nothing playable at all right now.
     """
-    global selected
+    global selected, srv_override
     playlist = scan_playlist()
-    if not playlist:
-        return False
-    print("gif: %d in playlist" % len(playlist))
-    selected %= len(playlist)
+    if playlist:
+        print("gif: %d in playlist" % len(playlist))
+        selected %= len(playlist)
     failed = 0
-    while failed < len(playlist):
-        step = play_gif(playlist[selected])
+    while True:
+        server = srv_showing()
+        if not server and not playlist:
+            return False
+        step = play_gif(SERVER_GIF if server else playlist[selected])
         if step == 0:
             return True
+        if step == 2:
+            srv_poll()
+            continue
         if step is None:
+            if server:
+                print("srv: %s will not decode; dropping it" % SERVER_GIF)
+                srv_discard()  # fall back now, refetch on the next poll
+                continue
             failed += 1  # unreadable: skip forward, give up after a full lap
             step = 1
         else:
             failed = 0
+            if server:
+                if playlist:
+                    srv_override = True
+                    print("srv: buttons take over; local playlist")
+                continue
+        if failed >= len(playlist):
+            print("gif: no playable gif on flash")
+            return False
         selected = (selected + step) % len(playlist)
         remember(selected)
-    print("gif: no playable gif on flash")
-    return False
 
 
 print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES))
@@ -318,9 +612,15 @@ while True:
     had_gif = gif_mode()
     if ser is None:
         # gif-only mode; if the gif is missing keep the splash and retry.
+        if not had_gif and srv_due():
+            srv_poll()
         time.sleep(1)
         continue
     if not had_gif and ser.in_waiting == 0:
-        time.sleep(0.25)  # no gif on flash: wait quietly for a stream
+        # Nothing playable: poll when it is due, otherwise wait for a stream.
+        if srv_due():
+            srv_poll()
+        else:
+            time.sleep(0.25)
         continue
     stream_until_idle()
