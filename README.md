@@ -39,6 +39,9 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 | `fixtures/MatrixPortal.lxf` | Chromatik | Parameterized grid fixture (installed to `~/Chromatik/Fixtures/`). |
 | `chromatik/MatrixPortal.lxp` | Chromatik | Ready-to-open project: fixture added, output pre-enabled (copy in `~/Chromatik/Projects/`). |
 | `gifs/` | — | The 5-entry device playlist (`0-particles`, then `1-`…`4-lastcall-*`), built by `bridge.py --gif`; `./sync-gifs.sh` puts them on the device. |
+| `sync-chromatik.sh` | Mac | Symlinks the repo's Chromatik assets (`scripts/`, `images/banana.png`) into `~/Chromatik/`, and pulls/pushes the project file. Touches only what this project created. |
+| `scripts/` | Chromatik | JavaScript patterns for `ScriptPattern`, linked in as `~/Chromatik/Scripts/matrix-stream`. `warm-particles.js` is the live-show twin of the GIF playlist's particle look. |
+| `images/` | Chromatik | Art authored at the model's native 32×16 (`banana.png`), linked in as `~/Chromatik/Images/banana.png`. |
 
 ## Quick start
 
@@ -185,7 +188,7 @@ Installed state on this machine (2026-08-16):
 | Client entry | `~/.claude.json` → `mcpServers.chromatik` = `http://127.0.0.1:3232/mcp` |
 | Agent plugin | `~/src/chromatik-mcp` cloned; local marketplace manifest at `~/src/chromatik-mcp/.claude-plugin/marketplace.json` (see below) |
 | Project profile | `~/.chromatik-mcp/profiles/matrixportal.md` — full survey of `MatrixPortal.lxp` |
-| Image media root | `~/Chromatik/` — `Images/banana.png` here is `matrix-stream/images/banana.png` |
+| Repo-owned assets in Chromatik | `Scripts/matrix-stream` → `scripts/`, `Images/banana.png` → `images/banana.png`, both symlinks made by `./sync-chromatik.sh link` |
 
 Four things cost real debugging time here; they are worth knowing:
 
@@ -275,9 +278,12 @@ pattern class. Three things are not guessable:
 - **The file lives on a child component**, not the pattern:
   `…/pattern/1/image/fileName`. `list_parameters` on the pattern path only
   reveals it as a `children` entry.
-- **`fileName` is a `MediaPathParameter` resolved against `~/Chromatik/`.**
-  `"banana.png"` resolves to `~/Chromatik/banana.png`, *not* the project dir;
-  use `"Images/banana.png"`.
+- **A relative `fileName` resolves against `~/Chromatik/`**, not the project
+  directory: `"banana.png"` means `~/Chromatik/banana.png`, so the repo's art
+  is `"Images/banana.png"` via the symlink `sync-chromatik.sh` creates.
+  Absolute paths are also accepted — the Banana channel's other patterns point
+  straight at `~/Pictures/*.jpeg`, which is why nothing in `~/Chromatik/Images`
+  may be assumed to be the only image source.
 - **A failed load is silent over MCP.** `set_parameter` echoes back the value it
   stored with no error, while the actual `java.io.IOException: Image file not
   found` goes only to `~/Chromatik/logs/Chromatik-<timestamp>.log`. `get_frame`
@@ -436,6 +442,13 @@ Other sizes are dropped and reported in the bridge stats line.
 
 ## Troubleshooting
 
+- **A channel is enabled but the panel stays dark** → three separate controls
+  all read as "on", and only one of them sends pixels anywhere:
+  `enabled` (the channel participates at all), `fader` (how much of it reaches
+  the mix — **this is usually the culprit**, a channel added over MCP can sit
+  at 0), and `cue` (routes to Chromatik's *preview window only*, never to
+  output). Check with `get_channel`; `get_frame` on `bus: "main"` going black
+  while `bus: "cue"` is lit is the signature of exactly this.
 - **Only one `usbmodem` port** → `boot.py` hasn't run: press RESET once
   (eject first if you just copied files).
 - **`[opc] client connected` never appears** → check Chromatik's log

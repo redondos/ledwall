@@ -1,6 +1,6 @@
 {
-  "version": "1.0.1-SNAPSHOT",
-  "timestamp": 1786817392745,
+  "version": "1.2.2",
+  "timestamp": 1786910098548,
   "model": {
     "id": 2,
     "class": "heronarts.lx.structure.LXStructure",
@@ -8,7 +8,21 @@
       "modulationColor": 0,
       "modulationControlsExpanded": true,
       "modulationsExpanded": true,
-      "showNormalizationBounds": true
+      "showNormalizationBounds": true,
+      "showFixtureLabels": false,
+      "fixtureLabelHorizontalAlignment": 1,
+      "fixtureLabelHorizontalAlignment/name": "CENTER",
+      "fixtureLabelVerticalAlignment": 1,
+      "fixtureLabelVerticalAlignment/name": "MIDDLE",
+      "fixtureLabelPositionX": 0,
+      "fixtureLabelPositionX/name": "POSITION",
+      "fixtureLabelPositionY": 0,
+      "fixtureLabelPositionY/name": "POSITION",
+      "fixtureLabelPositionZ": 0,
+      "fixtureLabelPositionZ/name": "POSITION",
+      "fixtureLabelOffsetX": 0.0,
+      "fixtureLabelOffsetY": 0.0,
+      "fixtureLabelOffsetZ": 0.0
     },
     "parameters": {
       "label": "LX",
@@ -66,7 +80,12 @@
     "fixtures": [
       {
         "jsonFixtureType": "MatrixPortal",
-        "jsonParameters": {},
+        "jsonParameters": {
+          "columns": 32,
+          "rows": 16,
+          "host": "127.0.0.1",
+          "fps": 30
+        },
         "id": 53947,
         "class": "heronarts.lx.structure.JsonFixture",
         "internal": {
@@ -83,6 +102,8 @@
           "pitch": 0.0,
           "roll": 0.0,
           "scale": 1.0,
+          "hasCustomPointSize": false,
+          "pointSize": 5.0,
           "selected": true,
           "deactivate": false,
           "enabled": true,
@@ -107,12 +128,18 @@
     },
     "parameters": {
       "label": "Engine",
-      "multithreaded": true,
-      "channelMultithreaded": false,
+      "compositorMultithreaded": false,
       "networkMultithreaded": false,
       "framesPerSecond": 60.0,
       "speed": 1.0,
-      "performanceMode": false
+      "performanceMode": false,
+      "showCompositionWindow": false,
+      "camera-1": false,
+      "camera-2": false,
+      "camera-3": false,
+      "camera-4": false,
+      "camera-5": false,
+      "camera-6": false
     },
     "children": {
       "palette": {
@@ -125,6 +152,7 @@
         },
         "parameters": {
           "label": "Color Palette",
+          "arm": false,
           "transitionEnabled": true,
           "transitionTimeSecs": 5.0,
           "transitionMode": 0,
@@ -221,6 +249,7 @@
               "label": "LENV",
               "running": false,
               "trigger": false,
+              "reset": false,
               "midiSource/index": 0,
               "midiFilter/enabled": true,
               "midiFilter/channel": 16,
@@ -233,7 +262,9 @@
               "tempoSync": false,
               "tempoMultiplier": 5,
               "tempoMultiplier/name": "QUARTER_TRIPLET",
-              "tempoLock": true
+              "tempoLock": true,
+              "manualBasis": false,
+              "basisIn": 0.0
             },
             "children": {},
             "basis": 0.0
@@ -559,9 +590,9 @@
         },
         "parameters": {
           "label": "Audio",
-          "enabled": false,
           "mode": 0,
           "mode/name": "INPUT",
+          "enabled": false,
           "expandedPerformance": true
         },
         "children": {
@@ -596,8 +627,22 @@
             },
             "children": {}
           },
-          "soundStage": {
+          "composition": {
             "id": 17,
+            "class": "heronarts.lx.audio.LXAudioTimeline",
+            "internal": {
+              "modulationColor": 0,
+              "modulationControlsExpanded": true,
+              "modulationsExpanded": true
+            },
+            "parameters": {
+              "label": "Timeline",
+              "play": false
+            },
+            "children": {}
+          },
+          "soundStage": {
+            "id": 18,
             "class": "heronarts.lx.audio.SoundStage",
             "internal": {
               "modulationColor": 0,
@@ -605,7 +650,7 @@
               "modulationsExpanded": true
             },
             "parameters": {
-              "label": "",
+              "label": "SoundStage",
               "mode": 0,
               "mode/name": "DEFAULT",
               "xAbsolute": 0.0,
@@ -628,12 +673,13 @@
               "showSoundObjects": true,
               "soundObjectMeterMode": 0,
               "soundObjectMeterMode/name": "NONE",
-              "soundObjectSize": 10.0
+              "soundObjectSize": 10.0,
+              "soundObjectLabels": true
             },
             "children": {}
           },
           "adm": {
-            "id": 18,
+            "id": 19,
             "class": "heronarts.lx.audio.ADM",
             "internal": {
               "modulationColor": 0,
@@ -646,7 +692,7 @@
             "children": {}
           },
           "envelop": {
-            "id": 83,
+            "id": 84,
             "class": "heronarts.lx.audio.Envelop",
             "internal": {
               "modulationColor": 0,
@@ -657,11 +703,12 @@
             "parameters": {
               "label": "Envelop",
               "running": false,
-              "trigger": false
+              "trigger": false,
+              "reset": false
             },
             "children": {
               "source": {
-                "id": 84,
+                "id": 85,
                 "class": "heronarts.lx.audio.Envelop$Source",
                 "internal": {
                   "modulationColor": 0,
@@ -672,6 +719,7 @@
                   "label": "Source",
                   "running": true,
                   "trigger": false,
+                  "reset": false,
                   "gain": 0.0,
                   "range": 24.0,
                   "attack": 0.0,
@@ -712,7 +760,7 @@
                 "children": {}
               },
               "decode": {
-                "id": 85,
+                "id": 86,
                 "class": "heronarts.lx.audio.Envelop$Decode",
                 "internal": {
                   "modulationColor": 0,
@@ -723,6 +771,7 @@
                   "label": "Decode",
                   "running": true,
                   "trigger": false,
+                  "reset": false,
                   "gain": 0.0,
                   "range": 24.0,
                   "attack": 0.0,
@@ -741,7 +790,7 @@
             }
           },
           "reaper": {
-            "id": 86,
+            "id": 87,
             "class": "heronarts.lx.audio.Reaper",
             "internal": {
               "modulationColor": 0,
@@ -753,6 +802,7 @@
               "label": "Reaper",
               "running": false,
               "trigger": false,
+              "reset": false,
               "meterAttack": 0.0,
               "meterRelease": 0.0,
               "foldMode": 1,
@@ -827,7 +877,7 @@
             "children": {}
           },
           "meter": {
-            "id": 87,
+            "id": 88,
             "class": "heronarts.lx.audio.LXAudioEngine$Meter",
             "internal": {
               "modulationColor": 0,
@@ -838,6 +888,7 @@
               "label": "Meter",
               "running": false,
               "trigger": false,
+              "reset": false,
               "midiSource/index": 0,
               "midiFilter/enabled": true,
               "midiFilter/channel": 16,
@@ -873,7 +924,7 @@
         }
       },
       "mixer": {
-        "id": 88,
+        "id": 89,
         "class": "heronarts.lx.mixer.LXMixerEngine",
         "internal": {
           "modulationColor": 0,
@@ -881,23 +932,24 @@
           "modulationsExpanded": true
         },
         "parameters": {
-          "label": "",
+          "label": "Mixer",
           "crossfader": 0.5,
-          "crossfaderBlendMode": 0,
-          "focusedChannel": 5,
-          "focusedChannelAux": 4,
+          "crossfaderBlendMode": 5,
+          "focusedChannel": 6,
+          "focusedChannelAux": 7,
           "cueA": false,
           "cueB": false,
           "auxA": false,
           "auxB": false,
           "autoMuteDefault": false,
+          "autoMutePatternDefault": false,
           "viewCondensed": false,
           "viewStacked": false,
           "viewDeviceBin": true
         },
         "children": {
           "master": {
-            "id": 96,
+            "id": 97,
             "class": "heronarts.lx.mixer.LXMasterBus",
             "internal": {
               "modulationColor": 0,
@@ -918,7 +970,7 @@
             },
             "children": {
               "modulation": {
-                "id": 97,
+                "id": 98,
                 "class": "heronarts.lx.modulation.LXModulationEngine",
                 "internal": {
                   "modulationColor": 0,
@@ -954,11 +1006,11 @@
             },
             "parameters": {
               "label": "Base",
-              "fader": 0.5,
+              "fader": 0.0,
               "arm": false,
               "selected": false,
               "stopClips": false,
-              "enabled": true,
+              "enabled": false,
               "cue": false,
               "aux": false,
               "crossfadeGroup": 0,
@@ -1037,20 +1089,266 @@
                   "enabled": true,
                   "recall": false,
                   "launch": false,
-                  "compositeMode": 0,
+                  "compositeBlend": 0,
                   "compositeLevel": 1.0,
                   "hasCustomCycleTime": false,
                   "customCycleTimeSecs": 60.0,
+                  "autoMute": true,
+                  "cueActive": false,
+                  "auxActive": false,
                   "color/brightness": 100.0,
-                  "color/saturation": 100.0,
-                  "color/hue": 0.0,
+                  "color/saturation": 83.0859375,
+                  "color/hue": 359.0,
                   "color/mode": 0,
                   "color/mode/name": "STATIC",
-                  "color/index": 1
+                  "color/index": 1,
+                  "compositeMode": 0
                 },
                 "children": {
                   "modulation": {
                     "id": 53553,
+                    "class": "heronarts.lx.modulation.LXModulationEngine",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true
+                    },
+                    "parameters": {
+                      "label": "Modulation"
+                    },
+                    "children": {},
+                    "modulators": [],
+                    "modulations": [],
+                    "triggers": []
+                  }
+                },
+                "deviceVersion": -1,
+                "effects": []
+              },
+              {
+                "id": 54348,
+                "class": "heronarts.lx.pattern.color.GradientPattern",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "expanded": true,
+                  "expandedCue": true,
+                  "expandedAux": true,
+                  "modulationExpanded": false
+                },
+                "parameters": {
+                  "label": "Gradient",
+                  "midiFilter/enabled": true,
+                  "midiFilter/channel": 16,
+                  "midiFilter/channel/name": "OMNI",
+                  "midiFilter/minNote": 0,
+                  "midiFilter/noteRange": 128,
+                  "midiFilter/minVelocity": 1,
+                  "midiFilter/velocityRange": 127,
+                  "view": 0,
+                  "viewPriority": 0,
+                  "enabled": true,
+                  "recall": false,
+                  "launch": false,
+                  "compositeBlend": 0,
+                  "compositeLevel": 0.9357096329331398,
+                  "hasCustomCycleTime": false,
+                  "customCycleTimeSecs": 60.0,
+                  "autoMute": false,
+                  "cueActive": false,
+                  "auxActive": false,
+                  "xAmount": 0.0,
+                  "yAmount": 0.0,
+                  "zAmount": 0.0,
+                  "xOffset": 0.0,
+                  "yOffset": 0.0,
+                  "zOffset": 0.0,
+                  "colorMode": 1,
+                  "colorMode/name": "LINKED",
+                  "blendMode": 0,
+                  "blendMode/name": "RGB",
+                  "gradient": 0.0,
+                  "fixedColor/brightness": 100.0,
+                  "fixedColor/saturation": 80.94400787353516,
+                  "fixedColor/hue": 146.64590378850696,
+                  "xMode": 0,
+                  "xMode/name": "NORMAL",
+                  "yMode": 0,
+                  "yMode/name": "NORMAL",
+                  "zMode": 0,
+                  "zMode/name": "NORMAL",
+                  "paletteIndex": 1,
+                  "paletteStops": 5,
+                  "gradientRange": 360.0,
+                  "saturationRange": 0.0,
+                  "brightnessRange": 0.0,
+                  "gradientClamp": 0,
+                  "gradientClamp/name": "CLAMP",
+                  "gradientPhase": 0.0,
+                  "gradientScale": 1.0,
+                  "gradientCompress": 1.0,
+                  "gradientInvert": false,
+                  "rotate": false,
+                  "yaw": 0.0,
+                  "pitch": 0.0,
+                  "roll": 0.0,
+                  "compositeMode": 0
+                },
+                "children": {
+                  "modulation": {
+                    "id": 54349,
+                    "class": "heronarts.lx.modulation.LXModulationEngine",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true
+                    },
+                    "parameters": {
+                      "label": "Modulation"
+                    },
+                    "children": {},
+                    "modulators": [],
+                    "modulations": [],
+                    "triggers": []
+                  }
+                },
+                "deviceVersion": -1,
+                "effects": []
+              },
+              {
+                "id": 54361,
+                "class": "heronarts.lx.pattern.texture.LifePattern",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "expanded": true,
+                  "expandedCue": true,
+                  "expandedAux": true,
+                  "modulationExpanded": false
+                },
+                "parameters": {
+                  "label": "Life",
+                  "midiFilter/enabled": true,
+                  "midiFilter/channel": 16,
+                  "midiFilter/channel/name": "OMNI",
+                  "midiFilter/minNote": 0,
+                  "midiFilter/noteRange": 128,
+                  "midiFilter/minVelocity": 1,
+                  "midiFilter/velocityRange": 127,
+                  "view": 0,
+                  "viewPriority": 0,
+                  "enabled": true,
+                  "recall": false,
+                  "launch": false,
+                  "compositeBlend": 0,
+                  "compositeLevel": 1.0,
+                  "hasCustomCycleTime": false,
+                  "customCycleTimeSecs": 60.0,
+                  "autoMute": false,
+                  "cueActive": false,
+                  "auxActive": false,
+                  "width": 20,
+                  "height": 20,
+                  "spawnDensity": 0.5,
+                  "speed": 0.5,
+                  "speedRange": 1.0,
+                  "tempoSync": false,
+                  "tempoDivision": 4,
+                  "tempoDivision/name": "QUARTER",
+                  "smooth": 0.5,
+                  "shape": 0.0,
+                  "maxLoops": 2,
+                  "respawn": false,
+                  "minLevel": 0.0,
+                  "maxLevel": 1.0,
+                  "invert": 0.0,
+                  "wrapMode": 0,
+                  "wrapMode/name": "CLIP",
+                  "antiAlias": false,
+                  "sinShaping": false,
+                  "translateX": -0.022890622727572918,
+                  "translateY": 0.0,
+                  "zoom": 1.0,
+                  "expand": 1.0,
+                  "shearX": 0.0,
+                  "shearY": 0.0,
+                  "yaw": 0.0,
+                  "pitch": 0.0,
+                  "roll": 0.0,
+                  "compositeMode": 0
+                },
+                "children": {
+                  "modulation": {
+                    "id": 54362,
+                    "class": "heronarts.lx.modulation.LXModulationEngine",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true
+                    },
+                    "parameters": {
+                      "label": "Modulation"
+                    },
+                    "children": {},
+                    "modulators": [],
+                    "modulations": [],
+                    "triggers": []
+                  }
+                },
+                "deviceVersion": -1,
+                "effects": []
+              },
+              {
+                "id": 54374,
+                "class": "heronarts.lx.pattern.texture.SparklePattern",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "expanded": true,
+                  "expandedCue": true,
+                  "expandedAux": true,
+                  "modulationExpanded": false
+                },
+                "parameters": {
+                  "label": "Sparkle",
+                  "midiFilter/enabled": true,
+                  "midiFilter/channel": 16,
+                  "midiFilter/channel/name": "OMNI",
+                  "midiFilter/minNote": 0,
+                  "midiFilter/noteRange": 128,
+                  "midiFilter/minVelocity": 1,
+                  "midiFilter/velocityRange": 127,
+                  "view": 0,
+                  "viewPriority": 0,
+                  "enabled": true,
+                  "recall": false,
+                  "launch": false,
+                  "compositeBlend": 0,
+                  "compositeLevel": 1.0,
+                  "hasCustomCycleTime": false,
+                  "customCycleTimeSecs": 60.0,
+                  "autoMute": false,
+                  "cueActive": false,
+                  "auxActive": false,
+                  "density": 0.0,
+                  "speed": 0.5,
+                  "variation": 25.0,
+                  "duration": 100.0,
+                  "sharp": 0.0,
+                  "waveshape": 0,
+                  "minInterval": 1.0,
+                  "maxInterval": 1.0,
+                  "minLevel": 75.0,
+                  "maxLevel": 100.0,
+                  "baseLevel": 0.0,
+                  "compositeMode": 0
+                },
+                "children": {
+                  "modulation": {
+                    "id": 54375,
                     "class": "heronarts.lx.modulation.LXModulationEngine",
                     "internal": {
                       "modulationColor": 0,
@@ -1090,7 +1388,7 @@
               "arm": false,
               "selected": false,
               "stopClips": false,
-              "enabled": true,
+              "enabled": false,
               "cue": false,
               "aux": false,
               "crossfadeGroup": 0,
@@ -1169,10 +1467,13 @@
                   "enabled": true,
                   "recall": false,
                   "launch": false,
-                  "compositeMode": 0,
+                  "compositeBlend": 0,
                   "compositeLevel": 1.0,
                   "hasCustomCycleTime": false,
                   "customCycleTimeSecs": 60.0,
+                  "autoMute": true,
+                  "cueActive": false,
+                  "auxActive": false,
                   "density": 28.848370535638683,
                   "speed": 0.2273065455883625,
                   "variation": 49.37890630681068,
@@ -1183,7 +1484,8 @@
                   "maxInterval": 4.0,
                   "minLevel": 75.0,
                   "maxLevel": 100.0,
-                  "baseLevel": 0.0
+                  "baseLevel": 0.0,
+                  "compositeMode": 0
                 },
                 "children": {
                   "modulation": {
@@ -1223,11 +1525,11 @@
             },
             "parameters": {
               "label": "Chevron",
-              "fader": 1.0,
+              "fader": 0.0,
               "arm": false,
               "selected": false,
               "stopClips": false,
-              "enabled": true,
+              "enabled": false,
               "cue": false,
               "aux": false,
               "crossfadeGroup": 0,
@@ -1306,10 +1608,13 @@
                   "enabled": true,
                   "recall": false,
                   "launch": false,
-                  "compositeMode": 0,
+                  "compositeBlend": 0,
                   "compositeLevel": 1.0,
                   "hasCustomCycleTime": false,
                   "customCycleTimeSecs": 60.0,
+                  "autoMute": true,
+                  "cueActive": false,
+                  "auxActive": false,
                   "x": 0.3776562492130324,
                   "y": 0.5,
                   "z": 0.0,
@@ -1331,7 +1636,8 @@
                   "rotate": false,
                   "yaw": 0.0,
                   "pitch": 0.0,
-                  "roll": 0.0
+                  "roll": 0.0,
+                  "compositeMode": 0
                 },
                 "children": {
                   "modulation": {
@@ -1371,11 +1677,11 @@
             },
             "parameters": {
               "label": "Scanner",
-              "fader": 1.0,
+              "fader": 0.0,
               "arm": false,
               "selected": false,
               "stopClips": false,
-              "enabled": true,
+              "enabled": false,
               "cue": false,
               "aux": false,
               "crossfadeGroup": 0,
@@ -1454,13 +1760,17 @@
                   "enabled": true,
                   "recall": false,
                   "launch": false,
-                  "compositeMode": 0,
+                  "compositeBlend": 0,
                   "compositeLevel": 1.0,
                   "hasCustomCycleTime": false,
                   "customCycleTimeSecs": 60.0,
+                  "autoMute": true,
+                  "cueActive": false,
+                  "auxActive": false,
                   "yaw": 97.7203136292519,
                   "pitch": 0.0,
-                  "roll": 0.0
+                  "roll": 0.0,
+                  "compositeMode": 0
                 },
                 "children": {
                   "modulation": {
@@ -1488,6 +1798,7 @@
                           "label": "Noise",
                           "running": true,
                           "trigger": false,
+                          "reset": false,
                           "midiSource/index": 0,
                           "midiFilter/enabled": true,
                           "midiFilter/channel": 16,
@@ -1879,11 +2190,11 @@
             },
             "parameters": {
               "label": "Chase-",
-              "fader": 1.0,
+              "fader": 0.0,
               "arm": false,
               "selected": false,
               "stopClips": false,
-              "enabled": true,
+              "enabled": false,
               "cue": false,
               "aux": false,
               "crossfadeGroup": 0,
@@ -1962,10 +2273,13 @@
                   "enabled": true,
                   "recall": false,
                   "launch": false,
-                  "compositeMode": 0,
+                  "compositeBlend": 0,
                   "compositeLevel": 1.0,
                   "hasCustomCycleTime": false,
                   "customCycleTimeSecs": 60.0,
+                  "autoMute": true,
+                  "cueActive": false,
+                  "auxActive": false,
                   "minChunk": 60,
                   "maxChunk": 60,
                   "chunkSize": 50.0,
@@ -1994,7 +2308,7 @@
                   "swarmSize": 0.36476933383528376,
                   "swarmFade": 61.69140632264316,
                   "swarmBrightness": 89.71875011920929,
-                  "swarmPolarity": 0.0
+                  "compositeMode": 0
                 },
                 "children": {
                   "modulation": {
@@ -2022,6 +2336,7 @@
                           "label": "Noise",
                           "running": true,
                           "trigger": false,
+                          "reset": false,
                           "midiSource/index": 0,
                           "midiFilter/enabled": true,
                           "midiFilter/channel": 16,
@@ -2059,6 +2374,7 @@
                           "label": "Noise",
                           "running": true,
                           "trigger": false,
+                          "reset": false,
                           "midiSource/index": 0,
                           "midiFilter/enabled": true,
                           "midiFilter/channel": 16,
@@ -2162,11 +2478,11 @@
             },
             "parameters": {
               "label": "Chase+",
-              "fader": 1.0,
+              "fader": 0.0,
               "arm": false,
-              "selected": true,
+              "selected": false,
               "stopClips": false,
-              "enabled": true,
+              "enabled": false,
               "cue": false,
               "aux": false,
               "crossfadeGroup": 0,
@@ -2245,10 +2561,13 @@
                   "enabled": true,
                   "recall": false,
                   "launch": false,
-                  "compositeMode": 0,
+                  "compositeBlend": 0,
                   "compositeLevel": 1.0,
                   "hasCustomCycleTime": false,
                   "customCycleTimeSecs": 60.0,
+                  "autoMute": true,
+                  "cueActive": false,
+                  "auxActive": false,
                   "minChunk": 60,
                   "maxChunk": 60,
                   "chunkSize": 50.0,
@@ -2277,7 +2596,7 @@
                   "swarmSize": 0.4694010304447147,
                   "swarmFade": 61.69140632264316,
                   "swarmBrightness": 89.71875011920929,
-                  "swarmPolarity": 0.0
+                  "compositeMode": 0
                 },
                 "children": {
                   "modulation": {
@@ -2305,6 +2624,7 @@
                           "label": "Noise",
                           "running": true,
                           "trigger": false,
+                          "reset": false,
                           "midiSource/index": 0,
                           "midiFilter/enabled": true,
                           "midiFilter/channel": 16,
@@ -2366,19 +2686,870 @@
                 "effects": []
               }
             ]
+          },
+          {
+            "id": 54401,
+            "class": "heronarts.lx.mixer.LXChannel",
+            "internal": {
+              "modulationColor": 0,
+              "modulationControlsExpanded": true,
+              "modulationsExpanded": true,
+              "controlsExpandedCue": true,
+              "controlsExpandedAux": true,
+              "modulationExpanded": false,
+              "controlsExpanded": true,
+              "viewPatternLabel": false
+            },
+            "parameters": {
+              "label": "Banana",
+              "fader": 1.0,
+              "arm": false,
+              "selected": true,
+              "stopClips": false,
+              "enabled": true,
+              "cue": false,
+              "aux": false,
+              "crossfadeGroup": 0,
+              "crossfadeGroup/name": "BYPASS",
+              "blendMode": 4,
+              "autoMute": false,
+              "midiSource/index": 0,
+              "midiFilter/enabled": false,
+              "midiFilter/channel": 16,
+              "midiFilter/channel/name": "OMNI",
+              "midiFilter/minNote": 0,
+              "midiFilter/noteRange": 128,
+              "midiFilter/minVelocity": 1,
+              "midiFilter/velocityRange": 127,
+              "view": 0,
+              "compositeMode": 0,
+              "compositeMode/name": "PLAYLIST",
+              "compositeDampingEnabled": true,
+              "compositeDampingTimeSecs": 0.1,
+              "autoCycleEnabled": false,
+              "autoCycleMode": 0,
+              "autoCycleMode/name": "NEXT",
+              "autoCycleTimeSecs": 60.0,
+              "transitionEnabled": false,
+              "transitionTimeSecs": 5.0,
+              "transitionBlendMode": 0,
+              "focusedPattern": 0,
+              "triggerPatternCycle": false,
+              "launchPatternCycle": false
+            },
+            "children": {
+              "modulation": {
+                "id": 54402,
+                "class": "heronarts.lx.modulation.LXModulationEngine",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true
+                },
+                "parameters": {
+                  "label": "Modulation"
+                },
+                "children": {},
+                "modulators": [],
+                "modulations": [],
+                "triggers": []
+              }
+            },
+            "effects": [],
+            "clips": [],
+            "patternIndex": 0,
+            "patterns": [
+              {
+                "id": 54545,
+                "class": "heronarts.lx.pattern.PatternRack",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "expanded": true,
+                  "expandedCue": true,
+                  "expandedAux": true,
+                  "modulationExpanded": false
+                },
+                "parameters": {
+                  "label": "Rack",
+                  "midiFilter/enabled": false,
+                  "midiFilter/channel": 16,
+                  "midiFilter/channel/name": "OMNI",
+                  "midiFilter/minNote": 0,
+                  "midiFilter/noteRange": 128,
+                  "midiFilter/minVelocity": 1,
+                  "midiFilter/velocityRange": 127,
+                  "view": 0,
+                  "viewPriority": 0,
+                  "enabled": true,
+                  "recall": false,
+                  "launch": false,
+                  "compositeBlend": 0,
+                  "compositeLevel": 1.0,
+                  "hasCustomCycleTime": false,
+                  "customCycleTimeSecs": 60.0,
+                  "autoMute": false,
+                  "cueActive": false,
+                  "auxActive": false,
+                  "compositeMode": 0,
+                  "compositeMode/name": "PLAYLIST",
+                  "compositeDampingEnabled": true,
+                  "compositeDampingTimeSecs": 0.1,
+                  "autoCycleEnabled": false,
+                  "autoCycleMode": 0,
+                  "autoCycleMode/name": "NEXT",
+                  "autoCycleTimeSecs": 60.0,
+                  "transitionEnabled": false,
+                  "transitionTimeSecs": 5.0,
+                  "transitionBlendMode": 0,
+                  "focusedPattern": 0,
+                  "triggerPatternCycle": false,
+                  "launchPatternCycle": false
+                },
+                "children": {
+                  "modulation": {
+                    "id": 54546,
+                    "class": "heronarts.lx.modulation.LXModulationEngine",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true
+                    },
+                    "parameters": {
+                      "label": "Modulation"
+                    },
+                    "children": {},
+                    "modulators": [],
+                    "modulations": [],
+                    "triggers": []
+                  }
+                },
+                "deviceVersion": -1,
+                "effects": [],
+                "patternIndex": 0,
+                "patterns": [
+                  {
+                    "id": 54387,
+                    "class": "heronarts.lx.pattern.image.ImagePattern",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true,
+                      "expanded": true,
+                      "expandedCue": true,
+                      "expandedAux": true,
+                      "modulationExpanded": false
+                    },
+                    "parameters": {
+                      "label": "Image",
+                      "midiFilter/enabled": true,
+                      "midiFilter/channel": 16,
+                      "midiFilter/channel/name": "OMNI",
+                      "midiFilter/minNote": 0,
+                      "midiFilter/noteRange": 128,
+                      "midiFilter/minVelocity": 1,
+                      "midiFilter/velocityRange": 127,
+                      "view": 0,
+                      "viewPriority": 0,
+                      "enabled": true,
+                      "recall": false,
+                      "launch": false,
+                      "compositeBlend": 0,
+                      "compositeLevel": 1.0,
+                      "hasCustomCycleTime": false,
+                      "customCycleTimeSecs": 60.0,
+                      "autoMute": false,
+                      "cueActive": false,
+                      "auxActive": false,
+                      "compositeMode": 0
+                    },
+                    "children": {
+                      "modulation": {
+                        "id": 54388,
+                        "class": "heronarts.lx.modulation.LXModulationEngine",
+                        "internal": {
+                          "modulationColor": 0,
+                          "modulationControlsExpanded": true,
+                          "modulationsExpanded": true
+                        },
+                        "parameters": {
+                          "label": "Modulation"
+                        },
+                        "children": {},
+                        "modulators": [],
+                        "modulations": [],
+                        "triggers": []
+                      },
+                      "image": {
+                        "id": 54400,
+                        "class": "heronarts.lx.pattern.image.ImagePattern$Image",
+                        "internal": {
+                          "modulationColor": 0,
+                          "modulationControlsExpanded": true,
+                          "modulationsExpanded": true
+                        },
+                        "parameters": {
+                          "label": "Image",
+                          "imageMode": 1,
+                          "imageMode/name": "CLIP",
+                          "translateX": 0.0,
+                          "translateY": 0.0,
+                          "translateZ": 0.0,
+                          "yaw": 0.0,
+                          "pitch": 0.0,
+                          "roll": 0.0,
+                          "scale": 1.0,
+                          "scaleRange": 1.0,
+                          "scaleX": 1.0,
+                          "scaleY": 1.0,
+                          "stretchX": 1.0,
+                          "stretchY": 1.0,
+                          "stretchAspect": 0.0,
+                          "scrollX": 0.0,
+                          "scrollY": 0.0,
+                          "fileName": "Images/banana.png",
+                          "reload": false,
+                          "gifAnimating": true,
+                          "gifLooping": true,
+                          "gifCycleTimeMs": 100.0,
+                          "gifRestart": false,
+                          "backgroundMode": 0,
+                          "backgroundMode/name": "BLACK"
+                        },
+                        "children": {}
+                      }
+                    },
+                    "deviceVersion": -1,
+                    "effects": [
+                      {
+                        "id": 54423,
+                        "class": "heronarts.lx.effect.color.ColorMaskEffect",
+                        "internal": {
+                          "modulationColor": 0,
+                          "modulationControlsExpanded": true,
+                          "modulationsExpanded": true,
+                          "expanded": true,
+                          "expandedCue": true,
+                          "expandedAux": true,
+                          "modulationExpanded": false
+                        },
+                        "parameters": {
+                          "label": "Color Mask",
+                          "midiFilter/enabled": true,
+                          "midiFilter/channel": 16,
+                          "midiFilter/channel/name": "OMNI",
+                          "midiFilter/minNote": 0,
+                          "midiFilter/noteRange": 128,
+                          "midiFilter/minVelocity": 1,
+                          "midiFilter/velocityRange": 127,
+                          "view": 0,
+                          "viewPriority": 0,
+                          "enabled": true,
+                          "locked": false,
+                          "depth": 1.0,
+                          "mode": 0,
+                          "mode/name": "MULTIPLY",
+                          "color/brightness": 100.0,
+                          "color/saturation": 77.62369537353516,
+                          "color/hue": 229.07810974121094,
+                          "color/mode": 0,
+                          "color/mode/name": "STATIC",
+                          "color/index": 1
+                        },
+                        "children": {
+                          "modulation": {
+                            "id": 54424,
+                            "class": "heronarts.lx.modulation.LXModulationEngine",
+                            "internal": {
+                              "modulationColor": 0,
+                              "modulationControlsExpanded": true,
+                              "modulationsExpanded": true
+                            },
+                            "parameters": {
+                              "label": "Modulation"
+                            },
+                            "children": {},
+                            "modulators": [],
+                            "modulations": [],
+                            "triggers": []
+                          }
+                        },
+                        "deviceVersion": -1
+                      },
+                      {
+                        "id": 54429,
+                        "class": "heronarts.lx.effect.StrobeEffect",
+                        "internal": {
+                          "modulationColor": 0,
+                          "modulationControlsExpanded": true,
+                          "modulationsExpanded": true,
+                          "expanded": true,
+                          "expandedCue": true,
+                          "expandedAux": true,
+                          "modulationExpanded": false
+                        },
+                        "parameters": {
+                          "label": "Strobe",
+                          "midiFilter/enabled": true,
+                          "midiFilter/channel": 16,
+                          "midiFilter/channel/name": "OMNI",
+                          "midiFilter/minNote": 0,
+                          "midiFilter/noteRange": 128,
+                          "midiFilter/minVelocity": 1,
+                          "midiFilter/velocityRange": 127,
+                          "view": 0,
+                          "viewPriority": 0,
+                          "enabled": true,
+                          "locked": false,
+                          "speed": 0.5,
+                          "depth": 0.5,
+                          "bias": 0.0,
+                          "waveshape": 0,
+                          "tempoSync": false,
+                          "tempoDivision": 4,
+                          "tempoDivision/name": "QUARTER",
+                          "tempoPhaseOffset": 0.0,
+                          "minFrequency": 0.10798046868294478,
+                          "maxFrequency": 1.0
+                        },
+                        "children": {
+                          "modulation": {
+                            "id": 54430,
+                            "class": "heronarts.lx.modulation.LXModulationEngine",
+                            "internal": {
+                              "modulationColor": 0,
+                              "modulationControlsExpanded": true,
+                              "modulationsExpanded": true
+                            },
+                            "parameters": {
+                              "label": "Modulation"
+                            },
+                            "children": {},
+                            "modulators": [],
+                            "modulations": [],
+                            "triggers": []
+                          }
+                        },
+                        "deviceVersion": -1
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": 54433,
+                "class": "heronarts.lx.pattern.image.ImagePattern",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "expanded": true,
+                  "expandedCue": true,
+                  "expandedAux": true,
+                  "modulationExpanded": false
+                },
+                "parameters": {
+                  "label": "Image",
+                  "midiFilter/enabled": true,
+                  "midiFilter/channel": 16,
+                  "midiFilter/channel/name": "OMNI",
+                  "midiFilter/minNote": 0,
+                  "midiFilter/noteRange": 128,
+                  "midiFilter/minVelocity": 1,
+                  "midiFilter/velocityRange": 127,
+                  "view": 0,
+                  "viewPriority": 0,
+                  "enabled": true,
+                  "recall": false,
+                  "launch": false,
+                  "compositeBlend": 0,
+                  "compositeLevel": 1.0,
+                  "hasCustomCycleTime": false,
+                  "customCycleTimeSecs": 60.0,
+                  "autoMute": false,
+                  "cueActive": false,
+                  "auxActive": false,
+                  "compositeMode": 0
+                },
+                "children": {
+                  "modulation": {
+                    "id": 54434,
+                    "class": "heronarts.lx.modulation.LXModulationEngine",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true
+                    },
+                    "parameters": {
+                      "label": "Modulation"
+                    },
+                    "children": {},
+                    "modulators": [],
+                    "modulations": [],
+                    "triggers": []
+                  },
+                  "image": {
+                    "id": 54446,
+                    "class": "heronarts.lx.pattern.image.ImagePattern$Image",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true
+                    },
+                    "parameters": {
+                      "label": "redondos-eyes-blue.jpeg",
+                      "imageMode": 1,
+                      "imageMode/name": "CLIP",
+                      "translateX": 0.0,
+                      "translateY": 0.0,
+                      "translateZ": 0.0,
+                      "yaw": 191.95312426658347,
+                      "pitch": 0.0,
+                      "roll": 0.0,
+                      "scale": 1.0,
+                      "scaleRange": 1.0,
+                      "scaleX": 1.0,
+                      "scaleY": 1.0,
+                      "stretchX": 1.0,
+                      "stretchY": 1.0,
+                      "stretchAspect": 0.0,
+                      "scrollX": 0.0,
+                      "scrollY": 0.0,
+                      "fileName": "/Users/Shared/ledwall/Pictures/redondos-eyes-blue.jpeg",
+                      "reload": false,
+                      "gifAnimating": true,
+                      "gifLooping": true,
+                      "gifCycleTimeMs": 100.0,
+                      "gifRestart": false,
+                      "backgroundMode": 0,
+                      "backgroundMode/name": "BLACK"
+                    },
+                    "children": {}
+                  }
+                },
+                "deviceVersion": -1,
+                "effects": [
+                  {
+                    "id": 54451,
+                    "class": "heronarts.lx.effect.color.ColorMaskEffect",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true,
+                      "expanded": true,
+                      "expandedCue": true,
+                      "expandedAux": true,
+                      "modulationExpanded": false
+                    },
+                    "parameters": {
+                      "label": "Color Mask",
+                      "midiFilter/enabled": true,
+                      "midiFilter/channel": 16,
+                      "midiFilter/channel/name": "OMNI",
+                      "midiFilter/minNote": 0,
+                      "midiFilter/noteRange": 128,
+                      "midiFilter/minVelocity": 1,
+                      "midiFilter/velocityRange": 127,
+                      "view": 0,
+                      "viewPriority": 0,
+                      "enabled": true,
+                      "locked": false,
+                      "depth": 1.0,
+                      "mode": 0,
+                      "mode/name": "MULTIPLY",
+                      "color/brightness": 100.0,
+                      "color/saturation": 43.89973831176758,
+                      "color/hue": 1.93359375,
+                      "color/mode": 0,
+                      "color/mode/name": "STATIC",
+                      "color/index": 1
+                    },
+                    "children": {
+                      "modulation": {
+                        "id": 54452,
+                        "class": "heronarts.lx.modulation.LXModulationEngine",
+                        "internal": {
+                          "modulationColor": 0,
+                          "modulationControlsExpanded": true,
+                          "modulationsExpanded": true
+                        },
+                        "parameters": {
+                          "label": "Modulation"
+                        },
+                        "children": {},
+                        "modulators": [],
+                        "modulations": [],
+                        "triggers": []
+                      }
+                    },
+                    "deviceVersion": -1
+                  },
+                  {
+                    "id": 54447,
+                    "class": "heronarts.lx.effect.StrobeEffect",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true,
+                      "expanded": true,
+                      "expandedCue": true,
+                      "expandedAux": true,
+                      "modulationExpanded": false
+                    },
+                    "parameters": {
+                      "label": "Strobe",
+                      "midiFilter/enabled": true,
+                      "midiFilter/channel": 16,
+                      "midiFilter/channel/name": "OMNI",
+                      "midiFilter/minNote": 0,
+                      "midiFilter/noteRange": 128,
+                      "midiFilter/minVelocity": 1,
+                      "midiFilter/velocityRange": 127,
+                      "view": 0,
+                      "viewPriority": 0,
+                      "enabled": true,
+                      "locked": false,
+                      "speed": 0.17485901423874775,
+                      "depth": 0.5,
+                      "bias": 0.0,
+                      "waveshape": 0,
+                      "tempoSync": false,
+                      "tempoDivision": 4,
+                      "tempoDivision/name": "QUARTER",
+                      "tempoPhaseOffset": 0.0,
+                      "minFrequency": 0.5,
+                      "maxFrequency": 1.0
+                    },
+                    "children": {
+                      "modulation": {
+                        "id": 54448,
+                        "class": "heronarts.lx.modulation.LXModulationEngine",
+                        "internal": {
+                          "modulationColor": 0,
+                          "modulationControlsExpanded": true,
+                          "modulationsExpanded": true
+                        },
+                        "parameters": {
+                          "label": "Modulation"
+                        },
+                        "children": {},
+                        "modulators": [],
+                        "modulations": [],
+                        "triggers": []
+                      }
+                    },
+                    "deviceVersion": -1
+                  }
+                ]
+              },
+              {
+                "id": 54454,
+                "class": "heronarts.lx.pattern.image.ImagePattern",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "expanded": true,
+                  "expandedCue": true,
+                  "expandedAux": true,
+                  "modulationExpanded": false
+                },
+                "parameters": {
+                  "label": "Image",
+                  "midiFilter/enabled": true,
+                  "midiFilter/channel": 16,
+                  "midiFilter/channel/name": "OMNI",
+                  "midiFilter/minNote": 0,
+                  "midiFilter/noteRange": 128,
+                  "midiFilter/minVelocity": 1,
+                  "midiFilter/velocityRange": 127,
+                  "view": 0,
+                  "viewPriority": 0,
+                  "enabled": true,
+                  "recall": false,
+                  "launch": false,
+                  "compositeBlend": 0,
+                  "compositeLevel": 1.0,
+                  "hasCustomCycleTime": false,
+                  "customCycleTimeSecs": 60.0,
+                  "autoMute": false,
+                  "cueActive": false,
+                  "auxActive": false,
+                  "compositeMode": 0
+                },
+                "children": {
+                  "modulation": {
+                    "id": 54455,
+                    "class": "heronarts.lx.modulation.LXModulationEngine",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true
+                    },
+                    "parameters": {
+                      "label": "Modulation"
+                    },
+                    "children": {},
+                    "modulators": [],
+                    "modulations": [],
+                    "triggers": []
+                  },
+                  "image": {
+                    "id": 54467,
+                    "class": "heronarts.lx.pattern.image.ImagePattern$Image",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true
+                    },
+                    "parameters": {
+                      "label": "ohmniscient.png",
+                      "imageMode": 1,
+                      "imageMode/name": "CLIP",
+                      "translateX": 0.0,
+                      "translateY": 0.0,
+                      "translateZ": 0.0,
+                      "yaw": 0.0,
+                      "pitch": 0.0,
+                      "roll": 0.0,
+                      "scale": 1.0,
+                      "scaleRange": 1.0,
+                      "scaleX": 1.0,
+                      "scaleY": 1.0,
+                      "stretchX": 1.0,
+                      "stretchY": 1.0,
+                      "stretchAspect": 0.0,
+                      "scrollX": 0.0,
+                      "scrollY": 0.0,
+                      "fileName": "/Users/Shared/ledwall/Pictures/ohmniscient.png",
+                      "reload": false,
+                      "gifAnimating": true,
+                      "gifLooping": true,
+                      "gifCycleTimeMs": 100.0,
+                      "gifRestart": false,
+                      "backgroundMode": 0,
+                      "backgroundMode/name": "BLACK"
+                    },
+                    "children": {}
+                  }
+                },
+                "deviceVersion": -1,
+                "effects": [
+                  {
+                    "id": 54472,
+                    "class": "heronarts.lx.effect.SparkleEffect",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true,
+                      "expanded": true,
+                      "expandedCue": true,
+                      "expandedAux": true,
+                      "modulationExpanded": false
+                    },
+                    "parameters": {
+                      "label": "Sparkle",
+                      "midiFilter/enabled": true,
+                      "midiFilter/channel": 16,
+                      "midiFilter/channel/name": "OMNI",
+                      "midiFilter/minNote": 0,
+                      "midiFilter/noteRange": 128,
+                      "midiFilter/minVelocity": 1,
+                      "midiFilter/velocityRange": 127,
+                      "view": 0,
+                      "viewPriority": 0,
+                      "enabled": true,
+                      "locked": false,
+                      "amount": 1.0,
+                      "density": 400.0,
+                      "speed": 0.5,
+                      "variation": 25.0,
+                      "duration": 100.0,
+                      "sharp": 0.0,
+                      "waveshape": 0,
+                      "minInterval": 1.0,
+                      "maxInterval": 1.0,
+                      "minLevel": 75.0,
+                      "maxLevel": 100.0,
+                      "maskMode": 0,
+                      "maskMode/name": "MULTIPLY"
+                    },
+                    "children": {
+                      "modulation": {
+                        "id": 54473,
+                        "class": "heronarts.lx.modulation.LXModulationEngine",
+                        "internal": {
+                          "modulationColor": 0,
+                          "modulationControlsExpanded": true,
+                          "modulationsExpanded": true
+                        },
+                        "parameters": {
+                          "label": "Modulation"
+                        },
+                        "children": {},
+                        "modulators": [],
+                        "modulations": [],
+                        "triggers": []
+                      }
+                    },
+                    "deviceVersion": -1
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": 54523,
+            "class": "heronarts.lx.mixer.LXChannel",
+            "internal": {
+              "modulationColor": 0,
+              "modulationControlsExpanded": true,
+              "modulationsExpanded": true,
+              "controlsExpandedCue": true,
+              "controlsExpandedAux": true,
+              "modulationExpanded": false,
+              "controlsExpanded": true,
+              "viewPatternLabel": false
+            },
+            "parameters": {
+              "label": "Particles",
+              "fader": 0.11261160718277097,
+              "arm": false,
+              "selected": false,
+              "stopClips": false,
+              "enabled": true,
+              "cue": false,
+              "aux": false,
+              "crossfadeGroup": 0,
+              "crossfadeGroup/name": "BYPASS",
+              "blendMode": 0,
+              "autoMute": false,
+              "midiSource/index": 0,
+              "midiFilter/enabled": false,
+              "midiFilter/channel": 16,
+              "midiFilter/channel/name": "OMNI",
+              "midiFilter/minNote": 0,
+              "midiFilter/noteRange": 128,
+              "midiFilter/minVelocity": 1,
+              "midiFilter/velocityRange": 127,
+              "view": 0,
+              "compositeMode": 0,
+              "compositeMode/name": "PLAYLIST",
+              "compositeDampingEnabled": true,
+              "compositeDampingTimeSecs": 0.1,
+              "autoCycleEnabled": false,
+              "autoCycleMode": 0,
+              "autoCycleMode/name": "NEXT",
+              "autoCycleTimeSecs": 60.0,
+              "transitionEnabled": false,
+              "transitionTimeSecs": 5.0,
+              "transitionBlendMode": 0,
+              "focusedPattern": 0,
+              "triggerPatternCycle": false,
+              "launchPatternCycle": false
+            },
+            "children": {
+              "modulation": {
+                "id": 54524,
+                "class": "heronarts.lx.modulation.LXModulationEngine",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true
+                },
+                "parameters": {
+                  "label": "Modulation"
+                },
+                "children": {},
+                "modulators": [],
+                "modulations": [],
+                "triggers": []
+              }
+            },
+            "effects": [],
+            "clips": [],
+            "patternIndex": 0,
+            "patterns": [
+              {
+                "id": 54510,
+                "class": "heronarts.lx.script.ScriptPattern",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "expanded": true,
+                  "expandedCue": true,
+                  "expandedAux": true,
+                  "modulationExpanded": false
+                },
+                "parameters": {
+                  "label": "Script",
+                  "midiFilter/enabled": true,
+                  "midiFilter/channel": 16,
+                  "midiFilter/channel/name": "OMNI",
+                  "midiFilter/minNote": 0,
+                  "midiFilter/noteRange": 128,
+                  "midiFilter/minVelocity": 1,
+                  "midiFilter/velocityRange": 127,
+                  "view": 0,
+                  "viewPriority": 0,
+                  "enabled": true,
+                  "recall": false,
+                  "launch": false,
+                  "compositeBlend": 0,
+                  "compositeLevel": 1.0,
+                  "hasCustomCycleTime": false,
+                  "customCycleTimeSecs": 60.0,
+                  "autoMute": false,
+                  "cueActive": false,
+                  "auxActive": false,
+                  "reload": false,
+                  "scriptName": "matrix-stream/warm-particles.js",
+                  "count": 0.28796875465195626,
+                  "rate": 1.0,
+                  "size": 1.0,
+                  "warmth": 0.45511718443594873,
+                  "level": 1.0,
+                  "pulse": true,
+                  "compositeMode": 0
+                },
+                "children": {
+                  "modulation": {
+                    "id": 54511,
+                    "class": "heronarts.lx.modulation.LXModulationEngine",
+                    "internal": {
+                      "modulationColor": 0,
+                      "modulationControlsExpanded": true,
+                      "modulationsExpanded": true
+                    },
+                    "parameters": {
+                      "label": "Modulation"
+                    },
+                    "children": {},
+                    "modulators": [],
+                    "modulations": [],
+                    "triggers": []
+                  }
+                },
+                "deviceVersion": -1,
+                "effects": []
+              }
+            ]
           }
         ]
       },
       "modulation": {
-        "id": 98,
-        "class": "heronarts.lx.modulation.LXModulationEngine",
+        "id": 99,
+        "class": "heronarts.lx.modulation.LXGlobalModulationEngine",
         "internal": {
           "modulationColor": 0,
           "modulationControlsExpanded": true,
           "modulationsExpanded": true
         },
         "parameters": {
-          "label": "Modulation"
+          "label": "Modulation",
+          "arm": false
         },
         "children": {},
         "modulators": [
@@ -2394,6 +3565,7 @@
               "label": "Sparkle-Interval",
               "running": true,
               "trigger": false,
+              "reset": false,
               "midiSource/index": 0,
               "midiFilter/enabled": true,
               "midiFilter/channel": 16,
@@ -2407,13 +3579,15 @@
               "tempoMultiplier": 4,
               "tempoMultiplier/name": "QUARTER",
               "tempoLock": true,
+              "manualBasis": false,
+              "basisIn": 0.0,
               "periodMs": 50489.72651081627,
               "randomMs": 20600.67839829503,
               "chance": 68.51953134755604,
               "triggerOut": false
             },
             "children": {},
-            "basis": 0.17363426675673285
+            "basis": 0.10587574317378558
           },
           {
             "id": 54088,
@@ -2425,8 +3599,9 @@
             },
             "parameters": {
               "label": "Sparkle-Env",
-              "running": false,
+              "running": true,
               "trigger": false,
+              "reset": false,
               "midiSource/index": 0,
               "midiFilter/enabled": true,
               "midiFilter/channel": 16,
@@ -2440,13 +3615,15 @@
               "tempoMultiplier": 4,
               "tempoMultiplier/name": "QUARTER",
               "tempoLock": false,
+              "manualBasis": false,
+              "basisIn": 0.0,
               "clockMode": 0,
               "clockMode/name": "FAST",
               "periodFast": 20559.810318583066,
               "periodSlow": 10000.0
             },
             "children": {},
-            "basis": 1.0,
+            "basis": 0.3218097296364542,
             "stages": [
               {
                 "basis": 0.0,
@@ -2527,8 +3704,633 @@
           }
         ]
       },
+      "timeline": {
+        "id": 100,
+        "class": "heronarts.lx.clip.LXTimelineEngine",
+        "internal": {
+          "modulationColor": 0,
+          "modulationControlsExpanded": true,
+          "modulationsExpanded": true
+        },
+        "parameters": {
+          "label": "Composition",
+          "sync": false,
+          "focusedClip": 0.0
+        },
+        "children": {},
+        "compositions": [
+          {
+            "id": 54322,
+            "class": "heronarts.lx.clip.LXComposition",
+            "internal": {
+              "modulationColor": 0,
+              "modulationControlsExpanded": true,
+              "modulationsExpanded": true,
+              "clipView": 0,
+              "clipView/name": "AUTOMATION",
+              "launchAutomation": false,
+              "zoom": 1.0,
+              "uiPosition": 0.0
+            },
+            "parameters": {
+              "label": "LX",
+              "running": false,
+              "trigger": false,
+              "reset": false,
+              "referenceBpm": 120.0,
+              "timeBase": 1,
+              "timeBase/name": "TEMPO",
+              "launch": false,
+              "stop": false,
+              "loop": false,
+              "length/millis": 0.0,
+              "length/beatCount": 0,
+              "length/beatBasis": 0.0,
+              "loopStart/millis": 0.0,
+              "loopStart/beatCount": 0,
+              "loopStart/beatBasis": 0.0,
+              "loopLength/millis": 0.0,
+              "loopLength/beatCount": 0,
+              "loopLength/beatBasis": 0.0,
+              "playStart/millis": 0.0,
+              "playStart/beatCount": 0,
+              "playStart/beatBasis": 0.0,
+              "playEnd/millis": 0.0,
+              "playEnd/beatCount": 0,
+              "playEnd/beatBasis": 0.0,
+              "insertMarker/millis": 0.0,
+              "insertMarker/beatCount": 0,
+              "insertMarker/beatBasis": 0.0,
+              "snapshotEnabled": false,
+              "snapshotTransitionEnabled": true,
+              "automationEnabled": true,
+              "customSnapshotTransition": false,
+              "prevLocator": false,
+              "nextLocator": false
+            },
+            "children": {
+              "snapshot": {
+                "id": 54323,
+                "class": "heronarts.lx.snapshot.LXClipSnapshot",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true
+                },
+                "parameters": {
+                  "label": "Snapshot",
+                  "transitionTimeSecs": 1.0,
+                  "recall": false
+                },
+                "children": {},
+                "views": []
+              }
+            },
+            "index": 0,
+            "parameterLanes": [
+              {
+                "id": 54324,
+                "class": "heronarts.lx.clip.BusClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Bus"
+                },
+                "children": {},
+                "laneType": "bus",
+                "events": [],
+                "bus": "/lx/mixer/channel/1",
+                "busId": 53533
+              },
+              {
+                "id": 54325,
+                "class": "heronarts.lx.clip.MidiNoteClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false,
+                  "uiZoom ": 4.0,
+                  "uiOffset": 60.0
+                },
+                "parameters": {
+                  "label": "MidiNote"
+                },
+                "children": {},
+                "laneType": "midiNote",
+                "events": [],
+                "bus": "/lx/mixer/channel/1"
+              },
+              {
+                "id": 54326,
+                "class": "heronarts.lx.clip.PatternClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Pattern"
+                },
+                "children": {},
+                "laneType": "pattern",
+                "events": [],
+                "channel": "/lx/mixer/channel/1"
+              },
+              {
+                "id": 54327,
+                "class": "heronarts.lx.clip.BusClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Bus"
+                },
+                "children": {},
+                "laneType": "bus",
+                "events": [],
+                "bus": "/lx/mixer/channel/2",
+                "busId": 53301
+              },
+              {
+                "id": 54328,
+                "class": "heronarts.lx.clip.MidiNoteClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false,
+                  "uiZoom ": 4.0,
+                  "uiOffset": 60.0
+                },
+                "parameters": {
+                  "label": "MidiNote"
+                },
+                "children": {},
+                "laneType": "midiNote",
+                "events": [],
+                "bus": "/lx/mixer/channel/2"
+              },
+              {
+                "id": 54329,
+                "class": "heronarts.lx.clip.PatternClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Pattern"
+                },
+                "children": {},
+                "laneType": "pattern",
+                "events": [],
+                "channel": "/lx/mixer/channel/2"
+              },
+              {
+                "id": 54330,
+                "class": "heronarts.lx.clip.BusClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Bus"
+                },
+                "children": {},
+                "laneType": "bus",
+                "events": [],
+                "bus": "/lx/mixer/channel/3",
+                "busId": 50639
+              },
+              {
+                "id": 54331,
+                "class": "heronarts.lx.clip.MidiNoteClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false,
+                  "uiZoom ": 4.0,
+                  "uiOffset": 60.0
+                },
+                "parameters": {
+                  "label": "MidiNote"
+                },
+                "children": {},
+                "laneType": "midiNote",
+                "events": [],
+                "bus": "/lx/mixer/channel/3"
+              },
+              {
+                "id": 54332,
+                "class": "heronarts.lx.clip.PatternClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Pattern"
+                },
+                "children": {},
+                "laneType": "pattern",
+                "events": [],
+                "channel": "/lx/mixer/channel/3"
+              },
+              {
+                "id": 54333,
+                "class": "heronarts.lx.clip.BusClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Bus"
+                },
+                "children": {},
+                "laneType": "bus",
+                "events": [],
+                "bus": "/lx/mixer/channel/4",
+                "busId": 53765
+              },
+              {
+                "id": 54334,
+                "class": "heronarts.lx.clip.MidiNoteClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false,
+                  "uiZoom ": 4.0,
+                  "uiOffset": 60.0
+                },
+                "parameters": {
+                  "label": "MidiNote"
+                },
+                "children": {},
+                "laneType": "midiNote",
+                "events": [],
+                "bus": "/lx/mixer/channel/4"
+              },
+              {
+                "id": 54335,
+                "class": "heronarts.lx.clip.PatternClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Pattern"
+                },
+                "children": {},
+                "laneType": "pattern",
+                "events": [],
+                "channel": "/lx/mixer/channel/4"
+              },
+              {
+                "id": 54336,
+                "class": "heronarts.lx.clip.BusClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Bus"
+                },
+                "children": {},
+                "laneType": "bus",
+                "events": [],
+                "bus": "/lx/mixer/channel/5",
+                "busId": 54048
+              },
+              {
+                "id": 54337,
+                "class": "heronarts.lx.clip.MidiNoteClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false,
+                  "uiZoom ": 4.0,
+                  "uiOffset": 60.0
+                },
+                "parameters": {
+                  "label": "MidiNote"
+                },
+                "children": {},
+                "laneType": "midiNote",
+                "events": [],
+                "bus": "/lx/mixer/channel/5"
+              },
+              {
+                "id": 54338,
+                "class": "heronarts.lx.clip.PatternClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Pattern"
+                },
+                "children": {},
+                "laneType": "pattern",
+                "events": [],
+                "channel": "/lx/mixer/channel/5"
+              },
+              {
+                "id": 54339,
+                "class": "heronarts.lx.clip.BusClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Bus"
+                },
+                "children": {},
+                "laneType": "bus",
+                "events": [],
+                "bus": "/lx/mixer/channel/6",
+                "busId": 53810
+              },
+              {
+                "id": 54340,
+                "class": "heronarts.lx.clip.MidiNoteClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false,
+                  "uiZoom ": 4.0,
+                  "uiOffset": 60.0
+                },
+                "parameters": {
+                  "label": "MidiNote"
+                },
+                "children": {},
+                "laneType": "midiNote",
+                "events": [],
+                "bus": "/lx/mixer/channel/6"
+              },
+              {
+                "id": 54341,
+                "class": "heronarts.lx.clip.PatternClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Pattern"
+                },
+                "children": {},
+                "laneType": "pattern",
+                "events": [],
+                "channel": "/lx/mixer/channel/6"
+              },
+              {
+                "id": 54420,
+                "class": "heronarts.lx.clip.BusClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Bus"
+                },
+                "children": {},
+                "laneType": "bus",
+                "events": [],
+                "bus": "/lx/mixer/channel/7",
+                "busId": 54401
+              },
+              {
+                "id": 54421,
+                "class": "heronarts.lx.clip.MidiNoteClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false,
+                  "uiZoom ": 4.0,
+                  "uiOffset": 60.0
+                },
+                "parameters": {
+                  "label": "MidiNote"
+                },
+                "children": {},
+                "laneType": "midiNote",
+                "events": [],
+                "bus": "/lx/mixer/channel/7"
+              },
+              {
+                "id": 54422,
+                "class": "heronarts.lx.clip.PatternClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Pattern"
+                },
+                "children": {},
+                "laneType": "pattern",
+                "events": [],
+                "channel": "/lx/mixer/channel/7"
+              },
+              {
+                "id": 54542,
+                "class": "heronarts.lx.clip.BusClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Bus"
+                },
+                "children": {},
+                "laneType": "bus",
+                "events": [],
+                "bus": "/lx/mixer/channel/8",
+                "busId": 54523
+              },
+              {
+                "id": 54543,
+                "class": "heronarts.lx.clip.MidiNoteClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false,
+                  "uiZoom ": 4.0,
+                  "uiOffset": 60.0
+                },
+                "parameters": {
+                  "label": "MidiNote"
+                },
+                "children": {},
+                "laneType": "midiNote",
+                "events": [],
+                "bus": "/lx/mixer/channel/8"
+              },
+              {
+                "id": 54544,
+                "class": "heronarts.lx.clip.PatternClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Pattern"
+                },
+                "children": {},
+                "laneType": "pattern",
+                "events": [],
+                "channel": "/lx/mixer/channel/8"
+              },
+              {
+                "id": 54342,
+                "class": "heronarts.lx.clip.BusClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "Bus"
+                },
+                "children": {},
+                "laneType": "bus",
+                "events": [],
+                "bus": "/lx/mixer/master",
+                "busId": 97
+              },
+              {
+                "id": 54343,
+                "class": "heronarts.lx.clip.GlobalModulationClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "GlobalModulation"
+                },
+                "children": {},
+                "laneType": "modulation",
+                "events": []
+              },
+              {
+                "id": 54344,
+                "class": "heronarts.lx.clip.ColorPaletteClipLane",
+                "internal": {
+                  "modulationColor": 0,
+                  "modulationControlsExpanded": true,
+                  "modulationsExpanded": true,
+                  "uiHeight": 0.0,
+                  "uiExpanded": true,
+                  "uiMaximized": false
+                },
+                "parameters": {
+                  "label": "ColorPalette"
+                },
+                "children": {},
+                "laneType": "colorPalette",
+                "events": []
+              }
+            ],
+            "locators": []
+          }
+        ]
+      },
       "output": {
-        "id": 99,
+        "id": 101,
         "class": "heronarts.lx.LXEngine$Output",
         "internal": {
           "modulationColor": 0,
@@ -2551,7 +4353,7 @@
         "children": {}
       },
       "snapshots": {
-        "id": 101,
+        "id": 103,
         "class": "heronarts.lx.snapshot.LXSnapshotEngine",
         "internal": {
           "modulationColor": 0,
@@ -2583,7 +4385,7 @@
         "snapshots": []
       },
       "dmx": {
-        "id": 102,
+        "id": 104,
         "class": "heronarts.lx.dmx.LXDmxEngine",
         "internal": {
           "modulationColor": 0,
@@ -2592,13 +4394,15 @@
         },
         "parameters": {
           "label": "LX",
+          "artNetReceiveHost": "0.0.0.0",
           "artNetReceivePort": 6454,
-          "artNetReceiveActive": false
+          "artNetReceiveActive": false,
+          "artNetLog": false
         },
         "children": {}
       },
       "midi": {
-        "id": 103,
+        "id": 105,
         "class": "heronarts.lx.midi.LXMidiEngine",
         "internal": {
           "modulationColor": 0,
@@ -2617,7 +4421,7 @@
         "mapping": []
       },
       "osc": {
-        "id": 104,
+        "id": 106,
         "class": "heronarts.lx.osc.LXOscEngine",
         "internal": {
           "modulationColor": 0,
@@ -2643,7 +4447,7 @@
   },
   "externals": {
     "ui": {
-      "leftPaneActiveSection": 1,
+      "leftPaneActiveSection": 0,
       "audioExpanded": true,
       "envelopExpanded": true,
       "reaperExpanded": true,
@@ -2654,19 +4458,27 @@
       "viewsExpanded": true,
       "soundStageExpanded": true,
       "preview": {
-        "animation": false,
-        "animationTime": 1000.0,
         "projection": 0,
+        "projection/name": "PERSPECTIVE",
         "perspective": 60.0,
         "depth": 2.0,
+        "animationTime": 1000.0,
+        "animationEase": 0.5,
+        "animationEaseShape": 0,
+        "animationEaseShape/name": "SINUSOIDAL",
+        "animationClampY": false,
+        "animationMinY": 0.0,
+        "animationMaxY": 10000.0,
+        "animation": false,
         "camera": {
           "active": false,
-          "radius": 2722.4694020752827,
-          "theta": 0.0,
-          "phi": -9.345084659871645,
+          "radius": 29.333549304972365,
+          "theta": 354.25345329381526,
+          "phi": 89.0,
           "x": -6.275827018544078,
           "y": 686.9049835205078,
-          "z": 122.92194515280426
+          "z": 122.92194515280426,
+          "perspective": 60.0
         },
         "cue": [
           {
@@ -2676,7 +4488,8 @@
             "phi": -9.345084659871645,
             "x": -6.275827018544078,
             "y": 686.9049835205078,
-            "z": 122.92194515280426
+            "z": 122.92194515280426,
+            "perspective": 60.0
           },
           {
             "active": false,
@@ -2685,7 +4498,8 @@
             "phi": 0.0,
             "x": 0.0,
             "y": 0.0,
-            "z": 0.0
+            "z": 0.0,
+            "perspective": 60.0
           },
           {
             "active": false,
@@ -2694,7 +4508,8 @@
             "phi": 0.0,
             "x": 0.0,
             "y": 0.0,
-            "z": 0.0
+            "z": 0.0,
+            "perspective": 60.0
           },
           {
             "active": false,
@@ -2703,7 +4518,8 @@
             "phi": 0.0,
             "x": 0.0,
             "y": 0.0,
-            "z": 0.0
+            "z": 0.0,
+            "perspective": 60.0
           },
           {
             "active": false,
@@ -2712,7 +4528,8 @@
             "phi": 0.0,
             "x": 0.0,
             "y": 0.0,
-            "z": 0.0
+            "z": 0.0,
+            "perspective": 60.0
           },
           {
             "active": false,
@@ -2721,9 +4538,31 @@
             "phi": 0.0,
             "x": 0.0,
             "y": 0.0,
-            "z": 0.0
+            "z": 0.0,
+            "perspective": 60.0
           }
         ],
+        "autopilot": {
+          "enabled": false,
+          "radiusPeriod": 15.0,
+          "radiusMin": 120.0,
+          "radiusMax": 120.0,
+          "radiusContrast": 0.0,
+          "radiusMotion": 2,
+          "radiusMotion/name": "NOISE",
+          "thetaPeriod": 60.0,
+          "thetaMin": 0.0,
+          "thetaMax": 360.0,
+          "thetaContrast": 0.0,
+          "thetaMotion": 1,
+          "thetaMotion/name": "CYCLE",
+          "phiPeriod": 15.0,
+          "phiMin": 0.0,
+          "phiMax": 30.0,
+          "phiContrast": 0.0,
+          "phiMotion": 2,
+          "phiMotion/name": "NOISE"
+        },
         "focus": 0,
         "pointCloud": {
           "ledStyle": 0,
@@ -2734,7 +4573,15 @@
           "sparkle": 1.0,
           "sparkleCurve": 2.0,
           "sparkleRotate": 45.0,
+          "directional": 0,
+          "directional/name": "OMNI",
+          "directionalDispersion": 180.0,
+          "directionalContrast": 0.0,
+          "directionalShowNormals": false,
+          "directionalShowNormalsLength": 5.0,
           "contrast": 1.0,
+          "gammaFloor": 1,
+          "gammaPow": 1.0,
           "depthTest": true,
           "useCustomParams": false
         },
@@ -2755,11 +4602,18 @@
         }
       },
       "previewAux": {
-        "animation": false,
-        "animationTime": 1000.0,
         "projection": 0,
+        "projection/name": "PERSPECTIVE",
         "perspective": 60.0,
         "depth": 2.0,
+        "animationTime": 1000.0,
+        "animationEase": 0.5,
+        "animationEaseShape": 0,
+        "animationEaseShape/name": "SINUSOIDAL",
+        "animationClampY": false,
+        "animationMinY": 0.0,
+        "animationMaxY": 10000.0,
+        "animation": false,
         "camera": {
           "active": false,
           "radius": 5299.568359375,
@@ -2767,7 +4621,8 @@
           "phi": 0.0,
           "x": 175.10791015625,
           "y": 809.4619750976562,
-          "z": 183.52838134765625
+          "z": 183.52838134765625,
+          "perspective": 60.0
         },
         "cue": [
           {
@@ -2777,7 +4632,8 @@
             "phi": 0.0,
             "x": 0.0,
             "y": 0.0,
-            "z": 0.0
+            "z": 0.0,
+            "perspective": 60.0
           },
           {
             "active": false,
@@ -2786,7 +4642,8 @@
             "phi": 0.0,
             "x": 0.0,
             "y": 0.0,
-            "z": 0.0
+            "z": 0.0,
+            "perspective": 60.0
           },
           {
             "active": false,
@@ -2795,7 +4652,8 @@
             "phi": 0.0,
             "x": 0.0,
             "y": 0.0,
-            "z": 0.0
+            "z": 0.0,
+            "perspective": 60.0
           },
           {
             "active": false,
@@ -2804,7 +4662,8 @@
             "phi": 0.0,
             "x": 0.0,
             "y": 0.0,
-            "z": 0.0
+            "z": 0.0,
+            "perspective": 60.0
           },
           {
             "active": false,
@@ -2813,7 +4672,8 @@
             "phi": 0.0,
             "x": 0.0,
             "y": 0.0,
-            "z": 0.0
+            "z": 0.0,
+            "perspective": 60.0
           },
           {
             "active": false,
@@ -2822,9 +4682,31 @@
             "phi": 0.0,
             "x": 0.0,
             "y": 0.0,
-            "z": 0.0
+            "z": 0.0,
+            "perspective": 60.0
           }
         ],
+        "autopilot": {
+          "enabled": false,
+          "radiusPeriod": 15.0,
+          "radiusMin": 120.0,
+          "radiusMax": 120.0,
+          "radiusContrast": 0.0,
+          "radiusMotion": 2,
+          "radiusMotion/name": "NOISE",
+          "thetaPeriod": 60.0,
+          "thetaMin": 0.0,
+          "thetaMax": 360.0,
+          "thetaContrast": 0.0,
+          "thetaMotion": 1,
+          "thetaMotion/name": "CYCLE",
+          "phiPeriod": 15.0,
+          "phiMin": 0.0,
+          "phiMax": 30.0,
+          "phiContrast": 0.0,
+          "phiMotion": 2,
+          "phiMotion/name": "NOISE"
+        },
         "focus": 0,
         "pointCloud": {
           "ledStyle": 0,
@@ -2835,7 +4717,15 @@
           "sparkle": 1.0,
           "sparkleCurve": 2.0,
           "sparkleRotate": 45.0,
+          "directional": 0,
+          "directional/name": "OMNI",
+          "directionalDispersion": 180.0,
+          "directionalContrast": 0.0,
+          "directionalShowNormals": false,
+          "directionalShowNormalsLength": 5.0,
           "contrast": 1.0,
+          "gammaFloor": 1,
+          "gammaPow": 1.0,
           "depthTest": true,
           "useCustomParams": false
         },
