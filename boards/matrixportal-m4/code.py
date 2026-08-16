@@ -1,10 +1,15 @@
 # MatrixPortal M4: dual-mode display for 64x32 HUB75 matrix.
 #
 # Modes, switched automatically:
-#   gif    -- no USB stream: loop /play.gif from flash (gifio.OnDiskGif),
-#             so the board runs standalone on any USB power source.
+#   gif    -- no USB stream: loop a gif from flash (gifio.OnDiskGif), so the
+#             board runs standalone on any USB power source. The playlist is
+#             every /gifs/*.gif (alphabetical), or /play.gif if that directory
+#             is absent. The two side buttons switch pattern: UP = next,
+#             DOWN = previous, effective within one frame. The choice is kept
+#             in microcontroller.nvm so it survives unplugging.
 #   stream -- bytes arriving on usb_cdc.data: live frames from bridge.py.
-#             3s of silence falls back to gif mode.
+#             3s of silence falls back to gif mode. Buttons do nothing here;
+#             the host owns the picture.
 #
 # Stream protocol (host -> usb_cdc.data), 8-byte header + payload:
 #   A5 5A C3 3C <len_lo> <len_hi> <~len_lo> <~len_hi> <payload>
@@ -18,12 +23,15 @@
 # displayio TileGrid (RGB565_SWAPPED). Resync after stream interruption
 # scans with bytes.find() at C speed and costs at most one frame.
 
+import os
 import time
 
 import board
+import digitalio
 import displayio
 import framebufferio
 import gifio
+import microcontroller
 import rgbmatrix
 import usb_cdc
 
@@ -31,7 +39,9 @@ WIDTH = 64
 HEIGHT = 32
 FRAME_BYTES = WIDTH * HEIGHT * 2  # RGB565
 MAGIC = b"\xa5\x5a\xc3\x3c"
-GIF_PATH = "/play.gif"
+GIF_DIR = "/gifs"
+GIF_FALLBACK = "/play.gif"  # single-gif layout, still supported
+NVM_SLOT = 1  # nvm[0] is the weather display's metric flag; don't clobber it
 IDLE_S = 3.0  # stream silence before falling back to gif
 
 displayio.release_displays()
@@ -73,6 +83,57 @@ if ser is not None:
     ser.timeout = 0.25  # short waits so idle detection stays responsive
 else:
     print("usb_cdc.data disabled; gif-only mode (RESET runs boot.py)")
+
+# Side buttons: both idle high through internal pull-ups, grounded when
+# pressed. Polled once per gif frame (~40 ms), which is slower than any
+# contact bounce, so edge detection alone debounces them.
+btn_prev = digitalio.DigitalInOut(board.BUTTON_DOWN)
+btn_prev.switch_to_input(pull=digitalio.Pull.UP)
+btn_next = digitalio.DigitalInOut(board.BUTTON_UP)
+btn_next.switch_to_input(pull=digitalio.Pull.UP)
+held = [False, False]
+
+nvm = microcontroller.nvm  # None on boards without one
+
+
+def button_step():
+    """-1 (DOWN), +1 (UP) on a fresh press, else 0."""
+    step = 0
+    for i, io in enumerate((btn_prev, btn_next)):
+        down = not io.value
+        if down != held[i]:
+            held[i] = down
+            if down:
+                step = -1 if i == 0 else 1
+    return step
+
+
+def scan_playlist():
+    """Selectable gifs on flash, alphabetical. Empty if there are none."""
+    try:
+        # Skip macOS AppleDouble sidecars (._name.gif), which are not gifs.
+        names = sorted(
+            n for n in os.listdir(GIF_DIR)
+            if n.endswith(".gif") and not n.startswith(".")
+        )
+    except OSError:
+        names = []
+    if names:
+        return [GIF_DIR + "/" + n for n in names]
+    try:
+        os.stat(GIF_FALLBACK)
+    except OSError:
+        return []
+    return [GIF_FALLBACK]
+
+
+def remember(index):
+    """Persist the selection across power loss (nvm write only on change)."""
+    if nvm is not None and nvm[NVM_SLOT] != index and index < 256:
+        nvm[NVM_SLOT] = index
+
+
+selected = nvm[NVM_SLOT] if nvm is not None else 0
 
 
 def read_exact(mv):
@@ -168,14 +229,19 @@ def stream_until_idle():
             t0 = now
 
 
-def play_gif_until_stream():
-    """Loop the on-flash gif until stream bytes arrive. False if no gif."""
+def play_gif(path):
+    """Play one gif until interrupted.
+
+    Returns 0 when stream bytes arrive, -1/+1 on a button press, None if the
+    file cannot be decoded.
+    """
     try:
-        gif = gifio.OnDiskGif(GIF_PATH)
-    except OSError:
-        return False
+        gif = gifio.OnDiskGif(path)
+    except (OSError, ValueError) as err:
+        print("gif: cannot play %s (%s)" % (path, err))
+        return None
     print("gif: playing %s (%dx%d, %d frames)"
-          % (GIF_PATH, gif.width, gif.height, gif.frame_count))
+          % (path, gif.width, gif.height, gif.frame_count))
     group = displayio.Group()
     group.append(
         displayio.TileGrid(
@@ -186,28 +252,70 @@ def play_gif_until_stream():
         )
     )
     display.root_group = group
+    reason = 0
     try:
         next_t = time.monotonic()
-        while ser is None or ser.in_waiting == 0:
+        report_t = next_t
+        shown = 0
+        while True:
+            if ser is not None and ser.in_waiting:
+                break
+            step = button_step()
+            if step:
+                reason = step
+                break
             delay = gif.next_frame()
             display.refresh(minimum_frames_per_second=0)
+            shown += 1
             next_t += delay
-            d = next_t - time.monotonic()
+            now = time.monotonic()
+            d = next_t - now
             if d > 0:
                 time.sleep(d)
             else:
-                next_t = time.monotonic()
+                next_t = time.monotonic()  # decode slower than gif delay
+            if now - report_t >= 5.0:
+                print("gif: %.1f fps" % (shown / (now - report_t)))
+                shown = 0
+                report_t = now
     finally:
         display.root_group = displayio.Group()  # detach gif bitmap
         gif.deinit()
-    print("gif: stream data arrived")
-    return True
+    print("gif: %s" % ("stream data arrived" if reason == 0 else "button switch"))
+    return reason
+
+
+def gif_mode():
+    """Play the selected gif, honoring the buttons, until the stream starts.
+
+    False means there is nothing playable on flash (yet).
+    """
+    global selected
+    playlist = scan_playlist()
+    if not playlist:
+        return False
+    print("gif: %d in playlist" % len(playlist))
+    selected %= len(playlist)
+    failed = 0
+    while failed < len(playlist):
+        step = play_gif(playlist[selected])
+        if step == 0:
+            return True
+        if step is None:
+            failed += 1  # unreadable: skip forward, give up after a full lap
+            step = 1
+        else:
+            failed = 0
+        selected = (selected + step) % len(playlist)
+        remember(selected)
+    print("gif: no playable gif on flash")
+    return False
 
 
 print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES))
 
 while True:
-    had_gif = play_gif_until_stream()
+    had_gif = gif_mode()
     if ser is None:
         # gif-only mode; if the gif is missing keep the splash and retry.
         time.sleep(1)
