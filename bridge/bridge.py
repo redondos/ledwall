@@ -30,10 +30,12 @@ free-tier 1000-pixel output cap), 16x8 (4x upscale).
 
 import argparse
 import math
+import os
 import socket
 import sys
 import threading
 import time
+from fractions import Fraction
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -161,12 +163,21 @@ def opc_reader(listen: str, port: int, mailbox: LatestFrame, stats: dict):
             print("[opc] client disconnected")
 
 
+# Plasma loops every PLASMA_PERIOD: each wave's angular rate is an integer
+# harmonic of 2*pi/PLASMA_PERIOD (4, 3, 2 -> 2.094, 1.571, 1.047 rad/s, within
+# a few percent of the hand-tuned 2.1/1.7/1.0), so t and t+PERIOD render the
+# same frame (float32 rounding aside: measured max delta 1/255 on one pixel,
+# well under the panel's 4-bit output) and the GIF export needs no crossfade.
+PLASMA_PERIOD = 12.0
+_PLASMA_W = 2.0 * math.pi / PLASMA_PERIOD
+
+
 def _plasma(xx, yy, t) -> np.ndarray:
     """Classic 3-wave plasma, float32 HxWx3 in 0..255."""
     v = (
-        np.sin(xx / 7.0 + t * 2.1)
-        + np.sin(yy / 4.0 - t * 1.7)
-        + np.sin((xx + yy) / 9.0 + t)
+        np.sin(xx / 7.0 + t * (4 * _PLASMA_W))
+        + np.sin(yy / 4.0 - t * (3 * _PLASMA_W))
+        + np.sin((xx + yy) / 9.0 + t * (2 * _PLASMA_W))
     )
     return np.dstack(
         (
@@ -255,72 +266,182 @@ def _text_phase(tc: float) -> tuple[float, float]:
     return eased, eased
 
 
+def _loop_lcm(a: float, b: float) -> float:
+    """Smallest period containing whole numbers of both a and b."""
+    fa = Fraction(a).limit_denominator(1000)
+    fb = Fraction(b).limit_denominator(1000)
+    return float(
+        Fraction(
+            math.lcm(fa.numerator, fb.numerator),
+            math.gcd(fa.denominator, fb.denominator),
+        )
+    )
+
+
+SWEEP_PX_PER_S = 32  # crosses the 64px panel in exactly 2s
+SWEEP_PERIOD = WIDTH / SWEEP_PX_PER_S  # divides the 6s text cycle -> exact loop
+
+
+def _make_sweep(level: float, trail: float):
+    """Single bright column marching right, with a dim one-pixel trail."""
+
+    def render(t):
+        col = int(t * SWEEP_PX_PER_S) % WIDTH
+        px = np.zeros((HEIGHT, WIDTH, 3), dtype=np.float32)
+        px[:, col] = level
+        px[:, (col - 1) % WIDTH] = trail
+        return px
+
+    return render
+
+
+# Particles: a drifting swarm on black, in the spirit of the Chromatik
+# project's Sparkles channel. Every particle moves in a straight line with a
+# perpendicular wobble and a brightness pulse, and each of those motions
+# completes a whole number of cycles per PARTICLE_PERIOD, so the loop is exact
+# with no crossfade and no trail buffer: each glow is stretched along its own
+# direction of travel instead, which is what reads as motion on the panel.
+PARTICLE_PERIOD = 6.0  # matches the text cycle, so captions loop with it
+PARTICLE_COUNT = 32
+PARTICLE_SIGMA = (0.55, 1.1)  # glow radius across travel, pixels
+PARTICLE_STRETCH = (2.0, 3.6)  # how many times longer the glow is along travel
+PARTICLE_WOBBLE = 2.6  # peak perpendicular excursion, pixels
+PARTICLE_CORE = np.array([255.0, 246.0, 228.0], dtype=np.float32)
+PARTICLE_GLOW = np.array([255.0, 138.0, 40.0], dtype=np.float32)
+
+
+def _make_particles(level: float = 1.0):
+    """Drifting particle swarm: (render(t) -> HxWx3 float32 0..255, period).
+
+    Positions wrap on the panel torus, so a particle leaving the right edge
+    glows back in on the left instead of popping.
+    """
+    rng = np.random.default_rng(7)
+    n = PARTICLE_COUNT
+    x0 = rng.uniform(0, WIDTH, n).astype(np.float32)
+    y0 = rng.uniform(0, HEIGHT, n).astype(np.float32)
+    # Whole-panel crossings per loop: integer counts keep the wrap seamless.
+    vx = (rng.choice([-2, -1, 1, 2], n) * WIDTH / PARTICLE_PERIOD).astype(np.float32)
+    vy = (rng.choice([-1, 0, 0, 1], n) * HEIGHT / PARTICLE_PERIOD).astype(np.float32)
+    speed = np.hypot(vx, vy)
+    ux, uy = vx / speed, vy / speed  # along travel
+    nx, ny = -uy, ux  # across travel, also the wobble axis
+    wobble_k = rng.choice([1, 2], n).astype(np.float32)  # cycles per loop
+    wobble_phase = rng.uniform(0, 2 * np.pi, n).astype(np.float32)
+    pulse_k = rng.choice([1, 2, 3], n).astype(np.float32)
+    pulse_phase = rng.uniform(0, 2 * np.pi, n).astype(np.float32)
+    weight = rng.uniform(0.55, 1.0, n).astype(np.float32)
+    sigma = rng.uniform(*PARTICLE_SIGMA, n).astype(np.float32)
+    stretch = rng.uniform(*PARTICLE_STRETCH, n).astype(np.float32)
+    inv_across = 1.0 / (2.0 * sigma * sigma)
+    inv_along = inv_across / (stretch * stretch)
+
+    yy = np.arange(HEIGHT, dtype=np.float32)[:, None, None]
+    xx = np.arange(WIDTH, dtype=np.float32)[None, :, None]
+
+    def render(t):
+        w = np.sin(wobble_k * 2.0 * np.pi * t / PARTICLE_PERIOD + wobble_phase)
+        cx = (x0 + vx * t + PARTICLE_WOBBLE * w * nx) % WIDTH
+        cy = (y0 + vy * t + PARTICLE_WOBBLE * w * ny) % HEIGHT
+        # Signed toroidal deltas: wrap on both axes so edge crossings stay
+        # smooth and the streak keeps its orientation across the seam.
+        dx = (xx - cx + WIDTH * 0.5) % WIDTH - WIDTH * 0.5
+        dy = (yy - cy + HEIGHT * 0.5) % HEIGHT - HEIGHT * 0.5
+        along = dx * ux + dy * uy
+        across = dx * nx + dy * ny
+        glow = np.exp(-(along * along * inv_along + across * across * inv_across))
+        pulse = 0.65 + 0.35 * np.sin(
+            pulse_k * 2.0 * np.pi * t / PARTICLE_PERIOD + pulse_phase
+        )
+        soft = (glow * (weight * pulse)).sum(axis=2)[:, :, None]
+        # Warm halo plus a hot core where a particle actually sits.
+        hot = np.clip(soft - 0.55, 0.0, None) / 0.45
+        out = soft * PARTICLE_GLOW + hot * PARTICLE_CORE
+        np.clip(out, 0.0, 255.0, out=out)
+        return out * level if level != 1.0 else out
+
+    return render, PARTICLE_PERIOD
+
+
+def _make_fire():
+    """Doom-style fire: heat propagates upward with random decay and lateral
+    wander; palette runs black -> red -> orange -> yellow -> white.
+
+    render(t) ignores t: the simulation advances one step per call, so frames
+    must be pulled in order (which both the streamer and the export do).
+    """
+    rng = np.random.default_rng()
+    heat = np.zeros((HEIGHT + 1, WIDTH), dtype=np.int16)
+    stops = [0.0, 0.25, 0.55, 0.85, 1.0]
+    ramp = np.linspace(0.0, 1.0, 256)
+    palette = np.stack(
+        [
+            np.interp(ramp, stops, [0, 160, 255, 255, 255]),
+            np.interp(ramp, stops, [0, 20, 110, 210, 255]),
+            np.interp(ramp, stops, [0, 0, 10, 60, 220]),
+        ],
+        axis=1,
+    ).astype(np.uint8)
+    row_idx = np.arange(HEIGHT)[:, None]
+    col_base = np.arange(WIDTH)[None, :]
+
+    def render(t):
+        heat[HEIGHT] = rng.integers(170, 256, WIDTH)  # flickering fuel row
+        shift = rng.integers(-1, 2, (HEIGHT, WIDTH))
+        decay = rng.integers(0, 14, (HEIGHT, WIDTH), dtype=np.int16)
+        src = heat[1:][row_idx, (col_base + shift) % WIDTH]
+        np.clip(src - decay, 0, 255, out=heat[:HEIGHT])
+        return palette[heat[:HEIGHT].astype(np.uint8)]
+
+    return render
+
+
+def _make_background(bg: str, xx, yy):
+    """Text backdrop: (render(t) -> HxWx3 float32, loop_seconds or None).
+
+    Dimmed so the caption stays legible on top.
+    """
+    if bg == "sweep":
+        return _make_sweep(110.0, 30.0), SWEEP_PERIOD
+    if bg == "fire":
+        fire = _make_fire()
+        return lambda t: fire(t).astype(np.float32) * 0.5, None
+    if bg == "particles":
+        return _make_particles(0.75)
+    return lambda t: _plasma(xx, yy, t) * 0.35, PLASMA_PERIOD
+
+
 def make_test_renderer(pattern: str, text: str = "", bg: str = "plasma"):
     """Build a frame renderer: (render(t) -> HxWx3 uint8, loop_seconds).
 
     loop_seconds is the exact period after which the animation repeats
-    seamlessly, or None for non-periodic patterns (fire, plasma).
+    seamlessly, or None for stochastic/aperiodic patterns (fire, marquee
+    text), which the GIF export instead wraps with a crossfade.
     """
     yy, xx = np.mgrid[0:HEIGHT, 0:WIDTH].astype(np.float32)
-    # Sweep bar at 32 px/s: crosses the 64px panel in exactly 2s, which
-    # divides the 6s text cycle -> seamless GIF loops.
-    sweep_px_per_s = 32
 
     if pattern == "sweep":
-
-        def render(t):
-            col = int(t * sweep_px_per_s) % WIDTH
-            px = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
-            px[:, col] = (255, 255, 255)
-            px[:, (col - 1) % WIDTH] = (60, 60, 60)
-            return px
-
-        return render, WIDTH / sweep_px_per_s
+        sweep = _make_sweep(255.0, 60.0)
+        return lambda t: sweep(t).astype(np.uint8), SWEEP_PERIOD
 
     if pattern == "fire":
-        # Doom-style fire: heat propagates upward with random decay and
-        # lateral wander; palette runs black -> red -> orange -> yellow -> white.
-        rng = np.random.default_rng()
-        heat = np.zeros((HEIGHT + 1, WIDTH), dtype=np.int16)
-        stops = [0.0, 0.25, 0.55, 0.85, 1.0]
-        ramp = np.linspace(0.0, 1.0, 256)
-        palette = np.stack(
-            [
-                np.interp(ramp, stops, [0, 160, 255, 255, 255]),
-                np.interp(ramp, stops, [0, 20, 110, 210, 255]),
-                np.interp(ramp, stops, [0, 0, 10, 60, 220]),
-            ],
-            axis=1,
-        ).astype(np.uint8)
-        row_idx = np.arange(HEIGHT)[:, None]
-        col_base = np.arange(WIDTH)[None, :]
+        return _make_fire(), None
 
-        def render(t):
-            heat[HEIGHT] = rng.integers(170, 256, WIDTH)  # flickering fuel row
-            shift = rng.integers(-1, 2, (HEIGHT, WIDTH))
-            decay = rng.integers(0, 14, (HEIGHT, WIDTH), dtype=np.int16)
-            src = heat[1:][row_idx, (col_base + shift) % WIDTH]
-            np.clip(src - decay, 0, 255, out=heat[:HEIGHT])
-            return palette[heat[:HEIGHT].astype(np.uint8)]
-
-        return render, None
+    if pattern == "particles":
+        particles, period = _make_particles()
+        return lambda t: particles(t).astype(np.uint8), period
 
     if pattern == "text":
         text_levels, text_strip_w, text_static = _build_text_levels(text)
         text_cols = np.arange(WIDTH)
+        backdrop, bg_period = _make_background(bg, xx, yy)
         print(
-            "[test] text %r: %s, strip %dpx"
-            % (text, "static" if text_static else "marquee", text_strip_w)
+            "[test] text %r over %s: %s, strip %dpx"
+            % (text, bg, "static" if text_static else "marquee", text_strip_w)
         )
 
         def render(t):
-            if bg == "sweep":
-                base = np.zeros((HEIGHT, WIDTH, 3), dtype=np.float32)
-                col = int(t * sweep_px_per_s) % WIDTH
-                base[:, col] = (110, 110, 110)
-                base[:, (col - 1) % WIDTH] = (30, 30, 30)
-            else:  # plasma, dimmed under the text
-                base = _plasma(xx, yy, t) * 0.35
+            base = backdrop(t)
             sharp, alpha = _text_phase(t % TEXT_PERIOD)
             if alpha > 0.0:
                 xoff = 0 if text_static else int(t * MARQUEE_PX_PER_S) % text_strip_w
@@ -330,35 +451,50 @@ def make_test_renderer(pattern: str, text: str = "", bg: str = "plasma"):
                 base = base * (1.0 - a) + TEXT_COLOR * a
             return base.astype(np.uint8)
 
-        # Loops when the bg loop divides the text cycle: static sweep-bg does
-        # (2s into 6s); marquee or plasma bg is non-periodic in general.
-        loops = bg == "sweep" and text_static
-        return render, TEXT_PERIOD if loops else None
+        # Text cycle and background both loop -> the combination loops on their
+        # lcm (sweep: 2s into 6s; plasma: 6s and 12s -> 12s). Fire is
+        # stochastic and a marquee's scroll period is arbitrary: aperiodic.
+        loops = text_static and bg_period is not None
+        return render, _loop_lcm(TEXT_PERIOD, bg_period) if loops else None
 
     def render(t):  # plasma
         return _plasma(xx, yy, t).astype(np.uint8)
 
-    return render, None
+    return render, PLASMA_PERIOD
 
 
 def export_gif(path: str, pattern: str, text: str, bg: str, fps: float,
-               seconds: float | None):
-    """Render one loop (or `seconds`) of a test pattern to an animated GIF."""
+               seconds: float | None, crossfade: float = 0.5,
+               colors: int = 256):
+    """Render one loop of a test pattern to an animated GIF.
+
+    Periodic patterns (sweep, plasma, static text) render exactly one period,
+    so the wrap is bit-exact. Aperiodic ones (fire, marquee text) render
+    `seconds` and crossfade the tail into pre-roll frames that lead into
+    frame 0, which hides the seam in the motion.
+    """
     render, loop_s = make_test_renderer(pattern, text, bg)
     duration_ms = 1000.0 / fps
     if abs(duration_ms - round(duration_ms / 10) * 10) > 1e-6:
         print(f"[gif] note: GIF timing is centisecond-quantized; "
               f"prefer --fps 10/20/25/50 (got {fps})")
-    total_s = seconds or loop_s
-    if total_s is None:
-        total_s = 6.0
-        print(f"[gif] '{pattern}' does not loop seamlessly; rendering {total_s}s")
+    exact = seconds is None and loop_s is not None
+    total_s = seconds or loop_s or 6.0
     n = max(1, round(total_s * fps))
+    # Pre-roll: xf frames rendered before the loop body, whose natural
+    # successor is body frame 0; the body's last xf frames fade into them.
+    xf = 0 if exact else min(round(crossfade * fps), n // 2)
+    raw = [render(i / fps).astype(np.float32) for i in range(n + xf)]
+    px = raw[xf:]
+    for k in range(xf):
+        w = (k + 1) / xf
+        j = n - xf + k
+        px[j] = px[j] * (1.0 - w) + raw[k] * w
     frames = [
-        Image.fromarray(render(i / fps), "RGB").convert(
-            "P", palette=Image.Palette.ADAPTIVE
+        Image.fromarray(f.astype(np.uint8), "RGB").convert(
+            "P", palette=Image.Palette.ADAPTIVE, colors=colors
         )
-        for i in range(n)
+        for f in px
     ]
     frames[0].save(
         path,
@@ -368,11 +504,11 @@ def export_gif(path: str, pattern: str, text: str, bg: str, fps: float,
         loop=0,
         optimize=True,
     )
-    import os
-
-    size = os.path.getsize(path)
-    print(f"[gif] wrote {path}: {n} frames @ {fps:g} fps "
-          f"({total_s:g}s loop), {size / 1024:.0f} KB")
+    wrap = "exact loop" if exact else (
+        f"{xf}-frame crossfade wrap" if xf else "hard seam at wrap"
+    )
+    print(f"[gif] wrote {path}: {n} frames @ {fps:g} fps, {colors} colors "
+          f"({total_s:g}s, {wrap}), {os.path.getsize(path) / 1024:.0f} KB")
 
 
 def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict,
@@ -401,11 +537,12 @@ def main():
     ap.add_argument("--listen", default="127.0.0.1", help="OPC bind address")
     ap.add_argument("--opc-port", type=int, default=7890, help="OPC TCP port")
     ap.add_argument("--test", nargs="?", const="plasma",
-                    choices=["plasma", "sweep", "fire", "text"],
+                    choices=["plasma", "sweep", "fire", "particles", "text"],
                     help="generate a test animation instead of serving OPC")
     ap.add_argument("--text", default="LAST CALL",
                     help="caption for --test text (blurs in and out)")
-    ap.add_argument("--bg", default="plasma", choices=["plasma", "sweep"],
+    ap.add_argument("--bg", default="plasma",
+                    choices=["plasma", "sweep", "fire", "particles"],
                     help="background for --test text")
     ap.add_argument("--fps", type=float, default=30.0, help="test-mode frame rate")
     ap.add_argument("--gif", metavar="PATH",
@@ -414,14 +551,21 @@ def main():
     ap.add_argument("--gif-fps", type=float, default=25.0,
                     help="GIF frame rate; use 10/20/25/50 for exact GIF timing")
     ap.add_argument("--seconds", type=float,
-                    help="override GIF length for non-looping patterns")
+                    help="override GIF length (default: one exact loop, or 6s "
+                         "for aperiodic patterns)")
+    ap.add_argument("--gif-crossfade", type=float, default=0.5, metavar="SECONDS",
+                    help="tail crossfade that hides the wrap seam of aperiodic "
+                         "patterns (0 disables); ignored when the loop is exact")
+    ap.add_argument("--gif-colors", type=int, default=256, choices=range(2, 257),
+                    metavar="N", help="palette size per frame; lower shrinks the "
+                                      "file for the device's 2 MB flash")
     args = ap.parse_args()
 
     if args.gif:
         if not args.test:
             sys.exit("--gif requires --test <pattern>")
         export_gif(args.gif, args.test, args.text, args.bg, args.gif_fps,
-                   args.seconds)
+                   args.seconds, args.gif_crossfade, args.gif_colors)
         return
 
     dev = find_data_port(args.port)
