@@ -183,7 +183,9 @@ Installed state on this machine (2026-08-16):
 | Pinned port | `~/.chromatik-mcp/config.json` → `{"port": 3232, "host": "127.0.0.1"}` |
 | Discovery file | `~/.chromatik-mcp/status.json` (pid, port, url, connected) |
 | Client entry | `~/.claude.json` → `mcpServers.chromatik` = `http://127.0.0.1:3232/mcp` |
-| Agent plugin | `~/src/chromatik-mcp` cloned, symlinked to `~/.claude/skills/chromatik` |
+| Agent plugin | `~/src/chromatik-mcp` cloned; local marketplace manifest at `~/src/chromatik-mcp/.claude-plugin/marketplace.json` (see below) |
+| Project profile | `~/.chromatik-mcp/profiles/matrixportal.md` — full survey of `MatrixPortal.lxp` |
+| Image media root | `~/Chromatik/` — `Images/banana.png` here is `matrix-stream/images/banana.png` |
 
 Four things cost real debugging time here; they are worth knowing:
 
@@ -226,8 +228,101 @@ clips, MIDI mappings), inspect (`get_frame`, `get_project_info`,
 `list_channels`), and `save_project`. Full reference:
 [docs/tools.md](https://github.com/oveddan/chromatik-mcp/blob/main/docs/tools.md).
 
-Note that MCP tools and the agent plugin's skills only mount when the *client*
-starts, so a running agent session will not see them until it restarts.
+MCP tools and the agent plugin's skills only mount when the *client* starts, so
+a running agent session will not see them until it restarts.
+
+### Skills do not mount from `~/.claude/skills/`
+
+The upstream README's install (`ln -s …/agent-plugin ~/.claude/skills/chromatik`)
+is Claude Code's `<name>@skills-dir` convention, and it mounted nothing here:
+this harness discovers skills under `~/.claude/plugins/marketplaces/<mp>/skills/`
+and `~/.claude/plugins/cache/<mp>/`. `/plugin marketplace add` could not fix it
+either, because the repo ships no marketplace manifest — only
+`agent-plugin/.claude-plugin/plugin.json`. One was added locally (untracked in
+that clone), so registration is now:
+
+```sh
+# in the client, after a restart
+/plugin marketplace add ~/src/chromatik-mcp
+/plugin install chromatik@chromatik-local
+```
+
+Until that is verified, the fallback costs nothing: read the two skills straight
+off disk — `~/src/chromatik-mcp/agent-plugin/skills/driving-chromatik/SKILL.md`
+(house rules: canonical paths, error codes, undo semantics, the mutate → look →
+adjust loop) and `…/skills/project-profile/SKILL.md` (the profile format).
+
+### Restarts invalidate everything you are holding
+
+Chromatik restarts often here, and each one moves the ground:
+
+- **PIDs and sessions die.** In-flight tool calls fail with a timeout, then
+  socket errors. Recovery is: re-read `status.json`, retry — the harness
+  re-initializes the session — and re-list before reusing any canonical path.
+- **Nothing reaches disk without `save_project`.** Every mutation is
+  in-memory only. A restart discards the whole session's work.
+- **`output.enabled` can come back off** after a restart, upstream of what
+  `get_frame` shows: the frame can look right while the panel stays dark.
+- **Paths are positional.** `/lx/mixer/channel/N` and `…/pattern/N` shift after
+  any add/remove/move.
+
+### Putting artwork on the panel (`ImagePattern`)
+
+`heronarts.lx.pattern.image.ImagePattern` is registered, so arbitrary art —
+stills *and* animated GIFs — can go on the panel over MCP without writing a
+pattern class. Three things are not guessable:
+
+- **The file lives on a child component**, not the pattern:
+  `…/pattern/1/image/fileName`. `list_parameters` on the pattern path only
+  reveals it as a `children` entry.
+- **`fileName` is a `MediaPathParameter` resolved against `~/Chromatik/`.**
+  `"banana.png"` resolves to `~/Chromatik/banana.png`, *not* the project dir;
+  use `"Images/banana.png"`.
+- **A failed load is silent over MCP.** `set_parameter` echoes back the value it
+  stored with no error, while the actual `java.io.IOException: Image file not
+  found` goes only to `~/Chromatik/logs/Chromatik-<timestamp>.log`. `get_frame`
+  returning all-black is the first MCP-visible symptom — check the log, not the
+  echo.
+
+Also on that child: `imageMode` (Clamp/Clip/Tile/Mirror), `translateX/Y/Z`,
+`yaw/pitch/roll`, `scaleX/Y`, `stretchAspect`, `scrollX/Y` — all ordinary
+modulatable parameters — plus `gifAnimating`, `gifLooping` and `gifCycleTimeMs`.
+The flash playlist's GIFs can therefore run *inside* Chromatik as a layer,
+compositing with the noise patterns, instead of only standalone on the device.
+
+Worked example — `images/banana.png`, authored at the model's native 32×16 so
+no resampling happens (`litFraction` came back 0.2246 ≈ 115 of 512 points, the
+art's own 123 lit pixels):
+
+```sh
+cp matrix-stream/images/banana.png ~/Chromatik/Images/
+```
+
+```jsonc
+// add_channel      {"class":"heronarts.lx.pattern.image.ImagePattern"}  -> /lx/mixer/channel/7
+// set_parameter    {"path":"/lx/mixer/channel/7/pattern/1/image/fileName","value":"Images/banana.png"}
+// apply_operations: faders 1-6 -> 0, channel 7 blendMode "Normal", fader 1.0
+// get_frame        {"include_image":true}   <- always look before declaring victory
+```
+
+`add_channel` ignores a `label` argument; set `/lx/mixer/channel/N/label`
+afterwards. Soloing that way is destructive to the mixer's live state — the
+project's own fader positions are **ch1 0.5, ch2 0.0, ch3–ch6 1.0**, and undo
+will not restore them in one step because a batch is one history entry per
+operation.
+
+### What the profile already answers
+
+`~/.chromatik-mcp/profiles/matrixportal.md` is a full six-concern survey of
+`MatrixPortal.lxp` (mixer, colour, effects, per-instance modulation tables,
+global modulation, external control) — read it before re-deriving anything.
+The short version: six single-pattern channels composited by blend mode (two of
+them *subtractive*), no groups, no views, no playlist cycling; all modulation is
+free-running Perlin `NoiseModulator` at full depth onto swarm/plane positions,
+with tempo sync unused everywhere and MIDI/OSC wired off; colour is Static on
+both palette-capable instances, and the one-colour palette has no subscribers.
+The composite renders a dark-red field (`#9c2121` over ~85% of the panel) —
+which is the look the GIF playlist was built to get *away* from.
 
 ## Wire protocol (bridge → device)
 
