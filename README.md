@@ -311,6 +311,48 @@ project's own fader positions are **ch1 0.5, ch2 0.0, ch3–ch6 1.0**, and undo
 will not restore them in one step because a batch is one history entry per
 operation.
 
+### Writing patterns in JavaScript (`ScriptPattern`)
+
+`heronarts.lx.script.ScriptPattern` runs a JS file as a pattern — arbitrary
+per-pixel code with no Java, no build and no restart. `scripts/` here is
+symlinked into Chromatik's script directory, so an edit in this repo is one
+`reload` trigger away from the panel:
+
+```sh
+ln -sfn "$PWD/scripts" ~/Chromatik/Scripts/matrix-stream
+```
+
+```jsonc
+// add_channel   {"class":"heronarts.lx.script.ScriptPattern"}
+// set_parameter {"path":"…/pattern/1/scriptName","value":"matrix-stream/warm-particles.js"}
+// fire_trigger  {"path":"…/pattern/1/reload"}          <- hot reload after every edit
+// get_frame     {"bus":"cue","grid":8,"litThreshold":60}
+```
+
+`scripts/warm-particles.js` is the worked example: the JS port of `bridge.py`'s
+`_make_particles`, so the live show and the flash playlist share one look.
+
+What the environment actually provides (probed, because the shipped examples in
+`~/Chromatik/Scripts/Examples/` only show the happy path):
+
+- **Every `knob()`/`toggle()` becomes a real LX parameter** at
+  `…/pattern/1/<name>`, so a script's controls are modulatable, MIDI-mappable
+  and settable over MCP like any other parameter. This is the whole point.
+- **The engine is Nashorn — ES5.1 only.** No `let`/`const`, no arrow functions,
+  no `Math.imul` (that one cost a debugging round; a bitwise xorshift PRNG
+  replaced it). A parse or runtime error renders the pattern **black**.
+- **Errors go to `~/Chromatik/logs/`, and only there.** `print()` is callable
+  but its output never reached the log file, so debugging by log statement does
+  not work. Encoding answers as pixels and reading them with `get_frame` does.
+- **`renderPoint(point, deltaMs)` is the only hook** — no per-frame callback and
+  no `model`/`lx` global. `point.index` and a positive per-frame `deltaMs` do
+  exist, so per-frame work is hoisted into an `if (point.index <= lastIndex)`
+  branch that fires once per frame instead of 512 times.
+- **`bus: "cue"`** on `get_frame` reads the cue buffer, so a new pattern can be
+  tuned on a cued, fader-at-zero channel without disturbing the main mix.
+- Useful globals seen in the examples: `hsb()`, `gray()`, `lerp()`, `clamp()`,
+  `LXUtils.dist()`, `LXColor.multiply()`, and `point.xn/yn` normalised coords.
+
 ### What the profile already answers
 
 `~/.chromatik-mcp/profiles/matrixportal.md` is a full six-concern survey of
