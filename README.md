@@ -81,7 +81,7 @@ bounded cost:
 | Work | Cost | When |
 |---|---|---|
 | decode + blit (`gifio.OnDiskGif`) | flat 15 ms | every frame |
-| stream probe (`recv_into`, `settimeout(0)`) | one SPI round trip | every 1 s |
+| stream probe (`_available()`-gated read) | one SPI round trip, 1.4 ms measured | every 1 s |
 | stream (re)connect + headers | 350-450 ms, printed | boot, after `NEW`/`BYE`, 10-min cap, failures |
 | WiFi association (`connect_AP`) | 6.5-11 s | boot only, before the first frame |
 | `NEW` → fetch + install | transfer time; panel shows black + progress bar | per new bake |
@@ -106,6 +106,13 @@ function, not a closure.
 - **A black-holed server is rate-limited**: reconnects ride 10→20→40→60 s,
   because each attempt freezes the panel for the socket timeout; any success
   resets the ladder.
+- **An untakeable bake is rate-limited the same way**: a `NEW` whose fetch
+  does not end in an install (failed transfer, refused size, installs-refused
+  diagnostics) backs off on the ladder instead of reconnecting — an instant
+  reconnect just re-earns the same instant `NEW` (measured livelocking at
+  ~1 Hz on 2026-08-17 before this rule existed). With each successful connect
+  resetting the ladder, a persistently refused bake settles at one fetch per
+  10 s — the retired poll's cadence, as the floor instead of the ceiling.
 - **A bad transfer changes nothing**: download to `/server.gif.tmp`,
   validate, then rename; FAT has no atomic replace, so the unlink+rename
   window is kept to microseconds between frames. Truncated or non-GIF bodies
@@ -1160,15 +1167,18 @@ after a rebuild.
   maintenance) to force a full refetch.
 - **`srv: bad download (N of M bytes)` / `srv: refusing N bytes`** → the
   transfer was truncated, the body was not a GIF, or the bake exceeded the
-  700 KB flash budget. The previous `/server.gif` keeps playing and the next
-  `NEW` or reconnect retries; nothing on flash is left half-written.
+  700 KB flash budget. The previous `/server.gif` keeps playing and the bake
+  retries on the not-taken ladder (`srv: bake not taken; retry in Ns` — a
+  flat 10 s while connects keep succeeding); nothing on flash is left
+  half-written.
 - **The loop used to hitch every 10 s** → that was the poll, and it is gone.
   The device is single-threaded: `adafruit_esp32spi` calls block, so any
   network work freezes the render loop. **Measured on hardware 2026-08-17: a
   `304` froze it 447-496 ms** — ~15 SPI command round trips per conditional
   GET, every 10 s (~4.4% of wall time). The replacement holds `GET /stream`
   open and, between frames, spends **one** SPI round trip checking the socket
-  (non-blocking `recv_into` on a `settimeout(0)` socket, every 1 s). What
+  (an `_available()`-gated read — **1.4 ms measured**, every 1 s; see the
+  hardware-truths entry below for why it is not a `settimeout(0)` read). What
   still blocks, and how much:
   - a stream (re)connect — ~350-450 ms, printed (`srv: stream open, N ms`);
     happens at boot, after a `NEW`/`BYE`, at the server's 10-minute cap, and
@@ -1181,11 +1191,14 @@ after a rebuild.
   position, verified `gif: playing` printed once over 2.5 min); an idle
   backoff ramp was tried and reverted because it pushed bake discovery past
   15 s. The stream removes that trade: discovery is one round trip after
-  publish, and the steady cost is a probe. Each `gif:` line still reports the
-  longest single decode+blit in its window plus free heap (`gif: 16.8 fps,
-  worst frame 15 ms, 73504 B free`) — measured 2026-08-17, decode+blit is a
-  flat **15 ms** on every window of a 30-frame 64×32 loop, so a visible pause
-  is never the decoder.
+  publish, and the steady cost is a probe. Each `gif:` line reports the
+  longest single decode+blit in its window, the worst overrun of a frame's
+  scheduled gap (which is where any stall shows up, service work included),
+  and free heap (`gif: 20.1 fps, worst frame 15 ms, worst gap +4 ms,
+  57072 B free`) — measured 2026-08-17 on a held stream: decode+blit a flat
+  **15-16 ms**, worst gap **+4-12 ms** over minutes of quiet hold (+12 ms is
+  a full GC), a reconnect charging its ~50 ms to exactly one gap. A visible
+  pause is never the decoder.
 - **A long pause a few seconds after the panel starts playing** → that was
   association, and it is fixed. `esp.connect_AP` blocks **~6.5-11 s** and the
   first HTTP exchange on a fresh session up to **3.9 s** (versus single-digit
@@ -1210,9 +1223,29 @@ after a rebuild.
   on its last frame until a power cycle (`Code done running`). Both `srv_fetch`
   and `srv_connect` now catch `Exception` — no network fault may cost more than
   one skipped fetch; `stream_connect` catches everything for the same reason.
+- **Hardware truths under the raw stream socket** (probed on-device
+  2026-08-17, NINA 1.2.2, bundle-pinned `.mpy`s — all three found by the
+  probe-first rule, none by reading source):
+  - `sock.connect(("192.0.2.159", 8080))` **fails outright** —
+    hostname-mode `socket_open` dies at the SPI layer (`BrokenPipeError:
+    Expected 01 but got 00`) on this NINA firmware. Resolve first:
+    `pool.getaddrinfo(host, port)[0][4]` → packed IP (2 ms), which is the
+    path `adafruit_requests` always took — why fetches never hit this.
+  - `recv_into` on a `settimeout(0)` socket **spins forever** — the installed
+    bundle predates upstream's `timeout == 0: break`. Hence the client keeps
+    the 3 s timeout as a bound and gates every read on `_available()`; with
+    bytes already buffered, `recv_into` returns without waiting via its
+    `num_read > 0` break.
+  - The quiet-hold path (`n == 0`, no event) executed for the first time ever
+    only after the livelock fix — and immediately raised a latent
+    `NameError`: `stream_service` assigned `srv_last_rx` without declaring it
+    global. A code path that has never run is a code path that has never been
+    tested, however trivial it looks.
 - **Watching the server link with the console attached** → it is normally
   off while USB is connected (the host owns the flash). Set
   `MATRIX_LED_POLL_ON_USB = "1"` in `settings.toml` and the stream runs anyway
-  with installs refused (`srv: 200 with a new bake; not installing`), printing
-  connects and `NEW` handling times. Nothing is written to host-owned flash.
-  Remove the key when done.
+  with installs refused: a stale cache then cycles `srv: stream NEW`,
+  `srv: 200 with a new bake; not installing (host owns flash)`,
+  `srv: bake not taken; retry in 10s` on the ladder, printing connect and
+  `NEW`-handling times. Nothing is written to host-owned flash. Remove the
+  key when done.

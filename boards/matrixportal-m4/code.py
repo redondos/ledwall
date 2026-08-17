@@ -402,7 +402,9 @@ def srv_fetch(release=None, may_install=True):
     so a spurious NEW leaves the player running.
 
     `may_install=False` (POLL_ON_USB diagnostics) answers the same conditional
-    GET but never writes: a 200 is acknowledged and dropped.
+    GET but never writes: a 200 is acknowledged, dropped, and reported False -
+    "not taken" - so the caller backs off instead of re-earning the same
+    instant NEW on every reconnect.
     """
     global srv_dark, srv_jump
     headers = {"Accept": "image/gif"}
@@ -431,7 +433,7 @@ def srv_fetch(release=None, may_install=True):
         if not may_install:
             resp.close()
             print("srv: 200 with a new bake; not installing (host owns flash)")
-            return True
+            return False
         etag = resp.headers.get("etag")
         length = int(resp.headers.get("content-length") or 0)
         if length <= 0 or length > MAX_GIF_BYTES:
@@ -531,7 +533,8 @@ def stream_close(why):
         return
     try:
         srv_sock.close()
-    except OSError:
+    except Exception:  # noqa: BLE001 - esp32spi close raises RuntimeError
+        #   on a wedged co-processor; a close may never take the loop down
         pass
     srv_sock = None
     print("srv: stream closed (%s)" % why)
@@ -554,7 +557,11 @@ def stream_connect():
     try:
         sk = srv_pool.socket()
         sk.settimeout(HTTP_TIMEOUT_S)
-        sk.connect((SRV_HOST, SRV_PORT))
+        # NINA 1.2.2 rejects hostname-mode socket_open outright
+        # (BrokenPipeError at the SPI layer; probed on-device 2026-08-17).
+        # getaddrinfo resolves to a packed IP first — the same path
+        # adafruit_requests takes, and it costs ~2 ms.
+        sk.connect(srv_pool.getaddrinfo(SRV_HOST, SRV_PORT)[0][4])
         req = ("GET /stream HTTP/1.1\r\nHost: %s:%d\r\n"
                "Connection: close\r\nAccept: text/x-led-stream\r\n"
                % (SRV_HOST, SRV_PORT))
@@ -580,18 +587,23 @@ def stream_connect():
         if sk is not None:
             try:
                 sk.close()
-            except OSError:
+            except Exception:  # noqa: BLE001 - close on a wedged ESP raises
+                #   RuntimeError, not OSError; nothing here may escape
                 pass
         print("srv: stream connect failed (%s)" % err)
         return 0
     if not resp.startswith(b"HTTP/1.1 200"):
         try:
             sk.close()
-        except OSError:
+        except Exception:  # noqa: BLE001 - same as above
             pass
         print("srv: stream refused (%s)" % bytes(resp[:16]).decode())
         return -1
-    sk.settimeout(0)  # steady state: every read is one cheap SPI probe
+    # The 3 s timeout stays: this bundle's recv_into spins forever at
+    # settimeout(0) (probed 2026-08-17 - it predates the timeout==0 break
+    # upstream), so non-blocking reads are done by gating on _available()
+    # in stream_service, and the timeout is only the bound on a lying
+    # avail count.
     srv_sock = sk
     srv_last_rx = time.monotonic()
     srv_line_len = 0
@@ -616,7 +628,7 @@ def stream_service(release=None):
 
     `release` is forwarded to srv_fetch: see there for why it matters.
     """
-    global srv_next, srv_fails, srv_got_new, srv_got_bye
+    global srv_next, srv_fails, srv_got_new, srv_got_bye, srv_last_rx
     srv_next = time.monotonic() + STREAM_CHECK_S  # rescheduled again below on
     #   failure paths; this covers the early returns
     if srv_state < 0 or srv_url is None:
@@ -644,8 +656,14 @@ def stream_service(release=None):
         print("srv: stream open, %d ms" % int((time.monotonic() - t0) * 1000))
     while srv_sock is not None:
         try:
-            n = srv_sock.recv_into(srv_rxmv)  # non-blocking: 0 = nothing yet
-        except OSError as err:
+            # _available() is the probe: one SPI round trip, measured
+            # 1.4 ms. recv_into must never touch an idle socket (see
+            # stream_connect); with bytes already buffered it returns
+            # immediately via its num_read>0 break.
+            n = (srv_sock.recv_into(srv_rxmv)
+                 if srv_sock._available() else 0)
+        except Exception as err:  # noqa: BLE001 - esp32spi raises its own
+            #   types (BrokenPipeError, RuntimeError); none may stop the panel
             stream_close("read failed: %s" % err)
             srv_next = time.monotonic()  # reconnect on the next tick
             return
@@ -657,10 +675,25 @@ def stream_service(release=None):
         srv_got_new = False
         stream_close("new bake")  # the server closes after NEW anyway
         t0 = time.monotonic()
-        srv_fetch(release, may_install)
+        ok = srv_fetch(release, may_install)
         print("srv: NEW handled in %d ms"
               % int((time.monotonic() - t0) * 1000))
-        srv_next = time.monotonic()  # reconnect on the next tick
+        if ok:
+            srv_fails = 0
+            srv_next = time.monotonic()  # reconnect: If-None-Match now matches
+        else:
+            # The bake was not taken (failed transfer, refused size, or
+            # installs-refused diagnostics). Reconnecting now would earn the
+            # same instant NEW again - measured livelocking at ~1 Hz on
+            # 2026-08-17 before this branch existed. Ride the ladder instead;
+            # with each reconnect resetting srv_fails, a persistently
+            # untakeable bake settles at one fetch per STREAM_RETRY_S - the
+            # old poll's cadence.
+            srv_fails += 1
+            backoff = min(STREAM_RETRY_S * (2 ** (srv_fails - 1)),
+                          STREAM_RETRY_MAX_S)
+            srv_next = time.monotonic() + backoff
+            print("srv: bake not taken; retry in %ds" % backoff)
     elif srv_got_bye:
         srv_got_bye = False
         stream_close("server cap")
@@ -788,6 +821,21 @@ def stream_until_idle():
             t0 = now
 
 
+
+# Playback report state. Module-level because run_gif returns every
+# STREAM_CHECK_S for a service tick while a stream is held - locals would
+# reset the 5 s report window on every re-entry and the report would only
+# ever fire while the link is down (observed 2026-08-17: one fps line in
+# 195 s). fps_prev_t/fps_prev_delay span re-entries, so "worst gap" charges
+# service work between frames - probes, reconnects - to the frame cadence,
+# which is exactly the number a freeze would show up in.
+fps_t = 0.0  # report window start
+fps_shown = 0  # frames blitted this window
+fps_worst = 0.0  # slowest decode+blit this window
+fps_late = 0.0  # worst overrun of a frame's scheduled gap this window
+fps_prev_t = 0.0  # when the previous frame was blitted (0 = none yet)
+fps_prev_delay = 0.0  # the gap that frame asked for
+
 def open_gif(path):
     """Start decoding `path` onto the panel. Returns the gif, or None.
 
@@ -796,6 +844,11 @@ def open_gif(path):
     position, so resuming is free and the animation never jumps back to
     frame 0.
     """
+    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t
+    fps_t = time.monotonic()
+    fps_shown = 0
+    fps_worst = fps_late = 0.0
+    fps_prev_t = 0.0  # new gif, new cadence: no gap to charge yet
     try:
         gif = gifio.OnDiskGif(path)
     except (OSError, ValueError) as err:
@@ -831,12 +884,8 @@ def run_gif(gif):
     exhausts CircuitPython's fixed pystack (measured: `RuntimeError: pystack
     exhausted` inside _wait_spi_char).
     """
+    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, fps_prev_delay
     next_t = time.monotonic()
-    report_t = next_t
-    shown = 0
-    worst = 0.0  # longest decode+blit in this report window: pauses have to be
-    #   attributed to something, and this separates a slow frame (flash read, gc)
-    #   from a stream connect's ~350-450 ms stall.
     while True:
         if ser is not None and ser.in_waiting:
             return 0
@@ -848,23 +897,33 @@ def run_gif(gif):
         work_t = time.monotonic()
         delay = gif.next_frame()
         display.refresh(minimum_frames_per_second=0)
-        work = time.monotonic() - work_t
-        if work > worst:
-            worst = work
-        shown += 1
-        next_t += delay
         now = time.monotonic()
+        work = now - work_t  # decode+blit: a slow frame (flash read, gc)
+        if work > fps_worst:
+            fps_worst = work
+        if fps_prev_t:
+            # How late was this blit against the gap the previous frame
+            # asked for? Spans run_gif re-entries, so stream probes,
+            # reconnects and fetches land here - the freeze metric.
+            over = (now - fps_prev_t) - fps_prev_delay
+            if over > fps_late:
+                fps_late = over
+        fps_prev_t = now
+        fps_prev_delay = delay
+        fps_shown += 1
+        next_t += delay
         d = next_t - now
         if d > 0:
             time.sleep(d)
         else:
             next_t = time.monotonic()  # decode slower than gif delay
-        if now - report_t >= 5.0:
-            print("gif: %.1f fps, worst frame %d ms, %d B free"
-                  % (shown / (now - report_t), worst * 1000, gc.mem_free()))
-            shown = 0
-            worst = 0.0
-            report_t = now
+        if now - fps_t >= 5.0:
+            print("gif: %.1f fps, worst frame %d ms, worst gap +%d ms, %d B free"
+                  % (fps_shown / (now - fps_t), fps_worst * 1000,
+                     fps_late * 1000, gc.mem_free()))
+            fps_shown = 0
+            fps_worst = fps_late = 0.0
+            fps_t = now
 
 
 def black_hold():
