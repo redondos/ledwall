@@ -60,7 +60,11 @@ SERVER_BASE = os.getenv("MATRIX_LED_SERVER")
 SERVER_GIF = "/server.gif"  # deliberately outside /gifs: sync-gifs.sh owns that
 SERVER_TMP = "/server.gif.tmp"
 ETAG_PATH = "/server.etag"
-POLL_S = 45.0  # steady-state poll interval
+POLL_S = 10.0  # steady-state poll interval while the server answers
+POLL_BACKOFF_S = 60.0  # interval once POLL_FAILS_MAX polls have failed: at 10s
+#   a black-holed server would freeze the panel for the 5s socket timeout on
+#   HALF of all wall-clock time; backing off caps that at ~8%. One success
+#   (even a 304) snaps back to POLL_S.
 POLL_FIRST_S = 5.0  # first poll shortly after boot, so a fresh bake shows up
 HTTP_TIMEOUT_S = 5.0  # per-socket timeout: a dead server costs one frame gap
 WIFI_TIMEOUT_S = 12.0
@@ -356,7 +360,9 @@ def srv_fetch():
 def srv_poll():
     """Ask the server for a newer loop. Never raises; always reschedules."""
     global srv_next, srv_fails, srv_have
-    srv_next = time.monotonic() + POLL_S
+    srv_next = time.monotonic() + (
+        POLL_BACKOFF_S if srv_fails >= POLL_FAILS_MAX else POLL_S
+    )
     if srv_state < 0 or srv_url is None:
         return
     if ser is not None and ser.in_waiting:
@@ -367,6 +373,9 @@ def srv_poll():
     if srv_state == 0 and not srv_connect():
         return
     if srv_fetch():
+        if srv_fails >= POLL_FAILS_MAX:
+            srv_next = time.monotonic() + POLL_S  # recovered: leave backoff now,
+            #   not one cycle late — the entry-time schedule used the old count
         srv_fails = 0
         if not srv_have:
             srv_have = srv_gif_present()  # a healthy 304 restores the cached loop

@@ -32,7 +32,7 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 | Path | Runs on | Purpose |
 |---|---|---|
 | `device/boot.py` | MatrixPortal | Enables the `usb_cdc` **data** channel (2nd serial port) and documents who owns the flash. Runs only on hard reset. |
-| `device/code.py` | MatrixPortal | Tri-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power also polls `led-visualsgen` every 45 s and plays the baked `/server.gif` (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
+| `device/code.py` | MatrixPortal | Tri-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power also polls `led-visualsgen` every 10 s and plays the baked `/server.gif` (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
 | `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → serial writer. Self-contained `uv` script (pyserial, numpy). |
 | `server/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery: imports `bridge.py`'s generators, bakes a 64×32 loop on `POST /pattern`, serves `GET /current.gif` with a strong ETag for the board to poll. See [Server (led-visualsgen)](#server-led-visualsgen). |
 | `server/Dockerfile` | — | `linux/amd64` image for the above. Built from *this* directory, not from `server/` — it copies `bridge/bridge.py` in as well. |
@@ -430,8 +430,8 @@ Who owns the panel, and the flash, depends only on what is plugged in:
 | Situation | Flash owner | What plays | Polling |
 |---|---|---|---|
 | Mac attached (USB data) | the host — `sync-gifs.sh`, `cp code.py` work | live stream when the bridge runs, otherwise `/gifs/` playlist | **off** for the whole session (one `srv:` line says so) |
-| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | `/server.gif` while it is current, otherwise the `/gifs/` playlist | every 45 s (first poll 5 s after boot) |
-| Wall power, server unreachable | CircuitPython | `/server.gif` for two failed polls, then the `/gifs/` playlist | keeps polling at 45 s; a later success (even a `304`) takes the panel back |
+| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | `/server.gif` while it is current, otherwise the `/gifs/` playlist | every 10 s (first poll 5 s after boot) |
+| Wall power, server unreachable | CircuitPython | `/server.gif` for two failed polls, then the `/gifs/` playlist | after three failures the interval backs off to 60 s (a 10 s cadence against a black-holed server would spend half its time in the 5 s socket timeout); one success — even a `304` — snaps back to 10 s and takes the panel back |
 
 Configuration — one new key in `settings.toml` on the device, next to the
 existing `CIRCUITPY_WIFI_SSID` / `CIRCUITPY_WIFI_PASSWORD` (which server mode
@@ -469,10 +469,33 @@ hands the panel back to the local playlist until a *new* etag lands; **three
 consecutive failures** do the same automatically.
 
 Two consequences worth knowing before you stare at the panel: the poll happens
-between GIF frames, so the loop restarts every 45 s (invisible on a looping
+between GIF frames, so the loop restarts every 10 s (invisible on a looping
 animation, obvious on a slow pan), and a fresh download freezes the last frame
 for as long as the transfer takes — a few seconds for a large loop over
 ESP32-SPI. Console lines are all prefixed `srv:`.
+
+### Flash wear — the pattern to avoid
+
+Polls are free: `If-None-Match` means an unchanged loop is a `304` with no
+body and **no flash write**, at any polling rate. What consumes the hardware
+is a **changed etag**: each new bake is a full-file write to `/server.gif`
+(~25–100 erase cycles across data clusters) plus a few cycles on the FAT and
+directory sectors — which are rewritten on *every* change and have **no wear
+leveling** under CircuitPython's FAT filesystem, against ~100k rated erases.
+
+| Change rate | Hot-sector outlook |
+|---|---|
+| A few bakes a day (a human on buzz/telegram) | years to decades — ignore |
+| Dozens a day | still years |
+| **Automated rebake of *changing* content on a timer** (clock face, ticker, cron) | **months — never build this** |
+
+Two design facts keep normal use safe: the server's etag is a content hash,
+so re-baking an identical deterministic pattern produces the same etag and
+writes nothing; and failed or truncated downloads are discarded at the tmp
+file without touching the current loop. If live-ish data on the panel is ever
+wanted, that is a streaming-mode or long-refresh design conversation — not a
+fast rebake cron. (The hermes-side `led-display` skill carries the same
+prohibition.)
 
 `boot.py` deliberately does *not* do the read-write remount: CircuitPython
 starts its USB stack after `boot.py` runs, so `supervisor.runtime.usb_connected`
@@ -546,7 +569,7 @@ ETag); hand it back to `If-None-Match` verbatim.
   mid-download can never see half a GIF, and the etag survives a pod restart —
   a board that reboots with a stored etag still gets its `304`.
 - One bake at a time (a lock), ~2 s for a 150-frame loop on an M2. Reads never
-  take that lock, so the board's 45 s poll is never stuck behind hermes.
+  take that lock, so the board's 10 s poll is never stuck behind hermes.
 
 ### Build and push
 
@@ -641,7 +664,7 @@ after a rebuild.
   storage.remount("/", readonly=False)   # only works on wall power
   os.remove("/server.etag")              # and /server.gif to start from nothing
   ```
-  and Ctrl-D. The next poll (≤45 s) downloads unconditionally.
+  and Ctrl-D. The next poll (≤10 s) downloads unconditionally.
 - **Watch server mode**: every `srv:` line on the console — `srv: new gif, N
   bytes, etag …` on a fresh bake, `srv: http 503` / `srv: fetch failed …` on a
   bad poll, `srv: … polling off` when it has given up for the session.
@@ -721,5 +744,5 @@ after a rebuild.
   transfer was truncated, the body was not a GIF, or the bake exceeded the
   700 KB flash budget. The previous `/server.gif` keeps playing and the next
   poll retries; nothing on flash is left half-written.
-- **The loop hitches every 45 s** → that is the poll: the GIF is closed,
+- **The loop hitches every 10 s** → that is the poll: the GIF is closed,
   the conditional GET runs, playback restarts from frame 0. Nothing is wrong.
