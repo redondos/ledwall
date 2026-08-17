@@ -470,9 +470,15 @@ consecutive failures** do the same automatically.
 
 Two consequences worth knowing before you stare at the panel: the poll happens
 between GIF frames, so the loop restarts every 10 s (invisible on a looping
-animation, obvious on a slow pan), and a fresh download freezes the last frame
-for as long as the transfer takes — a few seconds for a large loop over
-ESP32-SPI. Console lines are all prefixed `srv:`.
+animation, obvious on a slow pan), and a fresh download shows a **black panel
+with a white bottom-row progress bar** for as long as the transfer takes — a
+few seconds for a large loop over ESP32-SPI. That is deliberate: black+bar
+reads as "loading" where a frozen frame read as "hung", and a visible transfer
+is one nobody unplugs mid-write (see the incident in `HANDOFF.md`). The bar
+only ever appears once a `200` body has started — `304`s and connection
+failures never touch the display — and if a transfer dies, the previous loop
+(or the splash, if the flash holds nothing playable) takes the panel back.
+Console lines are all prefixed `srv:`.
 
 ### Flash wear — the pattern to avoid
 

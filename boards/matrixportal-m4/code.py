@@ -95,15 +95,19 @@ hmv = memoryview(header)
 chunk = bytearray(1024)
 chunk_mv = memoryview(chunk)
 
-# Startup splash: dim blue->red diagonal gradient = "alive, no gif, no data".
-for y in range(HEIGHT):
-    for x in range(WIDTH):
-        v = ((x >> 2) << 11) | (y >> 1)
-        i = (y * WIDTH + x) * 2
-        rxbuf[i] = v & 0xFF
-        rxbuf[i + 1] = v >> 8
-fb[:] = rxbuf
-matrix.refresh()
+def splash():
+    """Dim blue->red diagonal gradient = "alive, no gif, no data"."""
+    for y in range(HEIGHT):
+        for x in range(WIDTH):
+            v = ((x >> 2) << 11) | (y >> 1)
+            i = (y * WIDTH + x) * 2
+            rxbuf[i] = v & 0xFF
+            rxbuf[i + 1] = v >> 8
+    fb[:] = rxbuf
+    matrix.refresh()
+
+
+splash()
 
 ser = usb_cdc.data
 if ser is not None:
@@ -176,6 +180,7 @@ srv_etag = None  # last etag we successfully stored, from /server.etag
 srv_have = False  # /server.gif is present and current: play it over the playlist
 srv_override = False  # a button sent us back to the playlist; a new etag clears it
 srv_fails = 0  # consecutive poll failures
+srv_dark = False  # the panel was blanked for a download and not yet repainted
 srv_next = time.monotonic() + POLL_FIRST_S
 
 
@@ -266,14 +271,26 @@ def srv_discard():
 def srv_download(resp, length):
     """Stream the body into SERVER_TMP. Bytes written, or -1 if it is not a gif.
 
+    The panel goes black with a white bottom-row progress bar for the whole
+    transfer. This only ever runs once a 200 body has started, so 304s and
+    connection failures never touch the display; afterwards the next frame
+    blit (the new gif, the old loop, or srv_repaint_fallback's splash)
+    repaints the panel.
+
     Never buffers the whole response: 1 KB at a time, straight to flash.
-    Aborting mid-body leaves unread bytes on the socket; adafruit_requests
+    A dirty reused socket is adafruit_requests' problem: the library
     detects that on the next request (its reused-socket 'H' probe fails),
     drops the socket and retries once, so the next poll is unaffected.
     """
+    global srv_dark
     got = 0
     bad = False
     head = b""  # a short first read must not fail the magic check
+    fb[:] = bytes(FRAME_BYTES)  # loading = black + progress, not a frozen frame
+    matrix.refresh()
+    srv_dark = True
+    lit = 0
+    row = (HEIGHT - 1) * WIDTH * 2  # bottom row, RGB565 little-endian
     with open(SERVER_TMP, "wb") as out:
         for part in resp.iter_content(1024):
             if len(head) < 6:
@@ -286,7 +303,27 @@ def srv_download(resp, length):
                 bad = True  # server oversold Content-Length; distrust the lot
                 break
             out.write(part)
+            want = WIDTH * got // length
+            if want > lit:
+                while lit < want:
+                    o = row + lit * 2
+                    fb[o] = 0xFF
+                    fb[o + 1] = 0xFF
+                    lit += 1
+                matrix.refresh()
     return -1 if bad or len(head) < 6 else got
+
+
+def srv_repaint_fallback():
+    """A failed download may have left the panel black. The gif loop repaints
+    itself on its next frame; only the nothing-playable case needs rescuing,
+    or the panel would sit dark until the next successful poll."""
+    global srv_dark
+    if not srv_dark:
+        return
+    srv_dark = False
+    if not srv_gif_present() and not scan_playlist():
+        splash()
 
 
 def srv_store_etag(etag):
@@ -302,7 +339,7 @@ def srv_store_etag(etag):
 
 def srv_fetch():
     """One conditional GET. True when the server answered usefully."""
-    global srv_have, srv_override
+    global srv_have, srv_override, srv_dark
     headers = {"Accept": "image/gif"}
     if srv_etag and srv_gif_present():
         headers["If-None-Match"] = srv_etag
@@ -329,12 +366,14 @@ def srv_fetch():
         if resp is not None:
             resp.close()
         srv_drop_tmp()
+        srv_repaint_fallback()
         print("srv: fetch failed (%s)" % err)
         return False
     finally:
         gc.collect()
     if got != length:
         srv_drop_tmp()
+        srv_repaint_fallback()
         print("srv: bad download (%d of %d bytes)" % (got, length))
         return False
     try:
@@ -348,8 +387,10 @@ def srv_fetch():
         os.rename(SERVER_TMP, SERVER_GIF)
     except OSError as err:
         srv_drop_tmp()
+        srv_repaint_fallback()
         print("srv: cannot install %s (%s)" % (SERVER_GIF, err))
         return False
+    srv_dark = False  # the fresh gif's first frame repaints on the next blit
     srv_have = True
     srv_override = False  # a new bake always wins the panel back
     srv_store_etag(etag)
