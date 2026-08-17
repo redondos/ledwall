@@ -51,7 +51,9 @@ FRAME_BYTES = WIDTH * HEIGHT * 2  # RGB565
 MAGIC = b"\xa5\x5a\xc3\x3c"
 GIF_DIR = "/gifs"
 GIF_FALLBACK = "/play.gif"  # single-gif layout, still supported
-NVM_SLOT = 1  # nvm[0] is the weather display's metric flag; don't clobber it
+NVM_SLOT = 2  # nvm[0] = weather display's metric flag, nvm[1] = the retired
+#   playlist-index slot (pre-carousel firmware); using a fresh byte means an
+#   old value can never be misread as a carousel position.
 IDLE_S = 3.0  # stream silence before falling back to gif
 
 # Server mode (modality 2). The URL is the pinned LoadBalancer address of the
@@ -165,6 +167,8 @@ def remember(index):
 
 
 selected = nvm[NVM_SLOT] if nvm is not None else 0
+if selected >= 64:
+    selected = 0  # never-written nvm reads 0xFF; start on black, not garbage
 
 
 # --------------------------------------------------------------- server mode
@@ -177,8 +181,7 @@ srv_url = (SERVER_BASE.rstrip("/") + "/current.gif") if SERVER_BASE else None
 srv_session = None  # adafruit_requests.Session, built lazily on the first poll
 srv_state = 0  # 0 = untried, 1 = ready, -1 = off for the rest of this session
 srv_etag = None  # last etag we successfully stored, from /server.etag
-srv_have = False  # /server.gif is present and current: play it over the playlist
-srv_override = False  # a button sent us back to the playlist; a new etag clears it
+srv_jump = False  # a fresh bake landed: jump the carousel to the server slot
 srv_fails = 0  # consecutive poll failures
 srv_dark = False  # the panel was blanked for a download and not yet repainted
 srv_next = time.monotonic() + POLL_FIRST_S
@@ -258,8 +261,7 @@ def srv_drop_tmp():
 
 def srv_discard():
     """Throw away a cached bake we cannot play; the next poll refetches it."""
-    global srv_have, srv_etag
-    srv_have = False
+    global srv_etag
     srv_etag = None
     for path in (SERVER_GIF, ETAG_PATH):
         try:
@@ -339,7 +341,7 @@ def srv_store_etag(etag):
 
 def srv_fetch():
     """One conditional GET. True when the server answered usefully."""
-    global srv_have, srv_override, srv_dark
+    global srv_dark, srv_jump
     headers = {"Accept": "image/gif"}
     if srv_etag and srv_gif_present():
         headers["If-None-Match"] = srv_etag
@@ -391,8 +393,7 @@ def srv_fetch():
         print("srv: cannot install %s (%s)" % (SERVER_GIF, err))
         return False
     srv_dark = False  # the fresh gif's first frame repaints on the next blit
-    srv_have = True
-    srv_override = False  # a new bake always wins the panel back
+    srv_jump = True  # a new bake always wins the panel back
     srv_store_etag(etag)
     print("srv: new gif, %d bytes, etag %s" % (length, etag))
     return True
@@ -400,7 +401,7 @@ def srv_fetch():
 
 def srv_poll():
     """Ask the server for a newer loop. Never raises; always reschedules."""
-    global srv_next, srv_fails, srv_have
+    global srv_next, srv_fails
     srv_next = time.monotonic() + (
         POLL_BACKOFF_S if srv_fails >= POLL_FAILS_MAX else POLL_S
     )
@@ -418,23 +419,16 @@ def srv_poll():
             srv_next = time.monotonic() + POLL_S  # recovered: leave backoff now,
             #   not one cycle late — the entry-time schedule used the old count
         srv_fails = 0
-        if not srv_have:
-            srv_have = srv_gif_present()  # a healthy 304 restores the cached loop
     else:
         srv_fails += 1
-        if srv_fails == POLL_FAILS_MAX and srv_have:
-            srv_have = False
-            print("srv: %d failed polls, back to the local playlist" % srv_fails)
+        if srv_fails == POLL_FAILS_MAX:
+            print("srv: %d failed polls; backing off to %ds"
+                  % (srv_fails, POLL_BACKOFF_S))
 
 
 def srv_due():
     """True when a poll is owed. Checked once per gif frame; must stay cheap."""
     return srv_state >= 0 and srv_url is not None and time.monotonic() >= srv_next
-
-
-def srv_showing():
-    """True when the server gif, not the playlist, owns the panel."""
-    return srv_have and not srv_override
 
 
 def srv_gif_present():
@@ -448,14 +442,13 @@ def srv_gif_present():
 if srv_url is None:
     print("srv: MATRIX_LED_SERVER unset; local playlist only")
 else:
-    srv_have = srv_gif_present()
     try:
         with open(ETAG_PATH) as f:
             srv_etag = f.read(128).strip() or None
     except OSError:
         srv_etag = None
     print("srv: %s, cached gif %s, etag %s"
-          % (srv_url, "yes" if srv_have else "no", srv_etag))
+          % (srv_url, "yes" if srv_gif_present() else "no", srv_etag))
 
 
 def read_exact(mv):
@@ -612,65 +605,83 @@ def play_gif(path):
     return reason
 
 
-def gif_mode():
-    """Play the current gif, honoring the buttons, until the stream starts.
-
-    The server gif (modality 2) outranks the playlist while it is current;
-    a button press hands the panel back to the playlist until a new bake
-    lands. False means there is nothing playable at all right now.
-    """
-    global selected, srv_override
-    playlist = scan_playlist()
-    if playlist:
-        print("gif: %d in playlist" % len(playlist))
-        selected %= len(playlist)
-    failed = 0
+def black_hold():
+    """The "off" slot: dark panel that still honors every interrupt."""
+    fb[:] = bytes(FRAME_BYTES)
+    matrix.refresh()
+    print("gif: black (panel off; buttons, stream and polls still live)")
     while True:
-        server = srv_showing()
-        if not server and not playlist:
-            return False
-        step = play_gif(SERVER_GIF if server else playlist[selected])
+        if ser is not None and ser.in_waiting:
+            return 0
+        step = button_step()
+        if step:
+            return step
+        if srv_due():
+            return 2
+        time.sleep(0.05)
+
+
+def build_slots():
+    """The button carousel: black, the cached server gif, then /gifs."""
+    slots = [None]  # None = the black slot
+    if srv_gif_present():
+        slots.append(SERVER_GIF)
+    slots.extend(scan_playlist())
+    return slots
+
+
+def gif_mode():
+    """Run the carousel until stream bytes arrive.
+
+    UP/DOWN move through build_slots(), wrapping; the position persists in
+    nvm. A fresh bake (srv_jump) pulls the selection to the server slot; an
+    undecodable server gif is discarded so its slot vanishes; undecodable
+    playlist entries are skipped, and a whole failed lap parks on black
+    (which keeps polling) instead of spinning.
+    """
+    global selected, srv_jump
+    failed = 0
+    announced = -1
+    while True:
+        slots = build_slots()
+        if srv_jump:
+            srv_jump = False
+            if SERVER_GIF in slots:
+                selected = slots.index(SERVER_GIF)
+                remember(selected)
+        if len(slots) != announced:
+            announced = len(slots)
+            print("gif: carousel = black, %s%d local"
+                  % ("server, " if SERVER_GIF in slots else "", len(slots) - (2 if SERVER_GIF in slots else 1)))
+        selected %= len(slots)
+        path = slots[selected]
+        step = black_hold() if path is None else play_gif(path)
         if step == 0:
-            return True
+            return
         if step == 2:
+            failed = 0
             srv_poll()
             continue
-        if step is None:
-            if server:
+        if step is None:  # only play_gif returns None
+            if path == SERVER_GIF:
                 print("srv: %s will not decode; dropping it" % SERVER_GIF)
-                srv_discard()  # fall back now, refetch on the next poll
+                srv_discard()
                 continue
-            failed += 1  # unreadable: skip forward, give up after a full lap
+            failed += 1
+            if failed >= len(slots):
+                selected = 0  # a whole bad lap: park on black, keep polling
+                remember(selected)
+                failed = 0
+                continue
             step = 1
         else:
             failed = 0
-            if server:
-                if playlist:
-                    srv_override = True
-                    print("srv: buttons take over; local playlist")
-                continue
-        if failed >= len(playlist):
-            print("gif: no playable gif on flash")
-            return False
-        selected = (selected + step) % len(playlist)
+        selected = (selected + step) % len(slots)
         remember(selected)
 
 
 print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES))
 
 while True:
-    had_gif = gif_mode()
-    if ser is None:
-        # gif-only mode; if the gif is missing keep the splash and retry.
-        if not had_gif and srv_due():
-            srv_poll()
-        time.sleep(1)
-        continue
-    if not had_gif and ser.in_waiting == 0:
-        # Nothing playable: poll when it is due, otherwise wait for a stream.
-        if srv_due():
-            srv_poll()
-        else:
-            time.sleep(0.25)
-        continue
+    gif_mode()  # returns only when stream bytes arrive (never, with no CDC)
     stream_until_idle()

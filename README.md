@@ -94,22 +94,31 @@ bit-exact with no crossfade and no trail buffer.
 ./sync-gifs.sh          # copy the whole playlist to the device's /gifs/
 ```
 
-Then, with no Mac attached (or attached but not streaming):
+Then, with no Mac attached (or attached but not streaming), **UP** = next and
+**DOWN** = previous through a wrapping carousel:
 
-- **UP** = next pattern, **DOWN** = previous, wrapping around. The device
-  polls the buttons once per GIF frame, so a press lands within ~40 ms.
-- Order is the alphabetical filename order, which the `0-`/`1-` prefixes pin
-  down; renumber the files to reorder.
-- The selection is stored in `microcontroller.nvm[1]`, so it survives
-  unplugging: the board comes back up on the pattern you left it on. (`nvm[0]`
-  is left alone; it belongs to the original weather display.)
+| Position | Shows |
+|---|---|
+| black | panel off — but buttons, streaming and server polls all stay live |
+| server | the cached `/server.gif` (present whenever one has been fetched) |
+| gifs | every `/gifs/*.gif`, alphabetical — the `0-`/`1-` prefixes pin the order |
+
+- The device polls the buttons once per GIF frame, so a press lands within
+  ~40 ms; in the black slot, within ~50 ms.
+- **A fresh bake always jumps the carousel to the server slot** — sending
+  content from hermes/the web app overrides whatever was selected, including
+  black. Manual selections stick until the next new bake.
+- The position is stored in `microcontroller.nvm[2]`, so it survives
+  unplugging — black included: a board you turned "off" comes back off.
+  (`nvm[0]` belongs to the weather display, `nvm[1]` to the retired
+  pre-carousel firmware.)
 - Buttons do nothing while the bridge is streaming — the host owns the picture
-  then. The remembered pattern returns 3 s after the stream stops.
+  then. The remembered position returns 3 s after the stream stops.
 - `./sync-gifs.sh gifs/0-particles.gif gifs/2-lastcall-sweep.gif` syncs a
   subset. The script refuses to copy more than fits and replaces the previous
   playlist wholesale.
-- Single-GIF layout still works: with no `/gifs/` directory the device plays
-  `/play.gif`, and the buttons have nothing to switch between.
+- Single-GIF layout still works: with no `/gifs/` directory the carousel is
+  black → server → `/play.gif`.
 
 Re-export or roll your own (no device needed):
 
@@ -430,8 +439,8 @@ Who owns the panel, and the flash, depends only on what is plugged in:
 | Situation | Flash owner | What plays | Polling |
 |---|---|---|---|
 | Mac attached (USB data) | the host — `sync-gifs.sh`, `cp code.py` work | live stream when the bridge runs, otherwise `/gifs/` playlist | **off** for the whole session (one `srv:` line says so) |
-| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | `/server.gif` while it is current, otherwise the `/gifs/` playlist | every 10 s (first poll 5 s after boot) |
-| Wall power, server unreachable | CircuitPython | `/server.gif` for two failed polls, then the `/gifs/` playlist | after three failures the interval backs off to 60 s (a 10 s cadence against a black-holed server would spend half its time in the 5 s socket timeout); one success — even a `304` — snaps back to 10 s and takes the panel back |
+| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | the selected carousel slot (a fresh bake pulls it to the server gif) | every 10 s (first poll 5 s after boot) |
+| Wall power, server unreachable | CircuitPython | whatever the carousel has selected — the cached `/server.gif` stays playable | after three failures the interval backs off to 60 s (a 10 s cadence against a black-holed server would spend half its time in the 5 s socket timeout); one success — even a `304` — snaps back to 10 s |
 
 Configuration — one new key in `settings.toml` on the device, next to the
 existing `CIRCUITPY_WIFI_SSID` / `CIRCUITPY_WIFI_PASSWORD` (which server mode
@@ -464,9 +473,10 @@ buttons keep their existing meaning:
 
 Arbitration, in priority order: **stream beats everything** (a poll is skipped
 outright if `usb_cdc.data` has bytes waiting, and polling never even starts
-while a USB host is attached); a **button press** while the server loop is up
-hands the panel back to the local playlist until a *new* etag lands; **three
-consecutive failures** do the same automatically.
+while a USB host is attached); the **buttons** move a carousel of
+black → server gif → playlist, and a **new etag always pulls the selection
+back to the server slot** — the "your command shows up on the wall"
+guarantee survives manual cycling.
 
 Two consequences worth knowing before you stare at the panel: the poll happens
 between GIF frames, so the loop restarts every 10 s (invisible on a looping
@@ -650,14 +660,15 @@ after a rebuild.
   e.g. `screen /dev/cu.usbmodem101 115200`. The data channel enumerates as the
   second port (`…103`).
 - **Change the playlist**: `./sync-gifs.sh` (replaces `/gifs/`, keeps the
-  remembered selection index). The serial console prints
-  `gif: N in playlist` / `gif: playing /gifs/NAME.gif` on every switch.
-- **Force a playlist entry without pressing buttons** (handy for testing): on
-  the console port, Ctrl-C into the REPL, then
+  remembered carousel position). The serial console prints
+  `gif: carousel = …` / `gif: playing /gifs/NAME.gif` on every switch.
+- **Force a carousel position without pressing buttons** (handy for testing):
+  on the console port, Ctrl-C into the REPL, then
   ```python
-  import microcontroller; microcontroller.nvm[1] = 2   # 0-based playlist index
+  import microcontroller; microcontroller.nvm[2] = 3   # 0=black, 1=server, 2+=gifs
   ```
-  and Ctrl-D to soft-reload. The console then prints which file it opened.
+  and Ctrl-D to soft-reload. The console then prints which slot it opened.
+  (Index 1 means the first gif when no `/server.gif` is cached.)
 - **Point the board at the cluster**: add `MATRIX_LED_SERVER =
   "http://192.0.2.159:8080"` to `/Volumes/CIRCUITPY/settings.toml` (the file
   that already holds the WiFi credentials; it is gitignored on purpose — the
