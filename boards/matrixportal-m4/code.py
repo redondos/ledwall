@@ -62,26 +62,25 @@ SERVER_BASE = os.getenv("MATRIX_LED_SERVER")
 SERVER_GIF = "/server.gif"  # deliberately outside /gifs: sync-gifs.sh owns that
 SERVER_TMP = "/server.gif.tmp"
 ETAG_PATH = "/server.etag"
-POLL_S = 10.0  # interval right after a change: someone is probably iterating
-POLL_IDLE_MAX_S = 60.0  # ceiling once the server keeps answering "unchanged"
-POLL_IDLE_GROWTH = 1.5  # each 304 stretches the interval by this much
-#   Measured 2026-08-17 on the panel: a 304 blocks the render loop for 480 ms
-#   (479-481 across many polls) — ESP32SPI spends it on ~15 SPI command round
-#   trips, and the device is single-threaded, so that time cannot be hidden.
-#   At a flat 10 s that is 4.8% of wall time frozen; stretching to 60 s when
-#   nothing is changing brings it to 0.8% while a fresh bake still lands within
-#   10 s of the one that follows it.
-POLL_BACKOFF_S = 60.0  # interval once POLL_FAILS_MAX polls have failed: at 10s
-#   a black-holed server would freeze the panel for the socket timeout on HALF
-#   of all wall-clock time; backing off caps that at ~8%. One success (even a
-#   304) snaps back to POLL_S.
+POLL_S = 10.0  # steady-state interval, and the value ANY successful poll
+#   returns to — a 304 counts. Discovery latency is the point of this number
+#   (commit 02ae9ae picked 10s over 45s for exactly that reason): an
+#   idle-backoff ramp that stretched it on unchanged answers was tried and
+#   reverted, because it pushed new bakes past 15s. The cost is known and
+#   accepted: a 304 blocks the render loop for 472-496 ms (measured 2026-08-17;
+#   ESP32SPI spends it on ~15 SPI command round trips and the device is
+#   single-threaded, so it cannot be hidden), i.e. ~4.8% of wall time.
+POLL_BACKOFF_MAX_S = 60.0  # ceiling for the failure backoff below
+#   Failures, not idleness, are what earns a longer interval: each consecutive
+#   failure doubles it (10 -> 20 -> 40 -> 60), because a black-holed server
+#   costs HTTP_TIMEOUT_S x2 of frozen panel per attempt. One answer of any kind
+#   snaps straight back to POLL_S.
 POLL_FIRST_S = 5.0  # first poll shortly after boot, so a fresh bake shows up
 HTTP_TIMEOUT_S = 3.0  # per-socket timeout. adafruit_requests retries once on
 #   top of this, so the worst case is ~2x: a failed poll was measured freezing
 #   the panel for 10.9 s at the old 5 s setting.
 WIFI_TIMEOUT_S = 12.0
 MAX_GIF_BYTES = 700 * 1024  # device flash budget; the server caps at the same
-POLL_FAILS_MAX = 3  # consecutive failures before falling back to the playlist
 SLOW_POLL_MS = 500  # a poll slower than this prints its cost; the panel is
 #   frozen for exactly that long, so it is the number to watch when the
 #   animation hitches.
@@ -200,8 +199,7 @@ srv_etag = None  # last etag we successfully stored, from /server.etag
 srv_jump = False  # a fresh bake landed: jump the carousel to the server slot
 srv_fails = 0  # consecutive poll failures
 srv_dark = False  # the panel was blanked for a download and not yet repainted
-srv_interval = POLL_S  # current idle interval, grown on every "unchanged"
-srv_changed = False  # set by srv_fetch when a bake was actually installed
+srv_interval = POLL_S  # current poll interval: POLL_S, doubled per failure
 srv_next = time.monotonic() + POLL_FIRST_S
 
 
@@ -370,7 +368,7 @@ def srv_fetch(release=None, may_install=True):
     `may_install=False` (POLL_ON_USB diagnostics) answers the same conditional
     GET but never writes: a 200 is acknowledged and dropped.
     """
-    global srv_dark, srv_jump, srv_changed
+    global srv_dark, srv_jump
     headers = {"Accept": "image/gif"}
     # Tell the server how large a gif can end up INSTALLED: free space plus
     # the current /server.gif, because the old one is deleted first when a
@@ -465,7 +463,6 @@ def srv_fetch(release=None, may_install=True):
         return False
     srv_dark = False  # the fresh gif's first frame repaints on the next blit
     srv_jump = True  # a new bake always wins the panel back
-    srv_changed = True  # someone is pushing: go back to the fast interval
     srv_store_etag(etag)
     print("srv: new gif, %d bytes, etag %s" % (length, etag))
     return True
@@ -474,21 +471,19 @@ def srv_fetch(release=None, may_install=True):
 def srv_poll(release=None):
     """Ask the server for a newer loop. Never raises; always reschedules.
 
-    Scheduling: POLL_S after a change or a failure-recovery, then stretched by
-    POLL_IDLE_GROWTH on every "unchanged" answer up to POLL_IDLE_MAX_S. Each
-    poll freezes the render loop for its whole duration (measured 480 ms for a
-    304), so the interval is the only lever on how often that shows.
+    Scheduling: POLL_S while the server answers — a 304 is an answer and keeps
+    the interval there, because discovery latency is what this number buys.
+    Consecutive failures double it up to POLL_BACKOFF_MAX_S, since each failed
+    attempt freezes the render loop for the socket timeout (x2 with the retry
+    adafruit_requests does internally); the first success resets it.
 
     `release` is forwarded to srv_fetch: see there for why it matters.
     """
-    global srv_next, srv_fails, srv_interval, srv_changed
-    srv_next = time.monotonic() + (
-        POLL_BACKOFF_S if srv_fails >= POLL_FAILS_MAX else srv_interval
-    )
+    global srv_next, srv_fails, srv_interval
+    srv_next = time.monotonic() + srv_interval  # rescheduled again on the way
+    #   out; this covers the early returns below
     if srv_state < 0 or srv_url is None:
         return
-    if ser is not None and ser.in_waiting:
-        return  # a stream always outranks the server
     may_install = flash_writable()
     if not may_install and not POLL_ON_USB:
         srv_off("flash is host-owned (USB attached)")
@@ -503,22 +498,14 @@ def srv_poll(release=None):
         # something (in which case the download's progress bar owns the panel).
         print("srv: poll %d ms%s" % (cost, "" if ok else " (failed)"))
     if ok:
-        if srv_changed:
-            srv_changed = False
-            srv_interval = POLL_S  # a push just landed: stay responsive
-        elif srv_interval < POLL_IDLE_MAX_S:
-            srv_interval = min(srv_interval * POLL_IDLE_GROWTH, POLL_IDLE_MAX_S)
-        if srv_fails >= POLL_FAILS_MAX:
-            srv_next = time.monotonic() + POLL_S  # recovered: leave backoff now,
-            #   not one cycle late — the entry-time schedule used the old count
         srv_fails = 0
-        srv_next = time.monotonic() + srv_interval
+        srv_interval = POLL_S  # any answer, 304 included, restores the cadence
     else:
         srv_fails += 1
-        srv_interval = POLL_S  # a failure is not evidence of an idle server
-        if srv_fails == POLL_FAILS_MAX:
-            print("srv: %d failed polls; backing off to %ds"
-                  % (srv_fails, POLL_BACKOFF_S))
+        srv_interval = min(POLL_S * (2 ** srv_fails), POLL_BACKOFF_MAX_S)
+        print("srv: %d failed poll%s; next in %ds"
+              % (srv_fails, "" if srv_fails == 1 else "s", srv_interval))
+    srv_next = time.monotonic() + srv_interval
 
 
 def srv_due():
@@ -684,6 +671,9 @@ def run_gif(gif):
     next_t = time.monotonic()
     report_t = next_t
     shown = 0
+    worst = 0.0  # longest decode+blit in this report window: pauses have to be
+    #   attributed to something, and this separates a slow frame (flash read, gc)
+    #   from the poll's own ~480 ms stall.
     while True:
         if ser is not None and ser.in_waiting:
             return 0
@@ -692,8 +682,12 @@ def run_gif(gif):
             return step
         if srv_due():
             return 2
+        work_t = time.monotonic()
         delay = gif.next_frame()
         display.refresh(minimum_frames_per_second=0)
+        work = time.monotonic() - work_t
+        if work > worst:
+            worst = work
         shown += 1
         next_t += delay
         now = time.monotonic()
@@ -703,8 +697,10 @@ def run_gif(gif):
         else:
             next_t = time.monotonic()  # decode slower than gif delay
         if now - report_t >= 5.0:
-            print("gif: %.1f fps" % (shown / (now - report_t)))
+            print("gif: %.1f fps, worst frame %d ms, %d B free"
+                  % (shown / (now - report_t), worst * 1000, gc.mem_free()))
             shown = 0
+            worst = 0.0
             report_t = now
 
 
