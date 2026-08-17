@@ -418,6 +418,13 @@ The third way to get pixels on the panel: `led-visualsgen` (namespace
 `visuals`, homelab gitops) bakes a 64×32 GIF loop in the cluster and the
 board fetches it over WiFi — no Mac, no bridge, no cable except power.
 
+Verified end-to-end on hardware 2026-08-16: `POST /pattern {"test":"text",
+"text":"K8S OK","bg":"fire"}` against the cluster, board moved to wall power,
+panel picked the loop up on its first poll and played it. The USB-attached
+arbitration (`gif: server poll due` → `srv: flash is host-owned (USB
+attached); polling off`) was captured verbatim on the serial console the same
+day.
+
 Who owns the panel, and the flash, depends only on what is plugged in:
 
 | Situation | Flash owner | What plays | Polling |
