@@ -32,7 +32,7 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 | Path | Runs on | Purpose |
 |---|---|---|
 | `device/boot.py` | MatrixPortal | Enables the `usb_cdc` **data** channel (2nd serial port) and documents who owns the flash. Runs only on hard reset. |
-| `device/code.py` | MatrixPortal | Tri-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power also polls `led-visualsgen` (10 s after a change, stretching to 60 s while nothing changes) and plays the baked `/server.gif` (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
+| `device/code.py` | MatrixPortal | Tri-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power also polls `led-visualsgen` every 10 s and plays the baked `/server.gif` (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
 | `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → serial writer, plus two other frame sources: built-in test animations and `--video` (ffmpeg-decoded file/stream/page URL, see [Playing video](#playing-video)). Self-contained `uv` script (pyserial, numpy, pillow); `--video` also needs ffmpeg, and yt-dlp for page URLs. |
 | `server/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery: imports `bridge.py`'s generators, bakes a 64×32 loop on `POST /pattern`, serves `GET /current.gif` with a strong ETag for the board to poll. See [Server (led-visualsgen)](#server-led-visualsgen). |
 | `server/Dockerfile` | — | `linux/amd64` image for the above. Built from *this* directory, not from `server/` — it copies `bridge/bridge.py` in as well. |
@@ -659,8 +659,8 @@ Who owns the panel, and the flash, depends only on what is plugged in:
 | Situation | Flash owner | What plays | Polling |
 |---|---|---|---|
 | Mac attached (USB data) | the host — `sync-gifs.sh`, `cp code.py` work | live stream when the bridge runs, otherwise `/gifs/` playlist | **off** for the whole session (one `srv:` line says so) |
-| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | the selected carousel slot (a fresh bake pulls it to the server gif) | 10 s after a change, then ×1.5 per unchanged answer up to 60 s (first poll 5 s after boot) |
-| Wall power, server unreachable | CircuitPython | whatever the carousel has selected — the cached `/server.gif` stays playable | after three failures the interval backs off to 60 s (a fast cadence against a black-holed server would spend most of its time in the socket timeout); one success — even a `304` — returns to 10 s |
+| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | the selected carousel slot (a fresh bake pulls it to the server gif) | every 10 s, flat (first poll 5 s after boot) |
+| Wall power, server unreachable | CircuitPython | whatever the carousel has selected — the cached `/server.gif` stays playable | each consecutive failure doubles the interval, 10 → 20 → 40 → 60 s (a fast cadence against a black-holed server would spend most of its time in the socket timeout); the first answer of any kind — a `304` included — resets it to 10 s |
 
 Configuration — one new key in `settings.toml` on the device, next to the
 existing `CIRCUITPY_WIFI_SSID` / `CIRCUITPY_WIFI_PASSWORD` (which server mode
@@ -934,42 +934,63 @@ after a rebuild.
   (eject first if you just copied files).
 - **Both `usbmodem` ports and `/Volumes/CIRCUITPY` disappear at once** (and
   the writer sees `SerialException: write failed: [Errno 6] Device not
-  configured`) → **root cause not established**; measure before believing
-  anyone, including this file. Both occurrences were during sustained video.
-  What the evidence says:
-  - **The board did not leave the bus.** No port-level event
-    (`AppleUSBHostPort::cableChangeOccurred`, re-enumeration) appears in
-    `log show` for either window, while a replug logs a clear pair of them.
+  configured`) → **two different failures share this symptom**, and the kernel
+  log tells them apart. Panel brightness explains neither.
+
+  **Signature A — no port event (host-side).** 2026-08-17 14:37, twice, during
+  sustained video. `log show` has `AppleUserECMData::start(…) Fail` and *no*
+  `AppleUSBHostPort::cableChangeOccurred`, no re-enumeration; a replug logs a
+  clear pair of those. The ttys and the volume came back **without** a replug
+  once the stream stopped. Both occurrences had extra load, not extra
+  brightness: one had two bridges writing the same port (~60 fps into a
+  ~205 KB/s link, the device reporting the sum as `rx 46 fps`), the other had
+  Chromatik running alongside. The port is now opened `exclusive=True`
+  (TIOCEXCL + flock), so the two-writer case is refused outright — check
+  `pgrep -fl bridge.py`.
+
+  **Signature B — port powers off (link lost).** 2026-08-17 16:07, with the
+  panel on its GIF playlist, polling off, **nothing streaming at all**:
+
+  ```
+  .371  endpoint 0x87: status 0xe00002ed (transaction error): 0 bytes transferred
+  .391  usb-drd1-port-ss@01200000: AppleUSBHostPort::cableChangeOccurred: powering off
+  .476  terminateDevice: destroying 0x239a/80ca/0100 (Matrix Portal M4): hardware connection lost
+  .494  usb-drd1-port-hs@01100000: AppleUSBHostPort::cableChangeOccurred: powering off
+  .519  Granting 0mA wake and 0mA sleep based on override for port 2
+  ```
+
+  Both ports power off, the device is destroyed as "hardware connection lost",
+  and — unlike signature A — it did **not** come back on its own; the ports
+  stayed absent until a replug. No over-current/SMC event anywhere in the
+  window, and no software correlate (idle GIF, ~0.2 duty, no poll, no serial
+  writer). That is the cable, the connector, or the host port cutting power.
+  Cheap test before touching code: swap the cable, then move to a different
+  port or a powered hub.
+
+  Two theories were held and **withdrawn**, both listed here because they
+  survived a while on plausibility alone:
   - **`UsbExclusiveOwner` is a red herring.** `ioreg -p IOUSB -l -w0` shows
     `"UsbExclusiveOwner" = "pid …, MIDIServer"` on the Matrix Portal as the
     *steady state* (CircuitPython exposes USB-MIDI, CoreMIDI claims it), with
     Chromatik running or not, while the ttys work fine.
-  - **Panel current is real but was not sufficient to reproduce it.** The SMC
-    logged six `handleSMCOverCurrentEvent() port:1` lines in the first 15 s of
-    a duty-0.59-0.72 video stream — and that stream then ran 6.5 min at 30 fps
+  - **Panel current is real but reproduces nothing.** The SMC logged six
+    `handleSMCOverCurrentEvent() port:1` lines in the first 15 s of a
+    duty-0.59-0.72 video stream — and that stream then ran 6.5 min at 30 fps
     with zero drops. A duty-0.06 control (80 s) and a duty-0.49 video (80 s)
-    logged none.
-  - The two failures differed from the clean runs in *load*, not brightness:
-    one had **two bridges writing the same port** (~60 fps into a ~205 KB/s
-    link; the device reported the sum as `rx 46 fps`), the other had Chromatik
-    running alongside. The port is now opened `exclusive=True` (TIOCEXCL +
-    flock) so the two-writer case is refused outright — check
-    `pgrep -fl bridge.py`.
+    logged none, and signature B happened at ~0.2 duty.
 
-  Recovery: the ttys and the volume came back **without** a replug once the
-  stream stopped; `run-bridge.sh` retries until they do. To capture the next
-  occurrence instead of guessing again:
+  To classify the next occurrence:
 
   ```sh
-  log stream --style compact --predicate 'senderImagePath CONTAINS "IOUSBHostFamily" \
-      OR composedMessage CONTAINS[c] "overcurrent"'
-  # and, every few seconds: ls /dev/cu.usbmodem*; ls -d /Volumes/CIRCUITPY
-  #   ioreg -p IOUSB -l -w0 | grep -A2 'Matrix Portal M4@'
+  log show --last 15m --style compact --predicate 'senderImagePath CONTAINS \
+      "IOUSBHostFamily" OR eventMessage CONTAINS[c] "overcurrent"'
+  # cableChangeOccurred / hardware connection lost -> signature B (physical)
+  # nothing at port level                          -> signature A (host-side)
+  #   ls /dev/cu.usbmodem*; ls -d /Volumes/CIRCUITPY   # did it self-heal?
   ```
 
-  A port event means the board really reset (power); no port event means a
-  host-side driver detach. Until one of those is captured, `--max-duty 0.25`
-  plus a 2 A+ supply is insurance, not a diagnosis.
+  `--max-duty 0.25` plus a 2 A+ supply remains insurance for long unattended
+  runs; on this evidence it is not a fix for either signature.
 - **`[opc] client connected` never appears** → check Chromatik's log
   (`~/Chromatik/Logs/`). `Network output is disabled due to license
   restrictions` means the loaded model exceeds 1,000 points — use the provided
@@ -1035,18 +1056,20 @@ after a rebuild.
     file back only when a 200 is about to be written, so a `304` leaves the
     decoder at its current position. Verified: `gif: playing` printed once
     across a 2.5-minute run while `gif: 20.1 fps` never dropped.
-  - The interval adapts, since frequency is the only lever left: `POLL_S`
-    (10 s) after a change, ×`POLL_IDLE_GROWTH` (1.5) per unchanged answer up to
-    `POLL_IDLE_MAX_S` (60 s). Verified stretching 10 → 15.2 → 22.5 → 33.5 →
-    50.1 s. Frozen wall-time share drops from 4.8% to 0.8%; a fresh bake still
-    lands within one interval, and installing one resets to 10 s.
+  - An idle ramp (×1.5 per unchanged answer up to 60 s) was tried on top of
+    that and **reverted**: it did cut the frozen share from 4.8% to 0.8%, but
+    it also pushed discovery of a new bake past 15 s, which is the property the
+    10 s cadence exists to buy. Failures are what earn a longer interval now —
+    10 → 20 → 40 → 60 s — and any answer, `304` included, resets to 10 s.
 
   A poll slower than `SLOW_POLL_MS` (500) prints `srv: poll 941 ms` so the
-  freeze always has a number.
+  freeze always has a number, and each `gif:` line reports the longest single
+  decode+blit in its window plus free heap (`gif: 20.1 fps, worst frame 62 ms,
+  41232 B free`) — that separates a poll stall from a slow frame, which is what
+  a pause "after loading" would be.
 - **A failed poll freezes much longer than a good one** → `adafruit_requests`
   retries once on top of `HTTP_TIMEOUT_S`, so the worst case is ~2×. Measured
-  10.9 s at the old 5 s timeout; it is now 3.0 s. A failure also resets the
-  interval to `POLL_S` (a timeout is not evidence of an idle server).
+  10.9 s at the old 5 s timeout; it is now 3.0 s.
 - **`OutOfRetries: Repeated socket failures` used to kill `code.py`** → it is
   not an `OSError`, so it escaped `srv_fetch`'s `except` tuple: the panel froze
   on its last frame until a power cycle (`Code done running`). Both `srv_fetch`
