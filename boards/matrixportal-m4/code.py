@@ -62,16 +62,32 @@ SERVER_BASE = os.getenv("MATRIX_LED_SERVER")
 SERVER_GIF = "/server.gif"  # deliberately outside /gifs: sync-gifs.sh owns that
 SERVER_TMP = "/server.gif.tmp"
 ETAG_PATH = "/server.etag"
-POLL_S = 10.0  # steady-state poll interval while the server answers
+POLL_S = 10.0  # interval right after a change: someone is probably iterating
+POLL_IDLE_MAX_S = 60.0  # ceiling once the server keeps answering "unchanged"
+POLL_IDLE_GROWTH = 1.5  # each 304 stretches the interval by this much
+#   Measured 2026-08-17 on the panel: a 304 blocks the render loop for 480 ms
+#   (479-481 across many polls) — ESP32SPI spends it on ~15 SPI command round
+#   trips, and the device is single-threaded, so that time cannot be hidden.
+#   At a flat 10 s that is 4.8% of wall time frozen; stretching to 60 s when
+#   nothing is changing brings it to 0.8% while a fresh bake still lands within
+#   10 s of the one that follows it.
 POLL_BACKOFF_S = 60.0  # interval once POLL_FAILS_MAX polls have failed: at 10s
-#   a black-holed server would freeze the panel for the 5s socket timeout on
-#   HALF of all wall-clock time; backing off caps that at ~8%. One success
-#   (even a 304) snaps back to POLL_S.
+#   a black-holed server would freeze the panel for the socket timeout on HALF
+#   of all wall-clock time; backing off caps that at ~8%. One success (even a
+#   304) snaps back to POLL_S.
 POLL_FIRST_S = 5.0  # first poll shortly after boot, so a fresh bake shows up
-HTTP_TIMEOUT_S = 5.0  # per-socket timeout: a dead server costs one frame gap
+HTTP_TIMEOUT_S = 3.0  # per-socket timeout. adafruit_requests retries once on
+#   top of this, so the worst case is ~2x: a failed poll was measured freezing
+#   the panel for 10.9 s at the old 5 s setting.
 WIFI_TIMEOUT_S = 12.0
 MAX_GIF_BYTES = 700 * 1024  # device flash budget; the server caps at the same
 POLL_FAILS_MAX = 3  # consecutive failures before falling back to the playlist
+SLOW_POLL_MS = 500  # a poll slower than this prints its cost; the panel is
+#   frozen for exactly that long, so it is the number to watch when the
+#   animation hitches.
+POLL_ON_USB = bool(os.getenv("MATRIX_LED_POLL_ON_USB"))  # diagnostics: poll
+#   while the Mac is attached (so the console is readable) but never install —
+#   host-owned flash stays untouched. Off unless the key is in settings.toml.
 
 displayio.release_displays()
 matrix = rgbmatrix.RGBMatrix(
@@ -184,6 +200,8 @@ srv_etag = None  # last etag we successfully stored, from /server.etag
 srv_jump = False  # a fresh bake landed: jump the carousel to the server slot
 srv_fails = 0  # consecutive poll failures
 srv_dark = False  # the panel was blanked for a download and not yet repainted
+srv_interval = POLL_S  # current idle interval, grown on every "unchanged"
+srv_changed = False  # set by srv_fetch when a bake was actually installed
 srv_next = time.monotonic() + POLL_FIRST_S
 
 
@@ -241,9 +259,11 @@ def srv_connect():
         ssl_context = adafruit_connection_manager.get_radio_ssl_context(esp)
         srv_session = adafruit_requests.Session(pool, ssl_context)
         print("srv: wifi %s, ip %s" % (ssid, esp.pretty_ip(esp.ip_address)))
-    except (ImportError, ValueError, RuntimeError, OSError) as err:
-        # OSError covers ConnectionError (wrong password, no such ssid, AP gone)
-        # and a missing//unresponsive ESP32; ImportError a missing /lib bundle.
+    except Exception as err:
+        # Broad for the same reason as srv_fetch: OSError covers a wrong
+        # password, a missing SSID and an unresponsive ESP32, ImportError a
+        # missing /lib bundle, but the ESP32SPI and connection-manager stacks
+        # raise their own types too, and none of them may stop the panel.
         srv_off("wifi unavailable (%s)" % err)
         return False
     srv_state = 1
@@ -339,9 +359,18 @@ def srv_store_etag(etag):
         print("srv: cannot write %s (%s)" % (ETAG_PATH, err))
 
 
-def srv_fetch():
-    """One conditional GET. True when the server answered usefully."""
-    global srv_dark, srv_jump
+def srv_fetch(release=None, may_install=True):
+    """One conditional GET. True when the server answered usefully.
+
+    `release` (optional) is called exactly once, immediately before anything
+    touches the flash, so a caller that has /server.gif open through gifio can
+    hand the file back. It is NOT called on a 304, an error, or a refusal —
+    which is the whole point: the common poll leaves the player running.
+
+    `may_install=False` (POLL_ON_USB diagnostics) answers the same conditional
+    GET but never writes: a 200 is acknowledged and dropped.
+    """
+    global srv_dark, srv_jump, srv_changed
     headers = {"Accept": "image/gif"}
     # Tell the server how large a gif can end up INSTALLED: free space plus
     # the current /server.gif, because the old one is deleted first when a
@@ -374,6 +403,10 @@ def srv_fetch():
             resp.close()
             print("srv: http %d" % code)
             return False
+        if not may_install:
+            resp.close()
+            print("srv: 200 with a new bake; not installing (host owns flash)")
+            return True
         etag = resp.headers.get("etag")
         length = int(resp.headers.get("content-length") or 0)
         if length <= 0 or length > MAX_GIF_BYTES:
@@ -385,6 +418,8 @@ def srv_fetch():
             print("srv: refusing %d bytes (only %d installable)"
                   % (length, free + old_size))
             return False
+        if release is not None:
+            release()  # from here on we write: the old gif must be closed
         if free is not None and length > free - 8192:
             # Fits the budget but not beside the old gif: sacrifice the
             # rollback copy to make room. A failed transfer then just means
@@ -395,7 +430,12 @@ def srv_fetch():
             srv_discard()
         got = srv_download(resp, length)
         resp.close()
-    except (RuntimeError, OSError, ValueError) as err:
+    except Exception as err:
+        # Deliberately broad: adafruit_requests raises its own OutOfRetries,
+        # which is not an OSError, and a socket timeout used to take code.py
+        # down with it ("OutOfRetries: Repeated socket failures" -> "Code done
+        # running", panel frozen on its last frame until a power cycle). No
+        # network fault may cost more than one skipped poll.
         if resp is not None:
             resp.close()
         srv_drop_tmp()
@@ -425,33 +465,57 @@ def srv_fetch():
         return False
     srv_dark = False  # the fresh gif's first frame repaints on the next blit
     srv_jump = True  # a new bake always wins the panel back
+    srv_changed = True  # someone is pushing: go back to the fast interval
     srv_store_etag(etag)
     print("srv: new gif, %d bytes, etag %s" % (length, etag))
     return True
 
 
-def srv_poll():
-    """Ask the server for a newer loop. Never raises; always reschedules."""
-    global srv_next, srv_fails
+def srv_poll(release=None):
+    """Ask the server for a newer loop. Never raises; always reschedules.
+
+    Scheduling: POLL_S after a change or a failure-recovery, then stretched by
+    POLL_IDLE_GROWTH on every "unchanged" answer up to POLL_IDLE_MAX_S. Each
+    poll freezes the render loop for its whole duration (measured 480 ms for a
+    304), so the interval is the only lever on how often that shows.
+
+    `release` is forwarded to srv_fetch: see there for why it matters.
+    """
+    global srv_next, srv_fails, srv_interval, srv_changed
     srv_next = time.monotonic() + (
-        POLL_BACKOFF_S if srv_fails >= POLL_FAILS_MAX else POLL_S
+        POLL_BACKOFF_S if srv_fails >= POLL_FAILS_MAX else srv_interval
     )
     if srv_state < 0 or srv_url is None:
         return
     if ser is not None and ser.in_waiting:
         return  # a stream always outranks the server
-    if not flash_writable():
+    may_install = flash_writable()
+    if not may_install and not POLL_ON_USB:
         srv_off("flash is host-owned (USB attached)")
         return
     if srv_state == 0 and not srv_connect():
         return
-    if srv_fetch():
+    t0 = time.monotonic()
+    ok = srv_fetch(release, may_install)
+    cost = int((time.monotonic() - t0) * 1000)
+    if POLL_ON_USB or cost >= SLOW_POLL_MS:
+        # The panel is frozen for exactly this long unless the poll installed
+        # something (in which case the download's progress bar owns the panel).
+        print("srv: poll %d ms%s" % (cost, "" if ok else " (failed)"))
+    if ok:
+        if srv_changed:
+            srv_changed = False
+            srv_interval = POLL_S  # a push just landed: stay responsive
+        elif srv_interval < POLL_IDLE_MAX_S:
+            srv_interval = min(srv_interval * POLL_IDLE_GROWTH, POLL_IDLE_MAX_S)
         if srv_fails >= POLL_FAILS_MAX:
             srv_next = time.monotonic() + POLL_S  # recovered: leave backoff now,
             #   not one cycle late — the entry-time schedule used the old count
         srv_fails = 0
+        srv_next = time.monotonic() + srv_interval
     else:
         srv_fails += 1
+        srv_interval = POLL_S  # a failure is not evidence of an idle server
         if srv_fails == POLL_FAILS_MAX:
             print("srv: %d failed polls; backing off to %ds"
                   % (srv_fails, POLL_BACKOFF_S))
@@ -575,11 +639,12 @@ def stream_until_idle():
             t0 = now
 
 
-def play_gif(path):
-    """Play one gif until interrupted.
+def open_gif(path):
+    """Start decoding `path` onto the panel. Returns the gif, or None.
 
-    Returns 0 when stream bytes arrive, -1/+1 on a button press, 2 when a
-    server poll is due, None if the file cannot be decoded.
+    Kept separate from run_gif so a server poll can happen between frames
+    WITHOUT closing the decoder: the object keeps its own decode position, so
+    resuming is free and the animation never jumps back to frame 0.
     """
     try:
         gif = gifio.OnDiskGif(path)
@@ -598,42 +663,49 @@ def play_gif(path):
         )
     )
     display.root_group = group
-    reason = 0
-    try:
-        next_t = time.monotonic()
-        report_t = next_t
-        shown = 0
-        while True:
-            if ser is not None and ser.in_waiting:
-                break
-            step = button_step()
-            if step:
-                reason = step
-                break
-            if srv_due():
-                reason = 2  # poll between frames: never mid-decode, never
-                break       # while /server.gif is open
-            delay = gif.next_frame()
-            display.refresh(minimum_frames_per_second=0)
-            shown += 1
-            next_t += delay
-            now = time.monotonic()
-            d = next_t - now
-            if d > 0:
-                time.sleep(d)
-            else:
-                next_t = time.monotonic()  # decode slower than gif delay
-            if now - report_t >= 5.0:
-                print("gif: %.1f fps" % (shown / (now - report_t)))
-                shown = 0
-                report_t = now
-    finally:
-        display.root_group = displayio.Group()  # detach gif bitmap
-        gif.deinit()
-    print("gif: %s" % ("stream data arrived" if reason == 0
-                       else "server poll due" if reason == 2
-                       else "button switch"))
-    return reason
+    return gif
+
+
+def close_gif(gif):
+    """Detach the bitmap and hand the file back to the filesystem."""
+    display.root_group = displayio.Group()
+    gif.deinit()
+
+
+def run_gif(gif):
+    """Blit frames until something interrupts.
+
+    0 = stream bytes arrived, -1/+1 = button, 2 = a server poll is owed. The
+    caller polls at ITS stack depth, not ours: the adafruit_requests ->
+    esp32spi chain is ~11 Python frames deep and one extra caller frame
+    exhausts CircuitPython's fixed pystack (measured: `RuntimeError: pystack
+    exhausted` inside _wait_spi_char).
+    """
+    next_t = time.monotonic()
+    report_t = next_t
+    shown = 0
+    while True:
+        if ser is not None and ser.in_waiting:
+            return 0
+        step = button_step()
+        if step:
+            return step
+        if srv_due():
+            return 2
+        delay = gif.next_frame()
+        display.refresh(minimum_frames_per_second=0)
+        shown += 1
+        next_t += delay
+        now = time.monotonic()
+        d = next_t - now
+        if d > 0:
+            time.sleep(d)
+        else:
+            next_t = time.monotonic()  # decode slower than gif delay
+        if now - report_t >= 5.0:
+            print("gif: %.1f fps" % (shown / (now - report_t)))
+            shown = 0
+            report_t = now
 
 
 def black_hold():
@@ -648,7 +720,13 @@ def black_hold():
         if step:
             return step
         if srv_due():
-            return 2
+            # Nothing is open here, so poll in place: only a fresh bake (which
+            # sets srv_jump) is worth leaving the black slot for, and staying
+            # put keeps this from reprinting its banner every POLL_S.
+            srv_poll()
+            if srv_jump:
+                return 2
+            continue
         time.sleep(0.05)
 
 
@@ -661,6 +739,31 @@ def build_slots():
     return slots
 
 
+# The gif the carousel currently owns, as a module global rather than a local
+# of gif_mode: srv_poll has to be called from gif_mode's own frame (the
+# requests/esp32spi chain is ~11 Python frames deep and one more caller
+# exhausts CircuitPython's fixed pystack), so the release hook it passes down
+# cannot be a closure over a deeper scope.
+open_gif_obj = None
+open_gif_released = False
+
+
+def release_slot():
+    """Close the playing gif so a poll may rewrite /server.gif.
+
+    srv_fetch calls this only when a 200 is about to be written: gifio holds
+    the file open and FAT cannot have it swapped underneath. A 304 — every
+    poll but the rare one — never gets here, so the decoder keeps its position
+    and the animation does not restart at frame 0.
+    """
+    global open_gif_obj, open_gif_released
+    if open_gif_obj is None:
+        return
+    close_gif(open_gif_obj)
+    open_gif_obj = None
+    open_gif_released = True
+
+
 def gif_mode():
     """Run the carousel until stream bytes arrive.
 
@@ -670,7 +773,7 @@ def gif_mode():
     playlist entries are skipped, and a whole failed lap parks on black
     (which keeps polling) instead of spinning.
     """
-    global selected, srv_jump
+    global selected, srv_jump, open_gif_obj, open_gif_released
     failed = 0
     announced = -1
     while True:
@@ -686,14 +789,39 @@ def gif_mode():
                   % ("server, " if SERVER_GIF in slots else "", len(slots) - (2 if SERVER_GIF in slots else 1)))
         selected %= len(slots)
         path = slots[selected]
-        step = black_hold() if path is None else play_gif(path)
+        if path is None:
+            step = black_hold()
+        else:
+            # Playback and the poll both live in this frame: run_gif returns 2
+            # when a poll is owed, srv_poll runs here (shallow enough for the
+            # esp32spi chain), and only release_slot ends the slot early.
+            open_gif_obj = open_gif(path)
+            open_gif_released = False
+            if open_gif_obj is None:
+                step = None
+            else:
+                while True:
+                    step = run_gif(open_gif_obj)
+                    if step != 2:
+                        break
+                    srv_poll(release_slot)
+                    if open_gif_released:
+                        print("gif: new server gif")
+                        break
+                if open_gif_obj is not None:
+                    close_gif(open_gif_obj)
+                    open_gif_obj = None
+                if step != 2:
+                    print("gif: %s" % ("stream data arrived" if step == 0
+                                       else "button switch"))
         if step == 0:
             return
         if step == 2:
+            # A poll installed something: rebuild the slots and let srv_jump
+            # pull the selection over.
             failed = 0
-            srv_poll()
             continue
-        if step is None:  # only play_gif returns None
+        if step is None:  # only a failed open lands here
             if path == SERVER_GIF:
                 print("srv: %s will not decode; dropping it" % SERVER_GIF)
                 srv_discard()
