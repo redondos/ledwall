@@ -75,7 +75,9 @@ POLL_BACKOFF_MAX_S = 60.0  # ceiling for the failure backoff below
 #   failure doubles it (10 -> 20 -> 40 -> 60), because a black-holed server
 #   costs HTTP_TIMEOUT_S x2 of frozen panel per attempt. One answer of any kind
 #   snaps straight back to POLL_S.
-POLL_FIRST_S = 5.0  # first poll shortly after boot, so a fresh bake shows up
+#   The first poll is not scheduled at all: it runs at boot, before the
+#   carousel starts, because association and the first request are slow (see
+#   srv_warmup below).
 HTTP_TIMEOUT_S = 3.0  # per-socket timeout. adafruit_requests retries once on
 #   top of this, so the worst case is ~2x: a failed poll was measured freezing
 #   the panel for 10.9 s at the old 5 s setting.
@@ -200,7 +202,7 @@ srv_jump = False  # a fresh bake landed: jump the carousel to the server slot
 srv_fails = 0  # consecutive poll failures
 srv_dark = False  # the panel was blanked for a download and not yet repainted
 srv_interval = POLL_S  # current poll interval: POLL_S, doubled per failure
-srv_next = time.monotonic() + POLL_FIRST_S
+srv_next = time.monotonic() + POLL_S
 
 
 def srv_off(why):
@@ -836,6 +838,16 @@ def gif_mode():
 
 
 print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES))
+
+# Associate and prime the session before any animation starts. Measured
+# 2026-08-17 on the panel: esp.connect_AP blocks ~11 s and the first request on
+# a fresh session another 3.9 s, against 456-459 ms for every poll after it.
+# Spent here the panel is still dark and it reads as boot; spent on the first
+# scheduled poll (the old POLL_FIRST_S = 5 s) it was a ~15 s freeze in the
+# middle of a running animation — the "pause after loading". A bake waiting on
+# the server is therefore also installed before the first frame is shown, and
+# srv_poll leaves the steady cadence scheduled POLL_S from now.
+srv_poll()
 
 while True:
     gif_mode()  # returns only when stream bytes arrive (never, with no CDC)

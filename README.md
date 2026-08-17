@@ -659,7 +659,7 @@ Who owns the panel, and the flash, depends only on what is plugged in:
 | Situation | Flash owner | What plays | Polling |
 |---|---|---|---|
 | Mac attached (USB data) | the host — `sync-gifs.sh`, `cp code.py` work | live stream when the bridge runs, otherwise `/gifs/` playlist | **off** for the whole session (one `srv:` line says so) |
-| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | the selected carousel slot (a fresh bake pulls it to the server gif) | every 10 s, flat (first poll 5 s after boot) |
+| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | the selected carousel slot (a fresh bake pulls it to the server gif) | every 10 s, flat; the **first** poll runs at boot before any frame is shown (association is slow — see the warm-up note in [Troubleshooting](#troubleshooting)) |
 | Wall power, server unreachable | CircuitPython | whatever the carousel has selected — the cached `/server.gif` stays playable | each consecutive failure doubles the interval, 10 → 20 → 40 → 60 s (a fast cadence against a black-holed server would spend most of its time in the socket timeout); the first answer of any kind — a `304` included — resets it to 10 s |
 
 Configuration — one new key in `settings.toml` on the device, next to the
@@ -1049,7 +1049,7 @@ after a rebuild.
 - **The loop hitches when it polls** → that is the conditional GET, and the
   device is single-threaded: `adafruit_esp32spi` calls block, so there is no
   background in which to do it. **Measured on hardware 2026-08-17: a `304`
-  freezes the render loop for 472-496 ms**, spent on ESP32SPI's ~15 SPI command
+  freezes the render loop for 447-496 ms**, spent on ESP32SPI's ~15 SPI command
   round trips per request. Two things were done about it:
   - The self-inflicted half is gone. The player used to `gif.deinit()` for
     *every* poll and restart at frame 0; now `srv_poll(release_slot)` hands the
@@ -1064,9 +1064,25 @@ after a rebuild.
 
   A poll slower than `SLOW_POLL_MS` (500) prints `srv: poll 941 ms` so the
   freeze always has a number, and each `gif:` line reports the longest single
-  decode+blit in its window plus free heap (`gif: 20.1 fps, worst frame 62 ms,
-  41232 B free`) — that separates a poll stall from a slow frame, which is what
-  a pause "after loading" would be.
+  decode+blit in its window plus free heap (`gif: 16.8 fps, worst frame 15 ms,
+  73504 B free`) — that separates a poll stall from a slow frame. Measured
+  2026-08-17: decode+blit is a flat **15 ms** on every window of a 30-frame
+  64×32 loop, so a visible pause is never the decoder.
+- **A long pause a few seconds after the panel starts playing** → that was
+  association, and it is fixed. `esp.connect_AP` blocks **~6.5-11 s** and the
+  first request on a fresh session another **3.9 s** (versus 447-451 ms for
+  every poll after it) — and the old `POLL_FIRST_S = 5.0` scheduled all of it
+  for 5 s *after* the carousel had started, i.e. a ~15 s freeze in the middle of
+  a running animation. The first poll now runs at boot, before the first frame:
+  the same wall-clock cost reads as startup, a pending bake is installed before
+  anything is shown, and the steady cadence starts 10 s later. With USB
+  attached it costs nothing (`srv: flash is host-owned (USB attached); polling
+  off` prints at +0.0 s and playback begins immediately).
+- **Free heap counts down, then jumps back up** → normal. Playback allocates
+  ~81 B/frame that only a full collection reclaims (measured 6816 B per 5 s at
+  16.7 fps, wrapping ~every 60 s with no visible pause: `worst frame` stayed
+  15 ms across the collection). While polling, `srv_fetch`'s `gc.collect()`
+  keeps it flat instead — 73504 B free on every window.
 - **A failed poll freezes much longer than a good one** → `adafruit_requests`
   retries once on top of `HTTP_TIMEOUT_S`, so the worst case is ~2×. Measured
   10.9 s at the old 5 s timeout; it is now 3.0 s.
