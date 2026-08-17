@@ -343,6 +343,17 @@ def srv_fetch():
     """One conditional GET. True when the server answered usefully."""
     global srv_dark, srv_jump
     headers = {"Accept": "image/gif"}
+    # Tell the server how much flash is free RIGHT NOW (old /server.gif still
+    # present — it is unlinked only at install, so this number is exactly the
+    # largest new gif that can land). The server refuses oversize bakes and
+    # uploads at accept time; the check below is the local backstop.
+    free = None
+    try:
+        st = os.statvfs("/")
+        free = st[1] * st[4]  # f_frsize * f_bavail
+        headers["X-Flash-Free"] = str(free)
+    except (OSError, AttributeError):
+        pass
     if srv_etag and srv_gif_present():
         headers["If-None-Match"] = srv_etag
     resp = None
@@ -361,6 +372,10 @@ def srv_fetch():
         if length <= 0 or length > MAX_GIF_BYTES:
             resp.close()
             print("srv: refusing %d bytes" % length)
+            return False
+        if free is not None and length > free - 8192:
+            resp.close()
+            print("srv: refusing %d bytes (only %d free)" % (length, free))
             return False
         got = srv_download(resp, length)
         resp.close()

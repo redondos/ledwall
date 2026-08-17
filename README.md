@@ -544,8 +544,8 @@ uv run server.py --port 8080 --data-dir ./data
 |---|---|---|
 | `POST` | `/pattern` | Bake `{test,text,bg,seconds,fps,colors}` and replace the current loop. |
 | `PUT` | `/current.gif` | Upload a ready-made GIF instead of baking one. |
-| `GET` | `/current.gif` | What the board polls. Strong `ETag`, `304` on `If-None-Match`, `404` before the first bake. |
-| `GET` | `/status` | `{etag, bytes, updated_at, source}` — `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar. |
+| `GET` | `/current.gif` | What the board polls. Strong `ETag`, `304` on `If-None-Match`, `404` before the first bake. The board sends `X-Flash-Free: <bytes>` on every poll; the server remembers the latest report. |
+| `GET` | `/status` | `{etag, bytes, updated_at, source, device}` — `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar; `device` is `{flash_free, last_seen}` from the board's polls, or `null` if it has never polled. |
 | `GET` | `/healthz` | `ok`. Constant-time, never touches the disk or the bake lock, so it is safe as a liveness probe during a bake. |
 
 ```sh
@@ -570,9 +570,15 @@ ETag); hand it back to `If-None-Match` verbatim.
 
 ### Limits, defaults, failure modes
 
-- **700 KB cap**, enforced on both paths — the board's flash budget, not an
-  HTTP whim. An upload over it is `413`; a *bake* over it is also `413`, with
-  the previous loop left untouched, and the fix is fewer `colors`.
+- **Size cap = min(700 KB, the board's reported free flash − 8 KB)**, enforced
+  on both write paths. The board reports its free space (`X-Flash-Free`, taken
+  with the old `/server.gif` still on disk — exactly the largest new gif that
+  can land) on every poll; the report survives server restarts via
+  `device.json`. An upload over the cap is `413` at the header stage; a *bake*
+  over it is also `413` with the previous loop left untouched — the message
+  names which bound won and when the board last reported. Before any report
+  exists, the static 700 KB stands alone; the board also refuses oversize
+  transfers locally as a backstop.
 - Defaults: `fps` 25, `colors` 32, `bg` plasma, and `seconds` unset meaning
   **one exact loop** (6 s particles/text, 12 s plasma, 2 s sweep; 6 s with a
   crossfade wrap for the aperiodic fire and marquee cases). Same knobs, same

@@ -76,6 +76,9 @@ BACKGROUNDS = ("plasma", "sweep", "fire", "particles")
 # local /gifs/ playlist. 700KB is the hard server-side cap for both bake and
 # upload; the shipped playlist entries are 106-392KB at --gif-colors 32.
 MAX_GIF_BYTES = 700 * 1024
+# Subtracted from the device-reported free space before comparing: FAT
+# cluster slop plus the etag sidecar the device writes next to the gif.
+FLASH_MARGIN = 8 * 1024
 MAX_JSON_BYTES = 16 * 1024
 
 DEFAULT_FPS = 25          # GIF delays are centisecond-quantized; 25 is exact
@@ -145,6 +148,24 @@ class Snapshot:
         }
 
 
+def device_cap(device: dict | None) -> tuple[int, str]:
+    """Effective size limit and a human explanation of which bound it is.
+
+    The device reports its free flash on every poll (X-Flash-Free). During a
+    download the OLD /server.gif still exists (unlink happens at install), so
+    "reported free minus a small margin" is exactly the largest new gif that
+    can land. With no report yet, the static cap stands alone.
+    """
+    if device and isinstance(device.get("flash_free"), int):
+        fits = device["flash_free"] - FLASH_MARGIN
+        if fits < MAX_GIF_BYTES:
+            return max(fits, 0), (
+                "the display's free flash (%d bytes reported %s)"
+                % (device["flash_free"], device.get("last_seen", "?"))
+            )
+    return MAX_GIF_BYTES, "the static device cap"
+
+
 def validate_gif(data: bytes) -> tuple[float, int]:
     """Reject anything the device cannot play. Returns (seconds, frames).
 
@@ -190,11 +211,23 @@ class Store:
         self.gif = data_dir / "current.gif"
         self.meta = data_dir / "current.json"
         self.scratch = data_dir / "bake.scratch.gif"
+        self.device_file = data_dir / "device.json"
         self._bake_lock = threading.Lock()
+        self._device_lock = threading.Lock()
         self.snapshot: Snapshot | None = None
+        self.device: dict | None = None  # {"flash_free": int, "last_seen": iso}
+        self._device_persisted = 0.0
 
     def load(self):
-        """Adopt an existing current.gif on startup (pod restart, PVC reuse)."""
+        """Adopt existing state on startup (pod restart, PVC reuse)."""
+        if self.device_file.exists():
+            try:
+                dev = json.loads(self.device_file.read_text())
+                if isinstance(dev.get("flash_free"), int):
+                    self.device = dev
+                    log(f"[store] adopted device report: {dev}")
+            except ValueError:
+                pass
         if not self.gif.exists():
             log(f"[store] {self.gif} absent; serving 404 until first bake")
             return
@@ -247,6 +280,22 @@ class Store:
         self.snapshot = snap  # single attribute rebind: readers see old or new
         return snap
 
+    def note_device(self, flash_free: int):
+        """Record the panel's self-reported free flash (from a poll header).
+
+        In-memory view is always fresh; the sidecar is written only when the
+        number changes or 10 minutes have passed, so a healthy 10s poll
+        cadence does not turn into a PVC write storm.
+        """
+        with self._device_lock:
+            changed = not self.device or self.device.get("flash_free") != flash_free
+            self.device = {"flash_free": flash_free, "last_seen": _now_iso()}
+            now = time.monotonic()
+            if changed or now - self._device_persisted > 600:
+                self._device_persisted = now
+                _write_atomic(self.device_file,
+                              json.dumps(self.device).encode() + b"\n")
+
     def bake(self, params: dict) -> Snapshot:
         """Render one loop via bridge.export_gif and publish it."""
         with self._bake_lock:
@@ -264,11 +313,13 @@ class Store:
                 data = self.scratch.read_bytes()
             finally:
                 self.scratch.unlink(missing_ok=True)
-            if len(data) > MAX_GIF_BYTES:
+            cap, bound = device_cap(self.device)
+            if len(data) > cap:
                 raise ApiError(
                     413,
-                    f"baked {len(data)} bytes, device cap is {MAX_GIF_BYTES}; "
-                    f"retry with fewer colors, a lower fps, or fewer seconds",
+                    f"baked {len(data)} bytes, over {cap} — the limit is "
+                    f"{bound}; retry with fewer colors, a lower fps, or "
+                    f"fewer seconds",
                 )
             seconds, frames = validate_gif(data)
             snap = self.publish(data, "pattern", seconds)
@@ -357,7 +408,7 @@ def etag_matches(header: str | None, etag: str) -> bool:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "led-visualsgen/0.1.0"
+    server_version = "led-visualsgen/0.1.2"
     sys_version = ""
 
     store: Store  # injected on the class by main()
@@ -436,15 +487,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def _status(self):
         snap = self.store.snapshot
-        self._json(200, snap.status() if snap else
-                   {"etag": None, "bytes": 0, "updated_at": None, "source": None})
+        payload = snap.status() if snap else {
+            "etag": None, "bytes": 0, "updated_at": None, "source": None}
+        payload["device"] = self.store.device  # None until the panel polls
+        self._json(200, payload)
 
     def _get_gif(self):
+        # The panel reports its free flash on every poll; remember it so bake
+        # and upload can refuse anything the display could never install.
+        free = self.headers.get("X-Flash-Free")
+        if free is not None:
+            try:
+                self.store.note_device(int(free))
+            except ValueError:
+                pass  # junk header: ignore, never fail a poll over telemetry
         snap = self.store.snapshot
         if snap is None:
             raise ApiError(404, "nothing baked yet; POST /pattern first")
         # Cache-Control: no-cache means "revalidate", not "do not store" — the
-        # device is *supposed* to come back with If-None-Match every 45s.
+        # device is *supposed* to come back with If-None-Match every 10s.
         headers = (("ETag", snap.etag), ("Cache-Control", "no-cache"))
         if etag_matches(self.headers.get("If-None-Match"), snap.etag):
             self._respond(304, b"", "image/gif", headers)
@@ -458,8 +519,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def _put_gif(self):
         # Cap at the header, so an oversize upload is refused before its body
-        # is read and the 413 quotes the real device limit.
-        snap = self.store.upload(self._read_body(MAX_GIF_BYTES))
+        # is read and the 413 names the binding limit — the static cap or the
+        # display's own reported free flash, whichever is smaller.
+        cap, bound = device_cap(self.store.device)
+        try:
+            body = self._read_body(cap)
+        except ApiError as exc:
+            if exc.status == 413:
+                raise ApiError(413, f"{exc.message} ({bound})") from exc
+            raise
+        snap = self.store.upload(body)
         self._json(200, snap.summary(), (("ETag", snap.etag),))
 
 
