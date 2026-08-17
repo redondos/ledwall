@@ -13,14 +13,21 @@ This is modality 2 of the LED pipeline. Modality 1 is the Mac-tethered USB
 stream (`bridge/bridge.py`, untouched); modality 3 is the device's own flash
 playlist. Here, something upstream (hermes) POSTs a pattern request, this
 service renders it with *the very same generators* bridge.py streams over USB
-(imported, never forked), and the MatrixPortal polls `GET /current.gif` over
-WiFi with an ETag and plays the result from flash. No Mac in the path.
+(imported, never forked), and the MatrixPortal holds `GET /stream` open over
+WiFi: the server pushes a one-line `NEW <etag>` the moment a bake lands, and
+the panel fetches `GET /current.gif` and plays it from flash. No Mac in the
+path, and no polling cadence — discovery latency is one network round trip.
 
     POST /pattern      {"test":"particles|fire|plasma|sweep|text",
                         "text":str?, "bg":str?, "seconds":float?,
                         "fps":int?, "colors":int?}   -> bake, replace, 200 JSON
     PUT  /current.gif  raw image/gif body                -> replace, 200 JSON
     GET  /current.gif  -> 200 image/gif + strong ETag (304 on If-None-Match)
+    GET  /stream       -> 200 text/x-led-stream, held open: `PING` every 25s,
+                          `NEW <etag>` when the published GIF changes (then
+                          close), `BYE` at the 10-minute cap (client
+                          reconnects). If-None-Match makes a stale client get
+                          its `NEW` immediately on connect.
     GET  /status       -> {"etag","bytes","updated_at","source"}
     GET  /healthz      -> "ok"
 
@@ -31,8 +38,9 @@ Writes are tmp-file + os.replace, so a poller never reads a half-written GIF.
 Concurrency: ThreadingHTTPServer, but a single lock serializes bakes — a bake
 is seconds of numpy/PIL work, so a second concurrent POST waits for the first.
 Acceptable for v1: the only writer is hermes, at human tempo. Reads never take
-the lock (the served bytes are an immutable in-memory snapshot), so the
-device's 45s poll is never blocked behind a bake.
+the lock (the served bytes are an immutable in-memory snapshot), and /stream
+waiters sit in a Condition the publish path notifies — a held stream costs one
+idle thread and wakes in the same millisecond the snapshot rebinds.
 
     ./server.py --port 8080 --data-dir ./data
 """
@@ -80,6 +88,15 @@ MAX_GIF_BYTES = 700 * 1024
 # cluster slop plus the etag sidecar the device writes next to the gif.
 FLASH_MARGIN = 8 * 1024
 MAX_JSON_BYTES = 16 * 1024
+
+# Held-stream protocol (GET /stream). PING keeps NAT conntrack and the
+# device's liveness window fed; the cap bounds how long a silently-dead peer
+# can park a handler thread, and a healthy device just reconnects (~450 ms,
+# amortized over 10 minutes). The send timeout covers the other half: a peer
+# that vanished mid-hold fails the next write instead of blocking forever.
+STREAM_PING_S = 25.0
+STREAM_MAX_S = 600.0
+STREAM_SEND_TIMEOUT_S = 10.0
 
 DEFAULT_FPS = 25          # GIF delays are centisecond-quantized; 25 is exact
 DEFAULT_COLORS = 32       # what the flash playlist is baked with
@@ -214,6 +231,7 @@ class Store:
         self.device_file = data_dir / "device.json"
         self._bake_lock = threading.Lock()
         self._device_lock = threading.Lock()
+        self.change = threading.Condition()  # /stream waiters; notified on publish
         self.snapshot: Snapshot | None = None
         self.device: dict | None = None  # {"flash_free": int, "last_seen": iso}
         self._device_persisted = 0.0
@@ -277,7 +295,9 @@ class Store:
                 indent=2,
             ).encode() + b"\n",
         )
-        self.snapshot = snap  # single attribute rebind: readers see old or new
+        with self.change:
+            self.snapshot = snap  # single attribute rebind: readers see old or new
+            self.change.notify_all()  # every held /stream re-checks its etag
         return snap
 
     def note_device(self, flash_free: int):
@@ -408,7 +428,7 @@ def etag_matches(header: str | None, etag: str) -> bool:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "led-visualsgen/0.1.2"
+    server_version = "led-visualsgen/0.2.0"
     sys_version = ""
 
     store: Store  # injected on the class by main()
@@ -474,6 +494,7 @@ class Handler(BaseHTTPRequestHandler):
             "/healthz": self._healthz,
             "/status": self._status,
             "/current.gif": self._get_gif,
+            "/stream": self._stream,
         })
 
     def do_POST(self):
@@ -492,20 +513,73 @@ class Handler(BaseHTTPRequestHandler):
         payload["device"] = self.store.device  # None until the panel polls
         self._json(200, payload)
 
-    def _get_gif(self):
-        # The panel reports its free flash on every poll; remember it so bake
-        # and upload can refuse anything the display could never install.
+    def _note_flash_header(self):
+        # The panel reports its free flash on /stream connects and /current.gif
+        # fetches; remember it so bake and upload can refuse anything the
+        # display could never install.
         free = self.headers.get("X-Flash-Free")
         if free is not None:
             try:
                 self.store.note_device(int(free))
             except ValueError:
-                pass  # junk header: ignore, never fail a poll over telemetry
+                pass  # junk header: ignore, never fail telemetry
+
+    def _stream(self):
+        """Hold the response open; push one line the moment a bake lands.
+
+        Wire format is line events: `PING` every STREAM_PING_S (feeds NAT
+        conntrack and the device's 60s liveness window), `NEW <etag>` when the
+        published snapshot stops matching the client's If-None-Match (then
+        close — the client fetches /current.gif and reconnects), `BYE` at the
+        STREAM_MAX_S cap. A client that connects already-stale gets its NEW
+        immediately: wait_for evaluates the predicate before first waiting,
+        so a reconnect after a missed bake degenerates to exactly one poll.
+
+        Everything after end_headers() is hand-written body bytes: no _json
+        error paths from here on — a send failure just means the peer is gone.
+        """
+        self._note_flash_header()
+        client_etag = self.headers.get("If-None-Match")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/x-led-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        # A peer that vanished mid-hold must fail the next write instead of
+        # parking this thread on a full TCP buffer forever.
+        self.connection.settimeout(STREAM_SEND_TIMEOUT_S)
+
+        def fresher():
+            snap = self.store.snapshot
+            if snap is None or etag_matches(client_etag, snap.etag):
+                return None
+            return snap
+
+        deadline = time.monotonic() + STREAM_MAX_S
+        try:
+            while True:
+                with self.store.change:
+                    snap = self.store.change.wait_for(fresher,
+                                                      timeout=STREAM_PING_S)
+                if snap is not None:
+                    self.wfile.write(b"NEW %s\n" % snap.etag.encode())
+                    log(f"[stream] {self.address_string()} <- NEW {snap.etag}")
+                    return
+                if time.monotonic() >= deadline:
+                    self.wfile.write(b"BYE\n")
+                    return
+                self.wfile.write(b"PING\n")
+        except OSError as exc:
+            log(f"[stream] {self.address_string()} gone ({exc})")
+
+    def _get_gif(self):
+        self._note_flash_header()
         snap = self.store.snapshot
         if snap is None:
             raise ApiError(404, "nothing baked yet; POST /pattern first")
         # Cache-Control: no-cache means "revalidate", not "do not store" — the
-        # device is *supposed* to come back with If-None-Match every 10s.
+        # device revalidates with If-None-Match after every /stream NEW.
         headers = (("ETag", snap.etag), ("Cache-Control", "no-cache"))
         if etag_matches(self.headers.get("If-None-Match"), snap.etag):
             self._respond(304, b"", "image/gif", headers)
@@ -537,8 +611,9 @@ class Handler(BaseHTTPRequestHandler):
 # fills a `bridge.LatestFrame` mailbox with 4KB RGB565 frames from any OPC
 # sender. A v2 would run that reader on a thread, accumulate frames, and offer
 # them as a bakeable source alongside the generators; nothing in this file
-# needs to change to allow it. Deliberately absent in v1: the device polls a
-# GIF every 45s, so there is no consumer for a live stream over WiFi.
+# needs to change to allow it. Deliberately absent: the device plays GIFs from
+# flash and hears about new ones over /stream; live frame ingest over WiFi is
+# gated on the ESP32SPI link, not on this server.
 
 
 def main():

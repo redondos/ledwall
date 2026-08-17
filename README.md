@@ -32,9 +32,9 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 | Path | Runs on | Purpose |
 |---|---|---|
 | `device/boot.py` | MatrixPortal | Enables the `usb_cdc` **data** channel (2nd serial port) and documents who owns the flash. Runs only on hard reset. |
-| `device/code.py` | MatrixPortal | Tri-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power also polls `led-visualsgen` every 10 s and plays the baked `/server.gif` (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
+| `device/code.py` | MatrixPortal | Tri-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power holds `led-visualsgen`'s `GET /stream` open and installs a fresh bake the second the server announces it (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
 | `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → serial writer, plus two other frame sources: built-in test animations and `--video` (ffmpeg-decoded file/stream/page URL, see [Playing video](#playing-video)). Self-contained `uv` script (pyserial, numpy, pillow); `--video` also needs ffmpeg, and yt-dlp for page URLs. |
-| `server/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery: imports `bridge.py`'s generators, bakes a 64×32 loop on `POST /pattern`, serves `GET /current.gif` with a strong ETag for the board to poll. See [Server (led-visualsgen)](#server-led-visualsgen). |
+| `server/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery: imports `bridge.py`'s generators, bakes a 64×32 loop on `POST /pattern`, serves `GET /current.gif` with a strong ETag and pushes `NEW` over a held `GET /stream` the moment a bake lands. See [Server (led-visualsgen)](#server-led-visualsgen). |
 | `server/Dockerfile` | — | `linux/amd64` image for the above. Built from *this* directory, not from `server/` — it copies `bridge/bridge.py` in as well. |
 | `run-bridge.sh` | Mac | Launcher: pre-flight checks + auto-restart on device unplug. |
 | `sync-gifs.sh` | Mac | Copies `gifs/*.gif` to the device's `/gifs/` playlist, with a flash-space check. |
@@ -652,15 +652,17 @@ Verified end-to-end on hardware 2026-08-16: `POST /pattern {"test":"text",
 panel picked the loop up on its first poll and played it. The USB-attached
 arbitration (`gif: server poll due` → `srv: flash is host-owned (USB
 attached); polling off`) was captured verbatim on the serial console the same
-day.
+day. On 2026-08-17 the poll was replaced by a held `GET /stream` (the console
+lines are now `srv: stream open` / `srv: flash is host-owned (USB attached);
+server off`); the ownership rules below are unchanged.
 
 Who owns the panel, and the flash, depends only on what is plugged in:
 
-| Situation | Flash owner | What plays | Polling |
+| Situation | Flash owner | What plays | Server link |
 |---|---|---|---|
 | Mac attached (USB data) | the host — `sync-gifs.sh`, `cp code.py` work | live stream when the bridge runs, otherwise `/gifs/` playlist | **off** for the whole session (one `srv:` line says so) |
-| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | the selected carousel slot (a fresh bake pulls it to the server gif) | every 10 s, flat; the **first** poll runs at boot before any frame is shown (association is slow — see the warm-up note in [Troubleshooting](#troubleshooting)) |
-| Wall power, server unreachable | CircuitPython | whatever the carousel has selected — the cached `/server.gif` stays playable | each consecutive failure doubles the interval, 10 → 20 → 40 → 60 s (a fast cadence against a black-holed server would spend most of its time in the socket timeout); the first answer of any kind — a `304` included — resets it to 10 s |
+| Wall power (no host) | CircuitPython (`/` remounted writable on the first service) | the selected carousel slot (a fresh bake pulls it to the server gif) | `GET /stream` held open; between frames the panel spends one SPI round trip checking it (every 1 s), and a `NEW` line triggers one conditional GET + install. Association and the first connect happen at boot, before any frame is shown (see the warm-up note in [Troubleshooting](#troubleshooting)) |
+| Wall power, server unreachable | CircuitPython | whatever the carousel has selected — the cached `/server.gif` stays playable | reconnects on a failure ladder, 10 → 20 → 40 → 60 s (each attempt freezes the panel for the socket timeout, so a black-holed server must not be hammered); any successful connect resets it, and a stale cache gets its `NEW` immediately on connect |
 
 Configuration — one new key in `settings.toml` on the device, next to the
 existing `CIRCUITPY_WIFI_SSID` / `CIRCUITPY_WIFI_PASSWORD` (which server mode
@@ -674,13 +676,17 @@ MATRIX_LED_SERVER = "http://192.0.2.159:8080"   # pinned LoadBalancer IP of led-
 `adafruit_connection_manager.mpy` — the 9.x bundle in `../bundles/` has all
 three, and the original weather-display image already shipped them.
 
-How a poll works: conditional `GET {MATRIX_LED_SERVER}/current.gif` with
-`If-None-Match` from `/server.etag`. `304` costs one frame gap and nothing
-else. `200` is streamed to `/server.gif.tmp` 1 KB at a time (never buffered
-whole — the board has 192 KB of RAM), checked for a `GIF87a`/`GIF89a` magic
-and for `Content-Length` agreement, capped at 700 KB, then renamed over
-`/server.gif` and the new etag persisted. Anything that does not add up
-deletes the temp file and leaves the previous loop playing.
+How the link works: the board holds `GET {MATRIX_LED_SERVER}/stream` open with
+`If-None-Match` from `/server.etag`. The server answers `PING` every 25 s
+(liveness), `NEW <etag>` the instant a bake publishes (immediately on connect
+if the cached etag is already stale), and `BYE` at its 10-minute cap, after
+which the board reconnects (~350-450 ms, the only blocking step). A `NEW`
+triggers one conditional `GET /current.gif`: the `200` is streamed to
+`/server.gif.tmp` 1 KB at a time (never buffered whole — the board has 192 KB
+of RAM), checked for a `GIF87a`/`GIF89a` magic and for `Content-Length`
+agreement, capped at 700 KB, then renamed over `/server.gif` and the new etag
+persisted. Anything that does not add up deletes the temp file and leaves the
+previous loop playing.
 
 Artifacts the device writes, all outside `/gifs/` so `sync-gifs.sh` and the
 buttons keep their existing meaning:
@@ -691,11 +697,11 @@ buttons keep their existing meaning:
 | `/server.etag` | the etag it was fetched with, so a reboot does not refetch |
 | `/server.gif.tmp` | download in flight; never left behind on success |
 
-Arbitration, in priority order: **stream beats everything** (a poll is skipped
-outright if `usb_cdc.data` has bytes waiting, and polling never even starts
-while a USB host is attached); the **buttons** move a carousel of
-black → server gif → playlist, and a **new etag always pulls the selection
-back to the server slot** — the "your command shows up on the wall"
+Arbitration, in priority order: **stream beats everything** (a service tick is
+skipped outright if `usb_cdc.data` has bytes waiting, and the server link
+never even starts while a USB host is attached); the **buttons** move a
+carousel of black → server gif → playlist, and a **new etag always pulls the
+selection back to the server slot** — the "your command shows up on the wall"
 guarantee survives manual cycling.
 
 One consequence worth knowing before you stare at the panel: a fresh download
@@ -711,8 +717,9 @@ Console lines are all prefixed `srv:`.
 
 ### Flash wear — the pattern to avoid
 
-Polls are free: `If-None-Match` means an unchanged loop is a `304` with no
-body and **no flash write**, at any polling rate. What consumes the hardware
+The held stream is free: while nothing changes, no requests happen at all, and
+a reconnect revalidates with `If-None-Match` — a `304` with no body and **no
+flash write**. What consumes the hardware
 is a **changed etag**: each new bake is a full-file write to `/server.gif`
 (~25–100 erase cycles across data clusters) plus a few cycles on the FAT and
 directory sectors — which are rewritten on *every* change and have **no wear
@@ -735,8 +742,8 @@ prohibition.)
 `boot.py` deliberately does *not* do the read-write remount: CircuitPython
 starts its USB stack after `boot.py` runs, so `supervisor.runtime.usb_connected`
 is `False` there on every boot and remounting would take CIRCUITPY away from
-the Mac permanently. `code.py` does it on the first poll instead, when
-enumeration has settled (`flash_writable()`).
+the Mac permanently. `code.py` does it on the first stream service instead,
+when enumeration has settled (`flash_writable()`).
 
 ## Server (led-visualsgen)
 
@@ -763,8 +770,9 @@ uv run server.py --port 8080 --data-dir ./data
 |---|---|---|
 | `POST` | `/pattern` | Bake `{test,text,bg,seconds,fps,colors}` and replace the current loop. |
 | `PUT` | `/current.gif` | Upload a ready-made GIF instead of baking one. |
-| `GET` | `/current.gif` | What the board polls. Strong `ETag`, `304` on `If-None-Match`, `404` before the first bake. The board sends `X-Flash-Free: <bytes>` on every poll; the server remembers the latest report. |
-| `GET` | `/status` | `{etag, bytes, updated_at, source, device}` — `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar; `device` is `{flash_free, last_seen}` from the board's polls, or `null` if it has never polled. |
+| `GET` | `/stream` | The push channel. Held open; body is one line per event: `PING` every 25 s, `NEW <etag>` when the published loop changes (then close — fetch `/current.gif` and reconnect), `BYE` at the 10-minute cap. `If-None-Match` makes an already-stale client get its `NEW` immediately, so a reconnect after a missed bake degenerates to one poll. `curl -sN $S/stream` watches it live. |
+| `GET` | `/current.gif` | The data plane: what the board fetches when `/stream` says `NEW`. Strong `ETag`, `304` on `If-None-Match`, `404` before the first bake. |
+| `GET` | `/status` | `{etag, bytes, updated_at, source, device}` — `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar; `device` is `{flash_free, last_seen}` from the board's `X-Flash-Free` header (sent on stream connects and fetches), or `null` if it has never checked in. |
 | `GET` | `/healthz` | `ok`. Constant-time, never touches the disk or the bake lock, so it is safe as a liveness probe during a bake. |
 
 ```sh
@@ -790,8 +798,8 @@ ETag); hand it back to `If-None-Match` verbatim.
 ### Limits, defaults, failure modes
 
 - **Size cap = min(700 KB, the board's reported capacity − 8 KB)**, enforced
-  on both write paths. The board reports **installable capacity** on every
-  poll (`X-Flash-Free` = free flash *plus* the current `/server.gif` — the
+  on both write paths. The board reports **installable capacity** with every
+  stream connect and fetch (`X-Flash-Free` = free flash *plus* the current `/server.gif` — the
   old loop is deleted before downloading when a replacement would not fit
   beside it, so its own size never blocks its successor). The report survives
   server restarts via `device.json`. An upload over the cap is `413` at the
@@ -811,7 +819,8 @@ ETag); hand it back to `If-None-Match` verbatim.
   mid-download can never see half a GIF, and the etag survives a pod restart —
   a board that reboots with a stored etag still gets its `304`.
 - One bake at a time (a lock), ~2 s for a 150-frame loop on an M2. Reads never
-  take that lock, so the board's 10 s poll is never stuck behind hermes.
+  take that lock, and held `/stream`s wait on a Condition the publish path
+  notifies, so the board is never stuck behind hermes.
 
 ### Build and push
 
@@ -910,7 +919,7 @@ after a rebuild.
   and Ctrl-D. The next poll (≤10 s) downloads unconditionally.
 - **Watch server mode**: every `srv:` line on the console — `srv: new gif, N
   bytes, etag …` on a fresh bake, `srv: http 503` / `srv: fetch failed …` on a
-  bad poll, `srv: … polling off` when it has given up for the session.
+  bad fetch, `srv: … server off` when it has given up for the session.
 - **`sync-gifs.sh` on a different mount point**: set `CIRCUITPY=/Volumes/OTHER`.
 - **Flash went read-only** (after an unplug, `cp` fails with `Read-only file
   system`): see Troubleshooting — replugging does not clear it, a reset does.
@@ -1031,13 +1040,13 @@ after a rebuild.
   startup. `srv: MATRIX_LED_SERVER unset` = no key in `settings.toml`.
   `srv: no CIRCUITPY_WIFI_SSID …` = credentials missing. `srv: wifi
   unavailable (…)` = the AP refused us, the ESP32 did not answer, or `/lib`
-  has no `adafruit_esp32spi` — polling is then off until the next reset, by
-  design (the board must never spend show time retrying).
+  has no `adafruit_esp32spi` — server networking is then off until the next
+  reset, by design (the board must never spend show time retrying).
 - **Server mode does nothing with the Mac plugged in** → that is the design:
-  `srv: flash is host-owned (USB attached); polling off`. The host owns
+  `srv: flash is host-owned (USB attached); server off`. The host owns
   CIRCUITPY while enumerated, so the device cannot cache a download. Unplug
-  from the Mac, power from the wall adapter, and it starts polling 5 s after
-  boot.
+  from the Mac, power from the wall adapter, and it connects at boot, before
+  the first frame.
 - **Panel keeps showing an old loop** → the etag matched, so the server
   believes nothing changed: check `curl -I http://<LB_IP>:8080/current.gif`
   against `/server.etag` on the board. Delete `/server.etag` (see Device
@@ -1045,55 +1054,58 @@ after a rebuild.
 - **`srv: bad download (N of M bytes)` / `srv: refusing N bytes`** → the
   transfer was truncated, the body was not a GIF, or the bake exceeded the
   700 KB flash budget. The previous `/server.gif` keeps playing and the next
-  poll retries; nothing on flash is left half-written.
-- **The loop hitches when it polls** → that is the conditional GET, and the
-  device is single-threaded: `adafruit_esp32spi` calls block, so there is no
-  background in which to do it. **Measured on hardware 2026-08-17: a `304`
-  freezes the render loop for 447-496 ms**, spent on ESP32SPI's ~15 SPI command
-  round trips per request. Two things were done about it:
-  - The self-inflicted half is gone. The player used to `gif.deinit()` for
-    *every* poll and restart at frame 0; now `srv_poll(release_slot)` hands the
-    file back only when a 200 is about to be written, so a `304` leaves the
-    decoder at its current position. Verified: `gif: playing` printed once
-    across a 2.5-minute run while `gif: 20.1 fps` never dropped.
-  - An idle ramp (×1.5 per unchanged answer up to 60 s) was tried on top of
-    that and **reverted**: it did cut the frozen share from 4.8% to 0.8%, but
-    it also pushed discovery of a new bake past 15 s, which is the property the
-    10 s cadence exists to buy. Failures are what earn a longer interval now —
-    10 → 20 → 40 → 60 s — and any answer, `304` included, resets to 10 s.
+  `NEW` or reconnect retries; nothing on flash is left half-written.
+- **The loop used to hitch every 10 s** → that was the poll, and it is gone.
+  The device is single-threaded: `adafruit_esp32spi` calls block, so any
+  network work freezes the render loop. **Measured on hardware 2026-08-17: a
+  `304` froze it 447-496 ms** — ~15 SPI command round trips per conditional
+  GET, every 10 s (~4.4% of wall time). The replacement holds `GET /stream`
+  open and, between frames, spends **one** SPI round trip checking the socket
+  (non-blocking `recv_into` on a `settimeout(0)` socket, every 1 s). What
+  still blocks, and how much:
+  - a stream (re)connect — ~350-450 ms, printed (`srv: stream open, N ms`);
+    happens at boot, after a `NEW`/`BYE`, at the server's 10-minute cap, and
+    on failures — not on a cadence;
+  - a `NEW`'s fetch+install — the download's black+progress-bar window;
+  - nothing else: `PING`s cost one probe like any other tick.
 
-  A poll slower than `SLOW_POLL_MS` (500) prints `srv: poll 941 ms` so the
-  freeze always has a number, and each `gif:` line reports the longest single
-  decode+blit in its window plus free heap (`gif: 16.8 fps, worst frame 15 ms,
-  73504 B free`) — that separates a poll stall from a slow frame. Measured
-  2026-08-17: decode+blit is a flat **15 ms** on every window of a 30-frame
-  64×32 loop, so a visible pause is never the decoder.
+  History that shaped this: the player used to `gif.deinit()` for *every*
+  poll and restart at frame 0 (fixed first — a `304` left the decoder at its
+  position, verified `gif: playing` printed once over 2.5 min); an idle
+  backoff ramp was tried and reverted because it pushed bake discovery past
+  15 s. The stream removes that trade: discovery is one round trip after
+  publish, and the steady cost is a probe. Each `gif:` line still reports the
+  longest single decode+blit in its window plus free heap (`gif: 16.8 fps,
+  worst frame 15 ms, 73504 B free`) — measured 2026-08-17, decode+blit is a
+  flat **15 ms** on every window of a 30-frame 64×32 loop, so a visible pause
+  is never the decoder.
 - **A long pause a few seconds after the panel starts playing** → that was
   association, and it is fixed. `esp.connect_AP` blocks **~6.5-11 s** and the
-  first request on a fresh session another **3.9 s** (versus 447-451 ms for
-  every poll after it) — and the old `POLL_FIRST_S = 5.0` scheduled all of it
-  for 5 s *after* the carousel had started, i.e. a ~15 s freeze in the middle of
-  a running animation. The first poll now runs at boot, before the first frame:
-  the same wall-clock cost reads as startup, a pending bake is installed before
-  anything is shown, and the steady cadence starts 10 s later. With USB
-  attached it costs nothing (`srv: flash is host-owned (USB attached); polling
-  off` prints at +0.0 s and playback begins immediately).
+  first HTTP exchange on a fresh session up to **3.9 s** (versus single-digit
+  ms for every stream probe after it) — and the retired poller scheduled all
+  of it for 5 s *after* the carousel had started, i.e. a ~15 s freeze in the
+  middle of a running animation. The network now comes up at boot, before the
+  first frame: association, the stream connect, and — when the cached bake is
+  stale — the `NEW`+install all land while the panel still reads as booting.
+  With USB attached it costs nothing (`srv: flash is host-owned (USB
+  attached); server off` prints at +0.0 s and playback begins immediately).
 - **Free heap counts down, then jumps back up** → normal. Playback allocates
   ~81 B/frame that only a full collection reclaims (measured 6816 B per 5 s at
   16.7 fps, wrapping ~every 60 s with no visible pause: `worst frame` stayed
-  15 ms across the collection). While polling, `srv_fetch`'s `gc.collect()`
-  keeps it flat instead — 73504 B free on every window.
-- **A failed poll freezes much longer than a good one** → `adafruit_requests`
-  retries once on top of `HTTP_TIMEOUT_S`, so the worst case is ~2×. Measured
+  15 ms across the collection). After a `NEW`'s fetch, `srv_fetch`'s
+  `gc.collect()` resets the sawtooth; steady stream probes do not allocate.
+- **A failed connect freezes much longer than a good probe** → the socket
+  timeout bounds it: `HTTP_TIMEOUT_S` (3.0) per attempt, and `adafruit_requests`
+  retries a fetch once on top, so the worst case is ~2×. Measured
   10.9 s at the old 5 s timeout; it is now 3.0 s.
 - **`OutOfRetries: Repeated socket failures` used to kill `code.py`** → it is
   not an `OSError`, so it escaped `srv_fetch`'s `except` tuple: the panel froze
   on its last frame until a power cycle (`Code done running`). Both `srv_fetch`
   and `srv_connect` now catch `Exception` — no network fault may cost more than
-  one skipped poll.
-- **Measuring the poll cost with the console attached** → polling is normally
+  one skipped fetch; `stream_connect` catches everything for the same reason.
+- **Watching the server link with the console attached** → it is normally
   off while USB is connected (the host owns the flash). Set
-  `MATRIX_LED_POLL_ON_USB = "1"` in `settings.toml` and polls run anyway with
-  installs refused (`srv: 200 with a new bake; not installing`), printing every
-  poll's duration. Nothing is written to host-owned flash. Remove the key when
-  done.
+  `MATRIX_LED_POLL_ON_USB = "1"` in `settings.toml` and the stream runs anyway
+  with installs refused (`srv: 200 with a new bake; not installing`), printing
+  connects and `NEW` handling times. Nothing is written to host-owned flash.
+  Remove the key when done.
