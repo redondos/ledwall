@@ -32,8 +32,8 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 | Path | Runs on | Purpose |
 |---|---|---|
 | `device/boot.py` | MatrixPortal | Enables the `usb_cdc` **data** channel (2nd serial port) and documents who owns the flash. Runs only on hard reset. |
-| `device/code.py` | MatrixPortal | Tri-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power also polls `led-visualsgen` every 10 s and plays the baked `/server.gif` (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
-| `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → serial writer. Self-contained `uv` script (pyserial, numpy). |
+| `device/code.py` | MatrixPortal | Tri-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power also polls `led-visualsgen` (10 s after a change, stretching to 60 s while nothing changes) and plays the baked `/server.gif` (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
+| `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → serial writer, plus two other frame sources: built-in test animations and `--video` (ffmpeg-decoded file/stream/page URL, see [Playing video](#playing-video)). Self-contained `uv` script (pyserial, numpy, pillow); `--video` also needs ffmpeg, and yt-dlp for page URLs. |
 | `server/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery: imports `bridge.py`'s generators, bakes a 64×32 loop on `POST /pattern`, serves `GET /current.gif` with a strong ETag for the board to poll. See [Server (led-visualsgen)](#server-led-visualsgen). |
 | `server/Dockerfile` | — | `linux/amd64` image for the above. Built from *this* directory, not from `server/` — it copies `bridge/bridge.py` in as well. |
 | `run-bridge.sh` | Mac | Launcher: pre-flight checks + auto-restart on device unplug. |
@@ -62,8 +62,228 @@ No Chromatik? Standalone test:
 # (--bg plasma|sweep|fire|particles); auto-sized static if it fits, marquee if wider.
 ```
 
+Video (local file, direct stream URL, or a page URL through yt-dlp):
+
+```sh
+./run-bridge.sh --video ~/Movies/clip.mp4 --video-fit cover --video-punch
+./run-bridge.sh --video 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' \
+                --video-start 120 --video-loop
+```
+
 Useful flags (pass through the launcher): `--port /dev/cu.usbmodemXXX` if
 auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
+
+## Playing video
+
+`--video` makes ffmpeg the frame source: it decodes, converts frame rate and
+scales to 64×32, and hands the bridge rgb24 frames — the same shape the test
+renderers produce, so the rest of the pipeline is untouched. Measured on
+hardware 2026-08-17: `--fps 30` gives `rx 29.5 fps` on the device console for
+both a local file and a YouTube stream, at 123 KB/s over a link measured at
+205 KB/s.
+
+```sh
+./run-bridge.sh --video clip.mp4                  # plays once, then exits
+./run-bridge.sh --video clip.mp4 --video-loop     # repeats until Ctrl-C
+./run-bridge.sh --video URL --video-start 90      # seek in first
+```
+
+| Flag | Effect |
+|---|---|
+| `--video-fit contain` (default) | letterbox: whole frame, black bars |
+| `--video-fit cover` | crop to fill 2:1 — what most footage wants |
+| `--video-fit stretch` | distort to 64×32 |
+| `--video-punch` | contrast + saturation boost and a re-sharpen |
+| `--max-duty F` | **read [Power](#power-video-is-4x-brighter-than-anything-else-here) first** — dim frames whose mean level exceeds `F` |
+| `--video-start S` / `--video-loop` | seek / repeat |
+| `--video-format SEL` | yt-dlp format selector (default: best ≤720p in a codec this ffmpeg decodes) |
+| `--video-ytdlp CMD` | replace the resolver, e.g. to add `--cookies-from-browser chrome` |
+| `--video-direct` | hand ffmpeg the resolved CDN URL instead of piping through yt-dlp (403s on YouTube) |
+
+Two deliberate choices in the scaler: `flags=area` (not the default bicubic),
+because 1080p → 2048 px is a ~500:1 area reduction where box-averaging keeps
+thin bright features that bicubic rings and drops; and `--video-punch`, because
+the panel shows 4 bits per channel on 64×32 — mid-tone footage reads as mush
+without it. Pacing happens in the bridge, not with ffmpeg's `-re`: decode is
+far faster than realtime, so ffmpeg blocks on a full pipe and the mailbox never
+has to drop a frame (`dropped 0` in the stats line, unlike Chromatik input).
+
+### Power: video is 4× brighter than anything else here
+
+The MatrixPortal drives the panel straight from USB VBUS, and panel current
+tracks the frame's **mean subpixel level** (`duty` in the stats line), because
+the drive is duty-cycled per bit plane. Measured over this repo's own content:
+
+| Content | mean duty | relative draw |
+|---|---|---|
+| `gifs/0-particles.gif` | 0.058 | 0.26× |
+| `gifs/3-lastcall-plasma.gif`, `4-…-fire.gif` | 0.219 | 1.0× |
+| YouTube clip, dim scene | 0.577 | 2.6× |
+| YouTube clip, daylight scene | 0.845 | 3.9× |
+
+Nothing this project shipped before video ever asked for more than 0.25, and
+the SMC notices: six `handleSMCOverCurrentEvent() port:1` lines appeared in the
+first 15 s of a duty-0.59-0.72 stream on the Mac's own USB-C port, where a
+duty-0.06 control and a duty-0.49 video (80 s each) produced none.
+`--video-punch` pushes duty higher still.
+
+What that does **not** establish: the two USB dropouts seen on 2026-08-17 are
+*not* pinned on current — the duty-0.72 stream that logged those events then
+ran 6.5 min at 30 fps with zero drops, and neither dropout logged a port-level
+USB event (see
+[Troubleshooting](#troubleshooting)). Treat duty as a known stressor with a
+measured signature, not as the diagnosis.
+
+`--max-duty F` scales any frame whose mean exceeds `F` (dark scenes untouched,
+so it is not a flat dimmer). Verified numerically: a full-white frame lands at
+panel duty 0.288 under `--max-duty 0.3`, a 0.847 frame likewise, and a 0.251
+frame passes through unchanged.
+
+```sh
+./run-bridge.sh --video clip.mp4 --max-duty 0.25   # ≈ the playlist's draw
+```
+
+For long or unattended runs, cap it and give the panel amps: a 5 V/2 A+ supply,
+or the Mac's USB-C port (a known-good supply per
+[Power](#power-read-this-before-unplugging)). Anything sustained above ~0.25 is
+outside what this hardware has run for hours.
+
+**64×32 is the real constraint, not the plumbing.** Close-ups, titles, logos
+and high-contrast motion read; wide shots and anything with small text become
+abstract colour. The panel is 2:1 and 16:9 is 1.78:1, so `--video-fit cover`
+crops 11% of the frame's height (1920×1080 → 64×36 → 64×32) while `contain`
+fits it to 57×32 with 7 px of black split across the sides; framing matters
+more than source resolution.
+
+**Streaming writes nothing to flash.** In stream mode the device only blits
+into the framebuffer: `stream_until_idle()` has no `open()`, no
+`storage.remount()`, and `srv_poll()` is reachable *only* from `gif_mode()`'s
+loop, so while bytes are arriving there are no server polls and no flash
+writes at all. Verified on hardware: 22 s of streaming produced five `rx 29.5
+fps` lines on the device console and zero `srv:`/`gif:` lines. The panel's
+flash is therefore untouched by any amount of video — this is the modality to
+use when flash wear or the ~1.34 MB budget is the concern.
+
+Which binaries you get is not obvious and both are printed at startup, because
+capability differs sharply between builds on this machine:
+
+```
+[video] /opt/homebrew/bin/ffmpeg ffmpeg version 9.0.1
+[video] resolving https://… with yt-dlp 2026.07.04 (bv*[height<=720][vcodec^=avc1]/…)
+```
+
+`~/.asdf/shims/ffmpeg` is 6.1.1 (LGPL: no `eq` filter, no libdav1d) while
+`/opt/homebrew/bin/ffmpeg` is 9.0.1 with both, and PATH order differs between
+an interactive shell and a launched service. The same shadowing hits yt-dlp:
+the asdf shim resolves to 2025.09.26 from the repo root and to 2026.07.04
+inside `matrix-stream/` (its own `.tool-versions`). Nothing is assumed — the
+filter chain, the AV1 preference and the resolver are all probed — but read
+those two lines before debugging anything else.
+
+### Online video
+
+A page URL is **streamed through yt-dlp**: `yt-dlp -f … -o - | ffmpeg -i
+pipe:0`. yt-dlp is the only client YouTube still serves, and piping also skips
+an extraction round trip. `--video-direct` asks ffmpeg to fetch the
+extractor-resolved CDN URL instead (fast seeks, in-process `-stream_loop`); it
+works on some sites and is dead on YouTube. Everything here was measured on
+2026-08-17:
+
+- **A stale yt-dlp is the most likely failure, and "I upgraded it" is not
+  enough.** yt-dlp 2025.09.26 failed *every* YouTube URL with `ERROR:
+  [youtube] …: The page needs to be reloaded.`; 2026.07.04 resolved them
+  instantly. The trap is which one PATH hands over: `~/.asdf/shims/yt-dlp`
+  resolved to 2025.09.26 from the repo root and to 2026.07.04 inside
+  `matrix-stream/`, from two different `.tool-versions` files, while a
+  Homebrew 2026.07.04 sat unused behind the shim. `run-bridge.sh` cds into
+  `matrix-stream/` first, so it gets the pinned one — and the console prints the
+  version it actually ran. A failed resolve still retries once with
+  `uvx yt-dlp@latest` (uv is already required to run the bridge).
+- **A resolved URL 403s for everyone but yt-dlp, and no header set fixes it.**
+  yt-dlp 2026.07.04 resolved an `itag=298` / `c=ANDROID_VR` URL that then
+  returned `403 Forbidden` to ffmpeg with (a) no headers, (b) `-user_agent`
+  only, (c) the full `%(http_headers)j` set — *and* to plain `curl`, with or
+  without a `Range` header, minutes after a freshly resolved URL had served
+  `206` to curl. Those URLs are bound to the fetching session, not to a UA.
+- **A pre-flight check on that URL is not worth having.** A one-byte range
+  probe was tried and removed: it answered `206` and ffmpeg still got `403`
+  seconds later, i.e. it produced false confidence at the cost of a request.
+  Piping by default is both simpler and the thing that actually works — the
+  fallback ladder (zero frames → pipe, escalate the yt-dlp too) stays for
+  `--video-direct` and for mid-stream expiry.
+- **Seeking on the pipe is done by our ffmpeg, not by yt-dlp.**
+  `--download-sections "*S-"` was tried and removed: yt-dlp cuts with its own
+  ffmpeg and, writing to stdout, produced a stream ours could not open
+  (`ffmpeg exited with code 8` → `Invalid data found when processing input`) at
+  60 s and 240 s while working at 30 s and 120 s **on the same video**. So
+  `--video-start S` is `ffmpeg -ss S` ahead of `-i pipe:0`: a decode-and-discard
+  on an unseekable input, slower for deep offsets but reliable (verified at 30,
+  60, 120 and 240 s). `--video-loop` on a pipe respawns the chain (a pipe
+  cannot `-stream_loop`).
+- **Codec, not resolution, is the trap.** The asdf ffmpeg 6.1.1 (LGPL) lists an
+  `av1` decoder that is hwaccel-only and dies on Apple Silicon with *"Your
+  platform doesn't support hardware accelerated AV1 decoding"*. YouTube's best
+  ≤720p stream is AV1, so an unconstrained `bv*` selector produced 79k
+  `Missing Sequence Header` lines and never a frame. The default selector
+  prefers `avc1`/`vp9` and asks for `av01` only when libdav1d/libaom is present
+  — which is why it *does* offer `av01` under Homebrew's 9.0.1.
+- That LGPL build also has no `eq` filter, so `--video-punch` probes
+  `ffmpeg -filters` and falls back to `colorlevels` + `hue` (+ `unsharp` or a
+  `convolution` sharpen kernel). A missing filter aborts the whole graph, so
+  this is checked, never assumed.
+- **Timeouts are split, and a stall is terminal.** 45 s for the first frame
+  (an http seek costs a range request plus decoder warm-up: 20 s was measured
+  too tight for `--video-start 300`), 20 s between frames afterwards. A stall
+  is *not* escalated to the pipe — re-requesting the same CDN object through
+  `yt-dlp -o -` measurably made it worse (403, then a partial file), so the
+  bridge exits non-zero and `run-bridge.sh` starts over with freshly resolved
+  URLs. Only a hard ffmpeg failure escalates.
+- Child stderr is echoed at most 6 lines per spawn, then counted: a wedged
+  decoder repeats one error per packet and produced 79k lines in five minutes.
+
+### Why not through Chromatik
+
+Chromatik has no video decoder. `list_available_patterns` on this install
+returns exactly two image patterns — `heronarts.lx.pattern.image.ImagePattern`
+and `SlideshowPattern` — and `ImagePattern` handles stills and **animated
+GIFs** only. Routing video through Chromatik therefore means transcoding to
+GIF first, which is strictly worse than the bridge path (256 colours per frame,
+no seeking, a file per clip) — and there is no OPC *input*, so video cannot be
+injected as a layer either. Use Chromatik when you want its patterns and
+effects composited; use `--video` when you want the video.
+
+What *does* work through Chromatik: bake a short loop and load it into
+`ImagePattern` as a layer (see
+[Putting artwork on the panel](#putting-artwork-on-the-panel-imagepattern)),
+where its `scrollX/Y`, `scaleX/Y` and blend mode are ordinary modulatable
+parameters.
+
+### Video on flash (untethered) — the exception, not the default
+
+Streaming is the flash-free path; this subsection exists only for playback with
+no Mac attached at all. It writes to the device's flash, so it fights the
+[flash-wear budget](#flash-wear--the-pattern-to-avoid) and the ~1.34 MB
+capacity, and every re-bake is another erase cycle on a board that has already
+had one [flash-corruption incident](HANDOFF.md). Prefer `--video`.
+
+```sh
+uv run bridge/bridge.py --video clip.mp4 --video-fit cover --video-punch \
+    --gif gifs/5-clip.gif --gif-fps 20 --seconds 4 --gif-colors 64
+./sync-gifs.sh
+```
+
+Footage has no natural loop, so the tail crossfades into the opening frames
+(`--gif-crossfade`, 0.5 s default). Budget first: the device's cap is
+min(700 KB, reported free − 8 KB) and the current playlist already uses 1.02 MB
+of ~1.34 MB — a 4 s clip at 20 fps/64 colours came out at 40 KB, but real
+footage dithers far worse than the synthetic patterns do.
+
+[Server mode](#server-mode-k8s) has the same flash cost *and* cannot bake video
+yet: the `led-visualsgen` image ships `bridge.py`'s generators but no ffmpeg or
+yt-dlp binary, so `POST /pattern` has no video source. There is no flash-free
+untethered path today — the board's WiFi route is capped at ~10 Hz by the
+ESP32SPI constraint in [Why this exists](#why-this-exists), which is why the
+bridge streams over USB.
 
 ## Untethered mode (GIF on flash)
 
@@ -439,8 +659,8 @@ Who owns the panel, and the flash, depends only on what is plugged in:
 | Situation | Flash owner | What plays | Polling |
 |---|---|---|---|
 | Mac attached (USB data) | the host — `sync-gifs.sh`, `cp code.py` work | live stream when the bridge runs, otherwise `/gifs/` playlist | **off** for the whole session (one `srv:` line says so) |
-| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | the selected carousel slot (a fresh bake pulls it to the server gif) | every 10 s (first poll 5 s after boot) |
-| Wall power, server unreachable | CircuitPython | whatever the carousel has selected — the cached `/server.gif` stays playable | after three failures the interval backs off to 60 s (a 10 s cadence against a black-holed server would spend half its time in the 5 s socket timeout); one success — even a `304` — snaps back to 10 s |
+| Wall power (no host) | CircuitPython (`/` remounted writable on the first poll) | the selected carousel slot (a fresh bake pulls it to the server gif) | 10 s after a change, then ×1.5 per unchanged answer up to 60 s (first poll 5 s after boot) |
+| Wall power, server unreachable | CircuitPython | whatever the carousel has selected — the cached `/server.gif` stays playable | after three failures the interval backs off to 60 s (a fast cadence against a black-holed server would spend most of its time in the socket timeout); one success — even a `304` — returns to 10 s |
 
 Configuration — one new key in `settings.toml` on the device, next to the
 existing `CIRCUITPY_WIFI_SSID` / `CIRCUITPY_WIFI_PASSWORD` (which server mode
@@ -478,11 +698,10 @@ black → server gif → playlist, and a **new etag always pulls the selection
 back to the server slot** — the "your command shows up on the wall"
 guarantee survives manual cycling.
 
-Two consequences worth knowing before you stare at the panel: the poll happens
-between GIF frames, so the loop restarts every 10 s (invisible on a looping
-animation, obvious on a slow pan), and a fresh download shows a **black panel
-with a white bottom-row progress bar** for as long as the transfer takes — a
-few seconds for a large loop over ESP32-SPI. That is deliberate: black+bar
+One consequence worth knowing before you stare at the panel: a fresh download
+shows a **black panel with a white bottom-row progress bar** for as long as the
+transfer takes — a few seconds for a large loop over ESP32-SPI. That is
+deliberate: black+bar
 reads as "loading" where a frozen frame read as "hung", and a visible transfer
 is one nobody unplugs mid-write (see the incident in `HANDOFF.md`). The bar
 only ever appears once a `200` body has started — `304`s and connection
@@ -713,6 +932,44 @@ after a rebuild.
   while `bus: "cue"` is lit is the signature of exactly this.
 - **Only one `usbmodem` port** → `boot.py` hasn't run: press RESET once
   (eject first if you just copied files).
+- **Both `usbmodem` ports and `/Volumes/CIRCUITPY` disappear at once** (and
+  the writer sees `SerialException: write failed: [Errno 6] Device not
+  configured`) → **root cause not established**; measure before believing
+  anyone, including this file. Both occurrences were during sustained video.
+  What the evidence says:
+  - **The board did not leave the bus.** No port-level event
+    (`AppleUSBHostPort::cableChangeOccurred`, re-enumeration) appears in
+    `log show` for either window, while a replug logs a clear pair of them.
+  - **`UsbExclusiveOwner` is a red herring.** `ioreg -p IOUSB -l -w0` shows
+    `"UsbExclusiveOwner" = "pid …, MIDIServer"` on the Matrix Portal as the
+    *steady state* (CircuitPython exposes USB-MIDI, CoreMIDI claims it), with
+    Chromatik running or not, while the ttys work fine.
+  - **Panel current is real but was not sufficient to reproduce it.** The SMC
+    logged six `handleSMCOverCurrentEvent() port:1` lines in the first 15 s of
+    a duty-0.59-0.72 video stream — and that stream then ran 6.5 min at 30 fps
+    with zero drops. A duty-0.06 control (80 s) and a duty-0.49 video (80 s)
+    logged none.
+  - The two failures differed from the clean runs in *load*, not brightness:
+    one had **two bridges writing the same port** (~60 fps into a ~205 KB/s
+    link; the device reported the sum as `rx 46 fps`), the other had Chromatik
+    running alongside. The port is now opened `exclusive=True` (TIOCEXCL +
+    flock) so the two-writer case is refused outright — check
+    `pgrep -fl bridge.py`.
+
+  Recovery: the ttys and the volume came back **without** a replug once the
+  stream stopped; `run-bridge.sh` retries until they do. To capture the next
+  occurrence instead of guessing again:
+
+  ```sh
+  log stream --style compact --predicate 'senderImagePath CONTAINS "IOUSBHostFamily" \
+      OR composedMessage CONTAINS[c] "overcurrent"'
+  # and, every few seconds: ls /dev/cu.usbmodem*; ls -d /Volumes/CIRCUITPY
+  #   ioreg -p IOUSB -l -w0 | grep -A2 'Matrix Portal M4@'
+  ```
+
+  A port event means the board really reset (power); no port event means a
+  host-side driver detach. Until one of those is captured, `--max-duty 0.25`
+  plus a 2 A+ supply is insurance, not a diagnosis.
 - **`[opc] client connected` never appears** → check Chromatik's log
   (`~/Chromatik/Logs/`). `Network output is disabled due to license
   restrictions` means the loaded model exceeds 1,000 points — use the provided
@@ -768,5 +1025,36 @@ after a rebuild.
   transfer was truncated, the body was not a GIF, or the bake exceeded the
   700 KB flash budget. The previous `/server.gif` keeps playing and the next
   poll retries; nothing on flash is left half-written.
-- **The loop hitches every 10 s** → that is the poll: the GIF is closed,
-  the conditional GET runs, playback restarts from frame 0. Nothing is wrong.
+- **The loop hitches when it polls** → that is the conditional GET, and the
+  device is single-threaded: `adafruit_esp32spi` calls block, so there is no
+  background in which to do it. **Measured on hardware 2026-08-17: a `304`
+  freezes the render loop for 472-496 ms**, spent on ESP32SPI's ~15 SPI command
+  round trips per request. Two things were done about it:
+  - The self-inflicted half is gone. The player used to `gif.deinit()` for
+    *every* poll and restart at frame 0; now `srv_poll(release_slot)` hands the
+    file back only when a 200 is about to be written, so a `304` leaves the
+    decoder at its current position. Verified: `gif: playing` printed once
+    across a 2.5-minute run while `gif: 20.1 fps` never dropped.
+  - The interval adapts, since frequency is the only lever left: `POLL_S`
+    (10 s) after a change, ×`POLL_IDLE_GROWTH` (1.5) per unchanged answer up to
+    `POLL_IDLE_MAX_S` (60 s). Verified stretching 10 → 15.2 → 22.5 → 33.5 →
+    50.1 s. Frozen wall-time share drops from 4.8% to 0.8%; a fresh bake still
+    lands within one interval, and installing one resets to 10 s.
+
+  A poll slower than `SLOW_POLL_MS` (500) prints `srv: poll 941 ms` so the
+  freeze always has a number.
+- **A failed poll freezes much longer than a good one** → `adafruit_requests`
+  retries once on top of `HTTP_TIMEOUT_S`, so the worst case is ~2×. Measured
+  10.9 s at the old 5 s timeout; it is now 3.0 s. A failure also resets the
+  interval to `POLL_S` (a timeout is not evidence of an idle server).
+- **`OutOfRetries: Repeated socket failures` used to kill `code.py`** → it is
+  not an `OSError`, so it escaped `srv_fetch`'s `except` tuple: the panel froze
+  on its last frame until a power cycle (`Code done running`). Both `srv_fetch`
+  and `srv_connect` now catch `Exception` — no network fault may cost more than
+  one skipped poll.
+- **Measuring the poll cost with the console attached** → polling is normally
+  off while USB is connected (the host owns the flash). Set
+  `MATRIX_LED_POLL_ON_USB = "1"` in `settings.toml` and polls run anyway with
+  installs refused (`srv: 200 with a new bake; not installing`), printing every
+  poll's duration. Nothing is written to host-owned flash. Remove the key when
+  done.
