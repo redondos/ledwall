@@ -151,16 +151,16 @@ class Snapshot:
 def device_cap(device: dict | None) -> tuple[int, str]:
     """Effective size limit and a human explanation of which bound it is.
 
-    The device reports its free flash on every poll (X-Flash-Free). During a
-    download the OLD /server.gif still exists (unlink happens at install), so
-    "reported free minus a small margin" is exactly the largest new gif that
-    can land. With no report yet, the static cap stands alone.
+    The device reports installable capacity on every poll (X-Flash-Free =
+    free space PLUS the current /server.gif, which it deletes first when a
+    replacement would not fit beside it). With no report yet, the static cap
+    stands alone.
     """
     if device and isinstance(device.get("flash_free"), int):
         fits = device["flash_free"] - FLASH_MARGIN
         if fits < MAX_GIF_BYTES:
             return max(fits, 0), (
-                "the display's free flash (%d bytes reported %s)"
+                "the display's installable capacity (%d bytes reported %s)"
                 % (device["flash_free"], device.get("last_seen", "?"))
             )
     return MAX_GIF_BYTES, "the static device cap"

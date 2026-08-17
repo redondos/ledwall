@@ -570,15 +570,16 @@ ETag); hand it back to `If-None-Match` verbatim.
 
 ### Limits, defaults, failure modes
 
-- **Size cap = min(700 KB, the board's reported free flash − 8 KB)**, enforced
-  on both write paths. The board reports its free space (`X-Flash-Free`, taken
-  with the old `/server.gif` still on disk — exactly the largest new gif that
-  can land) on every poll; the report survives server restarts via
-  `device.json`. An upload over the cap is `413` at the header stage; a *bake*
-  over it is also `413` with the previous loop left untouched — the message
-  names which bound won and when the board last reported. Before any report
-  exists, the static 700 KB stands alone; the board also refuses oversize
-  transfers locally as a backstop.
+- **Size cap = min(700 KB, the board's reported capacity − 8 KB)**, enforced
+  on both write paths. The board reports **installable capacity** on every
+  poll (`X-Flash-Free` = free flash *plus* the current `/server.gif` — the
+  old loop is deleted before downloading when a replacement would not fit
+  beside it, so its own size never blocks its successor). The report survives
+  server restarts via `device.json`. An upload over the cap is `413` at the
+  header stage; a *bake* over it is also `413` with the previous loop left
+  untouched — the message names which bound won and when the board last
+  reported. Before any report exists, the static 700 KB stands alone; the
+  board also refuses oversize transfers locally as a backstop.
 - Defaults: `fps` 25, `colors` 32, `bg` plasma, and `seconds` unset meaning
   **one exact loop** (6 s particles/text, 12 s plasma, 2 s sweep; 6 s with a
   crossfade wrap for the aperiodic fire and marquee cases). Same knobs, same

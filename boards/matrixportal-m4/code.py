@@ -343,15 +343,22 @@ def srv_fetch():
     """One conditional GET. True when the server answered usefully."""
     global srv_dark, srv_jump
     headers = {"Accept": "image/gif"}
-    # Tell the server how much flash is free RIGHT NOW (old /server.gif still
-    # present — it is unlinked only at install, so this number is exactly the
-    # largest new gif that can land). The server refuses oversize bakes and
-    # uploads at accept time; the check below is the local backstop.
+    # Tell the server how large a gif can end up INSTALLED: free space plus
+    # the current /server.gif, because the old one is deleted first when a
+    # replacement would not fit beside it (below). Without adding the old
+    # gif's own size back, a large cached loop could never be replaced by
+    # another large one. The server refuses oversize bakes and uploads at
+    # accept time; the checks below are the local backstop.
     free = None
+    old_size = 0
     try:
         st = os.statvfs("/")
         free = st[1] * st[4]  # f_frsize * f_bavail
-        headers["X-Flash-Free"] = str(free)
+        try:
+            old_size = os.stat(SERVER_GIF)[6]
+        except OSError:
+            old_size = 0
+        headers["X-Flash-Free"] = str(free + old_size)
     except (OSError, AttributeError):
         pass
     if srv_etag and srv_gif_present():
@@ -373,10 +380,19 @@ def srv_fetch():
             resp.close()
             print("srv: refusing %d bytes" % length)
             return False
-        if free is not None and length > free - 8192:
+        if free is not None and length > free + old_size - 8192:
             resp.close()
-            print("srv: refusing %d bytes (only %d free)" % (length, free))
+            print("srv: refusing %d bytes (only %d installable)"
+                  % (length, free + old_size))
             return False
+        if free is not None and length > free - 8192:
+            # Fits the budget but not beside the old gif: sacrifice the
+            # rollback copy to make room. A failed transfer then just means
+            # the playlist plays until the next poll refetches (no etag file
+            # match without the gif, so the refetch is unconditional).
+            print("srv: deleting old gif to make room (%d free, need %d)"
+                  % (free, length))
+            srv_discard()
         got = srv_download(resp, length)
         resp.close()
     except (RuntimeError, OSError, ValueError) as err:
