@@ -27,6 +27,113 @@ Two hard constraints killed the obvious "Chromatik → ArtNet → WiFi" path:
 USB serial has none of these problems: flow-controlled, no ESP32 involvement,
 and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 
+## Architecture
+
+One 64×32 panel, three independent feeds, one owner at a time. The numbers
+here are measured on this hardware (2026-08-15 → 17); the deep dives live in
+the linked sections.
+
+```
+1 · tethered    Chromatik/any OPC ─TCP :7890─▶ bridge.py ─USB CDC, 4 KB RGB565/frame─▶ framebuffer   30-50 fps
+                ffmpeg/yt-dlp ─--video──────▶    (Mac)
+2 · server      hermes/curl ─POST /pattern─▶ led-visualsgen ─held GET /stream: "NEW"─▶ code.py
+                                                  (k8s)     ◀─one GET /current.gif──  ▼
+                                                                               /server.gif ─gifio─▶ panel
+3 · standalone  /gifs/*.gif on flash ─gifio─▶ panel                    (side buttons cycle the carousel)
+```
+
+The device (`code.py`) runs all three as one loop: live CDC bytes preempt
+everything, the button carousel walks black → `/server.gif` → `/gifs/`, and
+the server link runs between frames. Who may write the flash and which feed
+owns the panel is decided only by what is plugged in — the arbitration table
+in [Server mode](#server-mode-k8s) is the authority.
+
+### Modality 2 is a control plane and a data plane
+
+The server link is deliberately split:
+
+- **Control**: `GET /stream`, a response held open for minutes. Body is one
+  line per event — `PING` every 25 s, `NEW <etag>` the moment a bake
+  publishes (then the server closes), `BYE` at a 10-minute cap. Server-side
+  it costs one waiting thread on a `Condition` that `Store.publish` notifies;
+  device-side it costs **one non-blocking ESP32SPI read probe per second**.
+- **Data**: one conditional `GET /current.gif` (strong content-hash ETag),
+  run only when `/stream` said `NEW`. It reuses the same validated path for
+  transfer, GIF sanity checks, capacity checks, tmp-file install and
+  rollback that the old poller used.
+
+The split is what makes failure cheap: a reconnect sends `If-None-Match`, and
+a stale client gets its `NEW` immediately — so a missed bake, a server
+restart, or a version skew all degenerate to exactly one poll. Discovery
+latency is one network round trip after publish, against ≤10 s under the
+retired poll (and the flash-wear story is unchanged: no `NEW`, no request,
+no write — see [Flash wear](#flash-wear--the-pattern-to-avoid)).
+
+### The device is one thread; the frame budget is the design
+
+CircuitPython on the SAMD51 has no preemption and every `adafruit_esp32spi`
+call blocks — WiFi lives behind a SPI command protocol at roughly 30 ms per
+round trip (a full conditional GET was ~15 of them = the measured 447-496 ms
+freeze that motivated the push design). Everything therefore interleaves
+*between* frames, and each thing that can touch the network has a known,
+bounded cost:
+
+| Work | Cost | When |
+|---|---|---|
+| decode + blit (`gifio.OnDiskGif`) | flat 15 ms | every frame |
+| stream probe (`recv_into`, `settimeout(0)`) | one SPI round trip | every 1 s |
+| stream (re)connect + headers | 350-450 ms, printed | boot, after `NEW`/`BYE`, 10-min cap, failures |
+| WiFi association (`connect_AP`) | 6.5-11 s | boot only, before the first frame |
+| `NEW` → fetch + install | transfer time; panel shows black + progress bar | per new bake |
+| failed connect | ≤ `HTTP_TIMEOUT_S` (3 s) | per retry, on the 10→20→40→60 s ladder |
+
+Mechanically: `run_gif` returns `2` when a service tick is due and
+`gif_mode` calls `stream_service` from its own stack frame — the
+requests→esp32spi chain is ~11 Python frames deep and one extra caller
+exhausts CircuitPython's fixed pystack (measured), which is also why the
+release hook that closes the playing gif before an install is a module-level
+function, not a closure.
+
+### Failure containment, one rule per layer
+
+- **Network faults never propagate**: `srv_connect`, `srv_fetch` and
+  `stream_connect` catch `Exception` (the esp32spi stack raises non-OSErrors;
+  one once killed `code.py` and froze the panel until a power cycle). Worst
+  case is one skipped fetch.
+- **A dead hold is detected, not trusted**: 60 s without a byte (the server
+  pings every 25 s) closes and reconnects. The server's 10-minute cap bounds
+  its own leaked-thread exposure the same way.
+- **A black-holed server is rate-limited**: reconnects ride 10→20→40→60 s,
+  because each attempt freezes the panel for the socket timeout; any success
+  resets the ladder.
+- **A bad transfer changes nothing**: download to `/server.gif.tmp`,
+  validate, then rename; FAT has no atomic replace, so the unlink+rename
+  window is kept to microseconds between frames. Truncated or non-GIF bodies
+  are discarded and the previous loop keeps playing.
+- **No credentials, no server, USB host present** → one `srv:` console line
+  and the panel is a plain GIF player for the session. Show time is never
+  spent retrying the unretryable.
+
+### Load-bearing constraints (why it is shaped this way)
+
+- ESP32SPI cannot take sustained inbound frames (NINA wedges under UDP
+  floods; ~10 Hz polling ceiling — [Why this exists](#why-this-exists)), so
+  live video is USB-tethered (modality 1) and untethered content is a baked
+  GIF played from flash, announced over one mostly-idle TCP stream.
+- Chromatik's free license caps network output at 1,000 px; the fixture is
+  32×16 and `bridge.py` upscales 2× to the panel's 2,048.
+- The flash is FAT with no wear leveling (~100k erases on hot sectors):
+  content-hash etags make identical re-bakes free, and nothing rebakes on a
+  timer by design.
+- `bridge.py` is the single source of pattern truth: the server imports its
+  generators (`POST /pattern` for `particles` is byte-identical to the
+  shipped `gifs/0-particles.gif`), so there is exactly one copy of the
+  exact-loop math.
+- Reader and writer are decoupled everywhere frames flow: the bridge keeps
+  only the newest frame (senders are never back-pressured, the board can
+  never be flooded), and the device's framebuffer blit is a single C-level
+  copy because the wire format *is* the `rgbmatrix` layout.
+
 ## Components
 
 | Path | Runs on | Purpose |
