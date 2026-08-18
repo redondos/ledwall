@@ -768,7 +768,13 @@ arbitration (`gif: server poll due` → `srv: flash is host-owned (USB
 attached); polling off`) was captured verbatim on the serial console the same
 day. On 2026-08-17 the poll was replaced by a held `GET /stream` (the console
 lines are now `srv: stream open` / `srv: flash is host-owned (USB attached);
-server off`); the ownership rules below are unchanged.
+server off`); the ownership rules below are unchanged. The push path was
+verified on wall power 2026-08-18 from the server's own logs alone: two
+quiet holds reconnecting at exactly the 600 s cap, then four pushed bakes
+(hermes, unprompted) each answered by a `NEW` in the same millisecond and a
+re-connect **3-8 s** later — fetch + install + rejoin, scaling with bake
+size (~25 KB/s over ESP32SPI), where the not-taken ladder would have been a
+flat ≥10 s. Fresh `X-Flash-Free` telemetry rode every connect.
 
 Who owns the panel, and the flash, depends only on what is plugged in:
 
@@ -1225,7 +1231,8 @@ after a rebuild.
   one skipped fetch; `stream_connect` catches everything for the same reason.
 - **Hardware truths under the raw stream socket** (probed on-device
   2026-08-17, NINA 1.2.2, bundle-pinned `.mpy`s — all three found by the
-  probe-first rule, none by reading source):
+  probe-first rule, none by reading source — `device/probe_socket.py` is
+  that probe, kept re-runnable for the next bundle or NINA update):
   - `sock.connect(("192.0.2.159", 8080))` **fails outright** —
     hostname-mode `socket_open` dies at the SPI layer (`BrokenPipeError:
     Expected 01 but got 00`) on this NINA firmware. Resolve first:
