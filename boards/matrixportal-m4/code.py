@@ -82,6 +82,11 @@ HTTP_TIMEOUT_S = 3.0  # per-socket timeout. adafruit_requests retries once on
 #   the panel for 10.9 s at the old 5 s setting.
 WIFI_TIMEOUT_S = 12.0
 MAX_GIF_BYTES = 700 * 1024  # device flash budget; the server caps at the same
+USB_SETTLE_S = 8.0  # how long the boot association below waits for USB
+#   enumeration before concluding "no host". usb_connected is False until
+#   the host configures the device (measured 2026-08-25: macOS mounts
+#   CIRCUITPY at +3.9 s), so reading it earlier steals the flash from an
+#   attached Mac for the whole session.
 POLL_ON_USB = bool(os.getenv("MATRIX_LED_POLL_ON_USB"))  # diagnostics: run
 #   the server stream while the Mac is attached (so the console is readable)
 #   but never install — host-owned flash stays untouched. Off unless the key
@@ -231,8 +236,11 @@ def flash_writable():
 
     boot.py cannot make this call: the USB device stack starts after boot.py,
     so supervisor.runtime.usb_connected is False there on every boot and an
-    unconditional remount would take CIRCUITPY away from the Mac. By the time
-    the first stream service runs, enumeration has long settled.
+    unconditional remount would take CIRCUITPY away from the Mac. The same
+    race exists at the boot association (stream_service() below), which is
+    why that callsite first waits for usb_connected or USB_SETTLE_S:
+    usb_connected only means "no host" once enumeration has settled
+    (measured +3.9 s on macOS; found 2026-08-25 bringing up a fresh board).
     """
     if not storage.getmount("/").readonly:
         return True
@@ -1069,6 +1077,15 @@ print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES
 # so the fetch+install also lands before the first frame. The short drain
 # window catches a NEW that arrives a segment later; on USB the first call
 # prints "server off" and the loop never runs.
+# The comment above assumed usb_connected was readable here; it is not.
+# It stays False until the host configures the device, and stream_service
+# at ~1.5 s read that as "wall power" on every boot and remounted /,
+# write-protecting CIRCUITPY to an attached Mac for the session. Wait for
+# the flag (attached: flips in ~2 s, then one "server off" line) or the
+# settle window (wall power: spent dark, before association).
+while not supervisor.runtime.usb_connected \
+        and time.monotonic() < USB_SETTLE_S:
+    time.sleep(0.05)
 stream_service()
 _boot_drain = time.monotonic() + 0.6
 while srv_sock is not None and not srv_jump and time.monotonic() < _boot_drain:

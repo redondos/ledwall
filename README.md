@@ -1137,6 +1137,14 @@ after a rebuild.
   ```
   It remounts writable within a second or two. Playback and the buttons are
   unaffected while read-only — only host writes fail.
+  A second cause with the same host symptom — but `readonly` **False** on
+  the device — was a boot race fixed 2026-08-25: the boot-time association
+  ran ~1.5 s after reset, before USB enumeration finished, so
+  `usb_connected` still read False and `code.py` remounted `/` writable,
+  write-protecting the USB drive for the session. The association now waits
+  for `usb_connected` or `USB_SETTLE_S` (8 s): attached, the flag flips in
+  ~2 s and `srv: flash is host-owned (USB attached); server off` prints
+  then; on wall power the 8 s window is spent dark before association.
 - **Stopping the bridge** → Ctrl-C in its terminal is the only clean stop; the
   launcher deliberately restarts the bridge on any *nonzero* exit, so killing
   the Python child alone makes it respawn. If the terminal is gone:
@@ -1214,7 +1222,8 @@ after a rebuild.
   first frame: association, the stream connect, and — when the cached bake is
   stale — the `NEW`+install all land while the panel still reads as booting.
   With USB attached it costs nothing (`srv: flash is host-owned (USB
-  attached); server off` prints at +0.0 s and playback begins immediately).
+  attached); server off` prints ~2 s in, once enumeration lets
+  `usb_connected` read True, and playback begins immediately).
 - **Free heap counts down, then jumps back up** → normal. Playback allocates
   ~81 B/frame that only a full collection reclaims (measured 6816 B per 5 s at
   16.7 fps, wrapping ~every 60 s with no visible pause: `worst frame` stayed
