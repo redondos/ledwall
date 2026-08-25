@@ -6,7 +6,7 @@ serial** instead of WiFi.
 
 ```
 Chromatik ──OPC/TCP (localhost:7890)──▶ bridge.py ──USB CDC serial──▶ MatrixPortal M4
- (any OPC sender)                       (Mac, uv)    4 KB RGB565/frame   (CircuitPython 9.2.8)
+ (any OPC sender)                       (Mac, uv)    4 KB RGB565/frame   (CircuitPython 10.2.1)
 ```
 
 ## Why this exists
@@ -792,9 +792,13 @@ reuses; without an SSID it logs one line and stays off):
 MATRIX_LED_SERVER = "http://192.0.2.159:8080"   # pinned LoadBalancer IP of led-visualsgen
 ```
 
-`/lib` must carry `adafruit_esp32spi/`, `adafruit_requests.mpy` and
-`adafruit_connection_manager.mpy` — the 9.x bundle in `../bundles/` has all
-three, and the original weather-display image already shipped them.
+Since CircuitPython 10.x the whole client stack — `adafruit_esp32spi/`,
+`adafruit_requests` and `adafruit_connection_manager` — ships **frozen in the
+firmware**, so `/lib` is empty (cut over 2026-08-25, probe re-run below). On
+9.2.8, `/lib` had to carry all three from the 9.x bundle in `../bundles/`.
+Pinning a different esp32spi on 10.x cannot go through `/lib` — `.frozen`
+precedes it in `sys.path` — copy the package to the CIRCUITPY root instead,
+which sits at index 1, ahead of `.frozen`.
 
 How the link works: the board holds `GET {MATRIX_LED_SERVER}/stream` open with
 `If-None-Match` from `/server.etag`. The server answers `PING` every 25 s
@@ -1239,19 +1243,22 @@ after a rebuild.
   and `srv_connect` now catch `Exception` — no network fault may cost more than
   one skipped fetch; `stream_connect` catches everything for the same reason.
 - **Hardware truths under the raw stream socket** (probed on-device
-  2026-08-17, NINA 1.2.2, bundle-pinned `.mpy`s — all three found by the
-  probe-first rule, none by reading source — `device/probe_socket.py` is
-  that probe, kept re-runnable for the next bundle or NINA update):
+  2026-08-17 — CircuitPython 9.2.8, NINA 1.2.2, bundle-pinned `.mpy`s — and
+  re-probed 2026-08-25 on 10.2.1 frozen modules, same NINA; all three found
+  by the probe-first rule, none by reading source — `device/probe_socket.py`
+  is that probe, kept re-runnable for the next firmware or NINA update):
   - `sock.connect(("192.0.2.159", 8080))` **fails outright** —
     hostname-mode `socket_open` dies at the SPI layer (`BrokenPipeError:
     Expected 01 but got 00`) on this NINA firmware. Resolve first:
     `pool.getaddrinfo(host, port)[0][4]` → packed IP (2 ms), which is the
     path `adafruit_requests` always took — why fetches never hit this.
-  - `recv_into` on a `settimeout(0)` socket **spins forever** — the installed
+  - `recv_into` on a `settimeout(0)` socket **spins forever** — the 9.x
     bundle predates upstream's `timeout == 0: break`. Hence the client keeps
     the 3 s timeout as a bound and gates every read on `_available()`; with
     bytes already buffered, `recv_into` returns without waiting via its
-    `num_read > 0` break.
+    `num_read > 0` break. The 10.2.1 frozen esp32spi has the upstream fix —
+    re-probed: returns 0 in 2 ms — so the gate is defensive there, not
+    load-bearing, and `_available()` survives at the same 1.36 ms/call.
   - The quiet-hold path (`n == 0`, no event) executed for the first time ever
     only after the livelock fix — and immediately raised a latent
     `NameError`: `stream_service` assigned `srv_last_rx` without declaring it

@@ -4,8 +4,8 @@
 # wedged spin). Every step prints before it runs, so a hang names its own
 # culprit.
 #
-# What it settles, and what the answers were on 2026-08-17
-# (CircuitPython 9.2.8, NINA 1.2.2, the installed bundle .mpys):
+# What it settles, and the answers so far:
+# 2026-08-17 (CircuitPython 9.2.8, NINA 1.2.2, the installed bundle .mpys):
 #   - hostname-mode connect: sk.connect((host_str, port)) -> BrokenPipeError
 #     at the SPI layer. MUST resolve first (getaddrinfo -> packed IP, 2 ms).
 #   - recv_into on a settimeout(0) socket with nothing pending: SPINS
@@ -14,6 +14,11 @@
 #     timeout only as a bound.
 #   - recv_into with bytes already buffered: returns immediately via its
 #     num_read>0 break, so avail-gated reads never wait.
+# 2026-08-25 (CircuitPython 10.2.1 frozen modules, NINA 1.2.2, /lib empty):
+#   - resolve + packed-IP connect unchanged (2 ms resolve, 19 ms connect).
+#   - _available() survives in the frozen esp32spi, same 1.36 ms/call.
+#   - the settimeout(0) recv_into hang is FIXED upstream: returns 0 in
+#     2 ms. code.py's avail-gate is defensive now, not load-bearing.
 # If a fresh bundle changes any of these answers, device/code.py's
 # stream_connect/stream_service comments say which assumption to revisit.
 
