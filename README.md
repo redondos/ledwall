@@ -1054,6 +1054,57 @@ after a rebuild.
       ../backups/CIRCUITPY-20260815/ /Volumes/CIRCUITPY/
   ```
 
+### Firmware versions — three layers, one deliberate hold (2026-08-25)
+
+| Layer | Running | Latest | How it updates |
+|---|---|---|---|
+| UF2 bootloader | v4.0.0 | v4.0.0 | MATRIXBOOT → drag `firmware/update-bootloader-…uf2` |
+| CircuitPython | 10.2.1 | 10.2.1 | MATRIXBOOT → drag the CP `.uf2` (CIRCUITPY filesystem survives) |
+| NINA (ESP32 WiFi) | **1.2.2** | 3.3.0 | esptool through a passthrough — held, below |
+
+The first two were brought current 2026-08-25 (from `v1.23.1-adafruit.1` and
+9.2.8; MATRIXBOOT is reachable hands-free via
+`microcontroller.on_next_reset(microcontroller.RunMode.UF2)` + `reset()`).
+Rollback set: the 9.2.8 UF2 in `../firmware/`, the 9.x bundle in
+`../bundles/`, and `../backups/CIRCUITPY-20260825-pre10x/` — the
+byte-verified pre-upgrade tree, old bootloader string included. 10.2.1
+freezes the whole client stack, so `/lib` is empty — pinning notes in
+[Server mode](#server-mode-k8s).
+
+**NINA stays on 1.2.2 — a decision, not neglect.** It is the ancient factory
+image (both this board and the 2025 one shipped with it), and everything
+[3.3.0](https://github.com/adafruit/nina-fw/releases) offers misses this
+project's traffic profile:
+
+- TLS/cert modernisation → we speak plain HTTP to a pinned LAN IP;
+- the "no socket available" exhaustion fix (3.3.0's headline, nina-fw#77) →
+  the client holds one socket for life (`socknum 0` on every probe) and
+  already ladders reconnects;
+- hostname/mDNS work → sidestepped by the packed-IP resolve path;
+- possible sustained-UDP robustness → unused; the ArtNet path was abandoned
+  for USB serial because 1.2.2 wedges ([Why this exists](#why-this-exists)).
+
+Against zero payoff, the risk is real: a ~6-year jump (1.2.2 → 1.7.7 →
+2.0.0+adafruit upstream sync → 3.x) under a stack frozen and characterised
+the same week — every number in `device/probe_socket.py`'s header and the
+hardware truths below were measured against 1.2.2, on both CP 9.2.8 and
+10.2.1. It is also the most invasive flash of the three layers.
+
+**Upgrade NINA when any of these becomes true** — then it is the right move:
+
+1. the board needs HTTPS or any public-internet fetch (the 1.2.2 cert bundle
+   is hopeless);
+2. WiFi ArtNet gets revived (`../artnet-for-circuitpython/`) — 2.x/3.x is
+   the only candidate fix for the UDP wedge;
+3. `srv:` logs ever show socket exhaustion.
+
+Procedure for that day: flash the SerialESPPassthrough UF2 (Adafruit's
+[Upgrading ESP32 Firmware](https://learn.adafruit.com/upgrading-esp32-firmware)
+guide covers the MatrixPortal M4), `esptool write_flash` the release `.bin`,
+re-flash CircuitPython, then run `device/probe_socket.py` as `code.py` and
+diff its printed answers against its header — it exists precisely to
+re-answer what a NINA change reopens.
+
 ## Troubleshooting
 
 - **A channel is enabled but the panel stays dark** → three separate controls
