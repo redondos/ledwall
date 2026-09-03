@@ -7,9 +7,12 @@ CIRCUITPY_WIFI_PASSWORD = "replace-me"
 #   http://<board-ip>/cp/serial/    (user: empty, password: this value)
 CIRCUITPY_WEB_API_PASSWORD = "replace-me"
 
-# Optional. Run a 64x64 server separately, for example on port 8081:
-# uv run server/server.py --panel 64x64 --port 8081 --data-dir ./data-s3
-# MATRIX_LED_SERVER = "http://192.0.2.159:8081"
+# Optional. The cluster GIF server, which serves BOTH panels from one address
+# since 0.3.0. Set the BARE ORIGIN with no path and no per-panel port: this
+# firmware derives its own route from WIDTH/HEIGHT and fetches
+# /p/64x64/current.gif, while the M4 fetches /p/64x32/current.gif.
+# (Before 0.3.0 this needed a second server process on :8081. That is gone.)
+# MATRIX_LED_SERVER = "http://192.0.2.159:8080"
 
 # Optional. TCP port the board listens on for live frames from bridge.py.
 # Default 5001; 0 disables the transport and leaves USB CDC as the only
