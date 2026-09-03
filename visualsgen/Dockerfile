@@ -1,5 +1,6 @@
-# led-visualsgen — bakes bridge.py patterns into 64x32 GIF loops and serves
-# them to the MatrixPortal over HTTP. Deployed to the microk8s cluster as
+# led-visualsgen — bakes bridge.py patterns into GIF loops for BOTH LED
+# panels (64x32 MatrixPortal M4 + 64x64 MatrixPortal S3) and serves them,
+# plus a web UI, over one HTTP port. Deployed to the microk8s cluster as
 # `visuals/led-visualsgen` (homelab: argocd/visuals/led-visualsgen/).
 #
 # Build from the matrix-stream/ directory, NOT from server/ — the image needs
@@ -7,7 +8,7 @@
 #
 #   cd matrix-stream
 #   docker build --platform linux/amd64 -f server/Dockerfile \
-#     -t registry.example.home/led-visualsgen:0.1.1 .
+#     -t registry.example.home/led-visualsgen:0.3.0 .
 #
 # The cluster node is linux/amd64 — keep --platform linux/amd64 even on an
 # Apple Silicon Mac (qemu cross-build; an arm64 image dies in-cluster with
@@ -35,10 +36,12 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/*
 
-# Mirror the repo layout exactly: server.py resolves bridge.py as ../bridge.
-WORKDIR /app
+# Mirror the repo layout exactly: server.py resolves bridge.py as ../bridge,
+# and reads the web UI from ui.html beside itself (missing file = it refuses
+# to start, so a botched COPY cannot become a 500 on the first browser hit).
 COPY bridge/bridge.py /app/bridge/bridge.py
 COPY server/server.py /app/server/server.py
+COPY server/ui.html /app/server/ui.html
 
 ENV DATA_DIR=/data \
     PORT=8080 \

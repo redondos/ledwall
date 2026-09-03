@@ -1,0 +1,1445 @@
+<!DOCTYPE html>
+<!--
+  led-visualsgen operator console.
+
+  Served verbatim by server.py at GET / with Content-Type text/html. It is one
+  self-contained file on purpose: the pod's NetworkPolicy allows egress to
+  kube-dns ONLY, so a single <link> to a CDN or a webfont would hang until the
+  browser gave up and the page would render half-styled on the couch. Every URL
+  in this file is a same-origin relative path.
+
+  Routes used, all from the 0.3.0 contract:
+    GET  /panels                  registry; drives the cards and the selector
+    GET  /status                  {"panels": {"<id>": {...}}}
+    POST /pattern                 multi-target bake, "targets" required
+    GET  /p/<id>/current.gif      preview (query string is ignored by the
+                                  server's router, so ?e=<etag> is a safe
+                                  cache-bust)
+    PUT  /p/<id>/current.gif      upload, single panel by construction
+
+  Deliberately NOT used: GET /p/<id>/stream. That is the device push channel and
+  the server holds it open in a handler thread; a browser tab left on this page
+  would park one of those threads for STREAM_MAX_S (600s) at a time and compete
+  with the boards for them. This page polls /status at human tempo instead.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#14110e">
+<title>led-visualsgen</title>
+<style>
+  /* ---------------------------------------------------------------- tokens */
+  :root {
+    /* Lets the native <select> popup, the number steppers and the file
+       button render dark instead of shipping a light widget on a dark page. */
+    color-scheme: dark;
+    /* Warm near-black rather than #000: the previews are emissive art and a
+       true-black page makes every GIF look like it is floating in a void. */
+    --bg:        #14110e;
+    --bg-2:      #1c1815;
+    --bg-3:      #262019;
+    --line:      #3a3129;
+    --line-soft: #2b241d;
+    --ink:       #ece4d8;
+    --ink-dim:   #a2968a;
+    --ink-faint: #8a7f71;
+    --amber:     #f2a63b;   /* the one accent: selection and primary action */
+    --amber-dim: #7a5518;
+    --on-amber:  #1a1206;
+    --ok:        #6fc08a;
+    --bad:       #f0655c;
+
+    --r-sm: 3px;
+    --r-md: 6px;
+    /* Exponential-ish ease; nothing in an instrument panel should bounce. */
+    --ease: 120ms cubic-bezier(.2, .8, .2, 1);
+
+    --sans: "Avenir Next Condensed", "Avenir Next", "Helvetica Neue",
+            system-ui, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    padding: 20px 16px 48px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 400 16px/1.45 var(--sans);
+    /* Every number on this page sits in a slot that must not resize when the
+       value changes, or a 5s status poll makes the whole card twitch. */
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap { max-width: 940px; margin: 0 auto; }
+
+  h1, h2 { margin: 0; font-weight: 600; }
+
+  /* Hairline section labels, instrument-panel style. */
+  .eyebrow {
+    font: 600 11px/1 var(--sans);
+    letter-spacing: .14em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+  }
+
+  .mono { font-family: var(--mono); }
+
+  :focus-visible {
+    outline: 2px solid var(--amber);
+    outline-offset: 2px;
+  }
+
+  /* ---------------------------------------------------------------- header */
+  header {
+    display: flex;
+    align-items: baseline;
+    gap: 12px 16px;
+    flex-wrap: wrap;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+
+  header h1 {
+    font-size: 21px;
+    letter-spacing: .01em;
+  }
+
+  header .spacer { flex: 1 1 40px; }
+
+  /* Connection lamp. The text carries the state too - colour is never the
+     only channel, and this page is read at a distance in a dim room. */
+  #conn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    color: var(--ink-dim);
+  }
+  #conn .lamp {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--ink-faint);
+    transition: background var(--ease);
+  }
+  #conn[data-state="up"]   .lamp { background: var(--ok); }
+  #conn[data-state="down"] .lamp { background: var(--bad); }
+  #conn[data-state="down"] { color: var(--bad); }
+
+  /* ---------------------------------------------------------------- button */
+  button {
+    font: 600 14px/1 var(--sans);
+    letter-spacing: .02em;
+    color: var(--ink);
+    background: var(--bg-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    padding: 10px 14px;
+    cursor: pointer;
+    transition: background var(--ease), border-color var(--ease),
+                color var(--ease);
+  }
+  button:hover:not(:disabled) { border-color: var(--ink-faint); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+
+  button.primary {
+    background: var(--amber);
+    border-color: var(--amber);
+    color: var(--on-amber);
+    font-size: 15px;
+    padding: 12px 18px;
+  }
+  button.primary:hover:not(:disabled) { background: #ffb84e; }
+  button.primary:disabled {
+    background: var(--amber-dim);
+    border-color: var(--amber-dim);
+    color: var(--ink-dim);
+  }
+
+  button.ghost { font-size: 13px; padding: 7px 11px; }
+
+  /* ------------------------------------------------------- target selector */
+  /* The headline control: it decides which physical screen changes. */
+  section.target { margin: 22px 0 0; }
+
+  .seg {
+    display: grid;
+    grid-template-columns: repeat(var(--cols, 3), 1fr);
+    gap: 6px;
+    margin-top: 8px;
+  }
+
+  .seg label { display: block; }
+
+  .seg input {
+    /* Kept in the layout and focusable (arrow keys walk the radiogroup); the
+       <span> is the visible control. */
+    position: absolute;
+    opacity: 0;
+    width: 1px; height: 1px;
+    margin: 0;
+    pointer-events: none;
+  }
+
+  .seg .face {
+    display: block;
+    padding: 13px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--bg-2);
+    cursor: pointer;
+    transition: background var(--ease), border-color var(--ease),
+                color var(--ease);
+  }
+  .seg .face:hover { border-color: var(--ink-faint); }
+  .seg .face b {
+    display: block;
+    font: 600 16px/1.2 var(--sans);
+    letter-spacing: .01em;
+  }
+  .seg .face small {
+    display: block;
+    margin-top: 3px;
+    font: 400 12px/1.2 var(--mono);
+    color: var(--ink-faint);
+  }
+
+  .seg input:checked + .face {
+    background: var(--amber);
+    border-color: var(--amber);
+    color: var(--on-amber);
+  }
+  .seg input:checked + .face small { color: #5c3f10; }
+  .seg input:focus-visible + .face {
+    outline: 2px solid var(--amber);
+    outline-offset: 2px;
+  }
+
+  /* ----------------------------------------------------------------- cards */
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 14px;
+    margin: 14px 0 0;
+  }
+
+  /* Cards stretch to a common height: the 64x32 panel's card is 160px shorter
+     than the 64x64 one, and left ragged it opened a hole in the middle of the
+     console. The device strip is pushed to the foot of whatever height wins. */
+  .card {
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-2);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-md);
+    padding: 14px;
+    transition: opacity var(--ease), border-color var(--ease);
+  }
+  /* Targeted panels stay lit; the rest recede. Nobody should have to re-read
+     the selector to know what a bake is about to overwrite. */
+  .card.on  { border-color: var(--amber-dim); }
+  .card.off { opacity: .38; }
+
+  .card > .head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .card .label { font-size: 17px; font-weight: 600; }
+  .card .geom {
+    font: 400 12px/1 var(--mono);
+    color: var(--ink-dim);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    padding: 4px 6px;
+  }
+
+  /* --------------------------------------------------------------- preview */
+  /* Integer upscale so a 64px canvas is legible from a couch: 5x -> 320px
+     wide, dropping to 4x (256px) on phones narrower than ~420px where 320px
+     plus card padding would overflow. Fractional scales resample even under
+     image-rendering: pixelated and turn single-pixel particles into mush. */
+  .preview {
+    --px: 5;
+    position: relative;
+    width:  calc(var(--pw) * var(--px) * 1px);
+    max-width: 100%;
+    /* aspect-ratio rather than a matching height: max-width can clamp the
+       box on a narrow card (a hypothetical 128-wide panel wants 640px), and a
+       clamped width against a fixed height would stretch the art. */
+    aspect-ratio: var(--pw) / var(--ph);
+    background: #0b0908;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    overflow: hidden;
+  }
+  .preview img {
+    display: block;
+    width: 100%; height: 100%;
+    image-rendering: pixelated;
+  }
+  /* Mirrors the inter-LED gap on the real panels (P2.5 on the S3, P3 on the
+     M4). Without it a 5x block of solid colour reads as a flat rectangle
+     rather than as lit pixels, and dithered gradients look wrong. */
+  .preview .grid {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: .18;
+    background:
+      repeating-linear-gradient(to right, #000 0 1px,
+        transparent 1px calc(var(--px) * 1px)),
+      repeating-linear-gradient(to bottom, #000 0 1px,
+        transparent 1px calc(var(--px) * 1px));
+  }
+
+  /* The never-baked state occupies the same box as the image, so the card
+     does not resize the moment the first bake lands. */
+  .preview .empty {
+    position: absolute;
+    inset: 0;
+    display: none;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    padding: 14px;
+  }
+  .preview .empty b { font: 600 14px/1.2 var(--sans); color: var(--ink-dim); }
+  .preview .empty span { font-size: 12px; color: var(--ink-faint); }
+  .preview[data-state="empty"] .empty { display: flex; }
+  .preview[data-state="empty"] img,
+  .preview[data-state="empty"] .grid { display: none; }
+
+  /* --------------------------------------------------------------- metrics */
+  dl.metrics {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 5px 12px;
+    /* Bottom margin, not the strip's top: the strip's own top margin is auto
+       so that it can sink to the foot of a stretched card. */
+    margin: 12px 0;
+    font-size: 13px;
+  }
+  dl.metrics dt {
+    color: var(--ink-faint);
+    font-size: 11px;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+    align-self: center;
+  }
+  dl.metrics dd {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--ink);
+    /* Fixed slot: "-" and "172,372 B" must not move the column. */
+    min-width: 12ch;
+  }
+
+  /* Bytes against the panel's cap. That cap is the cliff a bake falls off as
+     a 413, so it is worth four pixels of chrome. */
+  .meter {
+    display: block;
+    height: 4px;
+    /* Capped: stretched across the whole value column it read as a rule
+       cutting the card in half rather than as a gauge. */
+    max-width: 160px;
+    margin-top: 5px;
+    background: var(--bg-3);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  .meter i {
+    display: block;
+    height: 100%;
+    width: 0;
+    background: var(--ink-faint);
+    transition: width var(--ease), background var(--ease);
+  }
+  .meter[data-warn="1"] i { background: var(--amber); }
+
+  .card .device {
+    margin: auto -14px -14px;   /* auto top: sits at the foot when stretched */
+    padding: 10px 14px;
+    border-top: 1px solid var(--line-soft);
+    font-size: 12px;
+    color: var(--ink-dim);
+    border-radius: 0 0 var(--r-md) var(--r-md);
+  }
+  .card .device.cold { color: var(--ink-faint); }
+
+  /* ------------------------------------------------------------------ form */
+  section.panelbox {
+    margin: 26px 0 0;
+    background: var(--bg-2);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-md);
+    padding: 16px;
+  }
+  section.panelbox > h2 { font-size: 15px; margin-bottom: 14px; }
+
+  .fields {
+    display: grid;
+    /* 220px min lands 6 fields as an even 3 x 2 on a desktop and 2 or 1 on a
+       phone. A smaller min packs 5 across and orphans the sixth. */
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .field > label {
+    font: 600 11px/1 var(--sans);
+    letter-spacing: .12em;
+    text-transform: uppercase;
+    color: var(--ink-dim);
+  }
+  .field .hint { font-size: 11px; color: var(--ink-faint); line-height: 1.35; }
+  .field.muted > label, .field.muted .hint { color: var(--ink-faint); }
+
+  input, select {
+    width: 100%;
+    /* 16px minimum: anything smaller makes iOS Safari zoom the whole page on
+       focus, and the couch reader then has to pinch back out. */
+    font: 400 16px/1.2 var(--mono);
+    color: var(--ink);
+    background: var(--bg-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    padding: 9px 10px;
+    transition: border-color var(--ease), opacity var(--ease);
+  }
+  input:hover:not(:disabled), select:hover:not(:disabled) {
+    border-color: var(--ink-faint);
+  }
+  input::placeholder { color: var(--ink-faint); }
+  input:disabled, select:disabled { opacity: .45; cursor: not-allowed; }
+  input[type="file"] { font-size: 13px; padding: 8px; }
+  /* Selects keep their native arrow (color-scheme makes it dark) and use the
+     condensed sans: "plasma (default)" in 16px mono overran the control and
+     was clipped mid-word. Digits stay mono in the inputs, where they line up. */
+  select {
+    font-family: var(--sans);
+    text-overflow: ellipsis;
+    padding-right: 6px;
+  }
+
+  input[aria-invalid="true"] { border-color: var(--bad); }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-top: 16px;
+  }
+  .note {
+    flex: 1 1 260px;
+    min-width: 0;
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--ink-faint);
+  }
+  .inline-err {
+    margin: 10px 0 0;
+    font-size: 13px;
+    color: var(--bad);
+  }
+  .inline-err:empty { display: none; }
+
+  /* --------------------------------------------------------------- results */
+  #results { margin: 18px 0 0; }
+  #results:empty { display: none; }
+
+  .result {
+    border: 1px solid var(--line-soft);
+    border-left-width: 3px;
+    border-radius: var(--r-sm);
+    background: var(--bg-2);
+    padding: 12px 14px;
+  }
+  .result.ok      { border-left-color: var(--ok); }
+  .result.partial { border-left-color: var(--amber); }
+  .result.fail    { border-left-color: var(--bad); }
+
+  .result > .rhead {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 4px;
+  }
+  .result h2 { font-size: 15px; }
+  .result.ok h2      { color: var(--ok); }
+  .result.partial h2 { color: var(--amber); }
+  .result.fail h2    { color: var(--bad); }
+  .result .said { font-size: 13px; color: var(--ink-dim); margin: 0 0 10px; }
+
+  .chip {
+    font: 600 11px/1 var(--mono);
+    letter-spacing: .06em;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    padding: 4px 6px;
+    color: var(--ink-dim);
+  }
+
+  /* 207: successes and failures side by side and equally weighted. A partial
+     bake must never be able to pass for a clean one at a glance. */
+  .cols {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px;
+  }
+  .col > .eyebrow { display: block; margin-bottom: 7px; }
+  .col ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; }
+  .col li {
+    background: var(--bg-3);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-sm);
+    padding: 9px 10px;
+    font-size: 13px;
+  }
+  .col li .who {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    font-weight: 600;
+    margin-bottom: 3px;
+  }
+  .col li .who .st {
+    font: 600 11px/1 var(--mono);
+    padding: 3px 5px;
+    border-radius: var(--r-sm);
+  }
+  .col.bad li { border-left: 2px solid var(--bad); }
+  .col.bad li .who .st { background: rgba(240, 101, 92, .16); color: var(--bad); }
+  .col li .facts {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-dim);
+  }
+  .col li .why { color: var(--bad); line-height: 1.4; }
+
+  /* ---------------------------------------------------------------- footer */
+  footer {
+    margin: 34px 0 0;
+    padding-top: 14px;
+    border-top: 1px solid var(--line-soft);
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--ink-faint);
+    max-width: 62ch;
+  }
+
+  /* ----------------------------------------------------------- boot / down */
+  #boot {
+    margin: 40px 0;
+    padding: 20px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--bg-2);
+    max-width: 52ch;
+  }
+  #boot h2 { font-size: 16px; margin-bottom: 6px; }
+  #boot p { margin: 0 0 12px; font-size: 13px; color: var(--ink-dim); }
+  #boot.bad h2 { color: var(--bad); }
+
+  [hidden] { display: none !important; }
+
+  @media (max-width: 420px) {
+    .preview { --px: 4; }
+    body { padding: 16px 12px 40px; }
+    .seg { grid-template-columns: 1fr; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>led-visualsgen</h1>
+    <span class="spacer"></span>
+    <span id="conn" role="status" aria-live="polite"><i class="lamp"></i><span id="conn-text">connecting</span></span>
+    <button id="pause" class="ghost" type="button" aria-pressed="false">Pause refresh</button>
+  </header>
+
+  <!-- Shown until /panels answers, and again whenever that load fails. It
+       replaces the console rather than sitting on top of it: a skeleton of
+       cards with no data in them just looks broken. -->
+  <div id="boot">
+    <h2 id="boot-title">Loading the panel registry</h2>
+    <p id="boot-said">Asking the server which panels exist.</p>
+    <button id="boot-retry" class="ghost" type="button" hidden>Retry now</button>
+  </div>
+
+  <main id="console" hidden>
+
+    <section class="target">
+      <span class="eyebrow" id="target-legend">Target</span>
+      <div class="seg" id="seg" role="radiogroup" aria-labelledby="target-legend"></div>
+    </section>
+
+    <div class="cards" id="cards"></div>
+
+    <section class="panelbox">
+      <h2>Bake a pattern</h2>
+      <form id="bake" novalidate>
+        <div class="fields">
+          <div class="field">
+            <label for="f-test">Test</label>
+            <select id="f-test" name="test">
+              <option value="particles">particles</option>
+              <option value="fire">fire</option>
+              <option value="plasma">plasma</option>
+              <option value="sweep">sweep</option>
+              <option value="text">text</option>
+            </select>
+          </div>
+
+          <div class="field" id="wrap-text">
+            <label for="f-text">Text</label>
+            <input id="f-text" name="text" type="text" maxlength="200"
+                   autocomplete="off" placeholder="LAST CALL"
+                   aria-describedby="hint-text" disabled>
+            <span class="hint" id="hint-text">Only for test=text.</span>
+          </div>
+
+          <div class="field" id="wrap-bg">
+            <label for="f-bg">Background</label>
+            <select id="f-bg" name="bg" aria-describedby="hint-bg">
+              <option value="">plasma (default)</option>
+              <option value="plasma">plasma</option>
+              <option value="sweep">sweep</option>
+              <option value="fire">fire</option>
+              <option value="particles">particles</option>
+            </select>
+            <span class="hint" id="hint-bg">Runs behind the text.</span>
+          </div>
+
+          <div class="field">
+            <label for="f-seconds">Seconds</label>
+            <input id="f-seconds" name="seconds" type="number" inputmode="decimal"
+                   step="0.1" min="0.2" max="30" placeholder="natural loop"
+                   autocomplete="off" aria-describedby="hint-seconds">
+            <span class="hint" id="hint-seconds">0.2 to 30.</span>
+          </div>
+
+          <div class="field">
+            <label for="f-fps">FPS</label>
+            <input id="f-fps" name="fps" type="number" inputmode="numeric"
+                   step="1" min="5" max="50" placeholder="25"
+                   autocomplete="off" aria-describedby="hint-fps">
+            <span class="hint" id="hint-fps">5 to 50. 10, 20, 25 and 50 are exact.</span>
+          </div>
+
+          <div class="field">
+            <label for="f-colors">Colors</label>
+            <input id="f-colors" name="colors" type="number" inputmode="numeric"
+                   step="1" min="2" max="256" placeholder="32"
+                   autocomplete="off" aria-describedby="hint-colors">
+            <span class="hint" id="hint-colors">2 to 256. Fewer colors, smaller GIF.</span>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="bake-go" class="primary" type="submit">Bake</button>
+          <p class="note">
+            A new bake makes each targeted board rewrite its GIF on SPI NOR
+            flash, which has no wear levelling and about 100k erase cycles.
+            Fine at human tempo; never put changing content behind a timer.
+            Re-baking identical content is free.
+          </p>
+        </div>
+        <p class="inline-err" id="bake-err" role="alert"></p>
+      </form>
+    </section>
+
+    <section class="panelbox">
+      <h2>Upload a GIF</h2>
+      <form id="up" novalidate>
+        <div class="fields">
+          <div class="field" style="grid-column: 1 / -1;">
+            <label for="f-file">GIF file</label>
+            <input id="f-file" type="file" accept="image/gif,.gif"
+                   aria-describedby="hint-file">
+            <span class="hint" id="hint-file"></span>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="up-go" type="submit">Upload</button>
+          <p class="note" id="up-note"></p>
+        </div>
+        <p class="inline-err" id="up-err" role="alert"></p>
+      </form>
+    </section>
+
+    <div id="results" role="status" aria-live="polite"></div>
+
+    <footer>
+      A bake reaches a panel about one round trip later: each board holds its
+      <span class="mono">/p/&lt;id&gt;/stream</span> connection open and the
+      server pushes the new etag the moment the GIF lands, so there is no poll
+      interval to wait out. This page is the slow one - it re-reads
+      <span class="mono">/status</span> every 5 seconds.
+    </footer>
+
+  </main>
+</div>
+
+<script>
+"use strict";
+(() => {
+  /* --------------------------------------------------------------- helpers */
+
+  const $ = (id) => document.getElementById(id);
+
+  const POLL_MS = 5000;
+  /* A status fetch must never outlive its own cadence, or one stalled TCP
+     connection leaves every later fetch stacked up behind it. */
+  const STATUS_TIMEOUT_MS = 4000;
+
+  /* bridge.py's natural loop lengths, shown so an empty Seconds field is a
+     known quantity rather than a mystery. The server owns the real values;
+     these are help text only and never sent. */
+  const NATURAL_LOOP_S = {
+    particles: 6, fire: 6, text: 6, plasma: 12, sweep: 2,
+  };
+
+  const state = {
+    registry: [],      // normalised, in registry order
+    byId: new Map(),   // id -> registry entry
+    cards: new Map(),  // id -> element refs
+    target: "both",    // "both" or a canonical panel id
+    paused: false,
+    baking: false,
+    timer: 0,
+    inflight: false,
+  };
+
+  async function api(path, opts, timeoutMs) {
+    const ac = new AbortController();
+    const t = timeoutMs ? setTimeout(() => ac.abort(), timeoutMs) : 0;
+    try {
+      const res = await fetch(path, Object.assign({
+        cache: "no-store", signal: ac.signal,
+      }, opts || {}));
+      const text = await res.text();
+      let body = null;
+      if (text) {
+        try {
+          body = JSON.parse(text);
+        } catch (_) {
+          /* An ingress or proxy error page is not JSON. Keep its first line so
+             the user sees what actually answered instead of "unknown error". */
+          body = { error: text.trim().split("\n")[0].slice(0, 300) };
+        }
+      }
+      return { ok: res.ok, status: res.status, body: body || {} };
+    } finally {
+      if (t) clearTimeout(t);
+    }
+  }
+
+  function humanBytes(n) {
+    if (typeof n !== "number" || !isFinite(n)) return "-";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function exactBytes(n) {
+    return typeof n === "number" && isFinite(n)
+      ? n.toLocaleString("en-US") + " bytes" : "";
+  }
+
+  /* The contract's etag carries its own double quotes (strong HTTP ETag).
+     Eight hex characters is enough to tell two bakes apart by eye. */
+  function shortEtag(etag) {
+    const bare = bareEtag(etag);
+    return bare ? bare.slice(0, 8) : null;
+  }
+
+  function bareEtag(etag) {
+    if (typeof etag !== "string" || !etag) return "";
+    return etag.replace(/^[Ww]\//, "").replace(/"/g, "");
+  }
+
+  function ago(iso) {
+    if (!iso) return "-";
+    const then = Date.parse(iso);
+    if (!isFinite(then)) return String(iso);
+    let s = Math.round((Date.now() - then) / 1000);
+    if (s < 0) s = 0;                     // clock skew, not a time machine
+    if (s < 10) return "just now";
+    if (s < 60) return s + "s ago";
+    if (s < 3600) return Math.floor(s / 60) + "m ago";
+    if (s < 86400) return Math.floor(s / 3600) + "h ago";
+    return Math.floor(s / 86400) + "d ago";
+  }
+
+  /* Everything carrying data-iso re-renders from one place, so relative times
+     keep moving between polls without a second render path. */
+  function paintTimes(root) {
+    (root || document).querySelectorAll("[data-iso]").forEach((el) => {
+      const iso = el.getAttribute("data-iso");
+      el.textContent = iso ? ago(iso) : "-";
+      el.title = iso || "";
+    });
+  }
+
+  function frag(html) {
+    const t = document.createElement("template");
+    t.innerHTML = html.trim();
+    return t.content.firstElementChild;
+  }
+
+  /* -------------------------------------------------------------- registry */
+
+  /* Nothing below iterates a hardcoded panel list: a third board added to the
+     server's registry shows up here on the next reload with no edit to this
+     file. The array shape is what /panels emits; the id-keyed object is
+     accepted too because JSON object key order is insertion order, so
+     registry order survives either shape. */
+  function normalise(doc) {
+    let raw = [];
+    if (Array.isArray(doc)) raw = doc;
+    else if (doc && Array.isArray(doc.panels)) raw = doc.panels;
+    else if (doc && doc.panels && typeof doc.panels === "object") {
+      raw = Object.keys(doc.panels).map((id) =>
+        Object.assign({ panel: id }, doc.panels[id]));
+    }
+    return raw.map((p) => {
+      const width = Number(p.width) || 0;
+      const height = Number(p.height) || 0;
+      return {
+        id: String(p.panel || ""),
+        label: String(p.label || p.panel || "panel"),
+        width: width,
+        height: height,
+        geometry: String(p.geometry || (width + "x" + height)),
+        cap: Number(p.cap_bytes) || 0,
+      };
+    }).filter((p) => p.id && p.width && p.height);
+  }
+
+  /* ----------------------------------------------------------------- cards */
+
+  const CARD_HTML = `
+    <article class="card">
+      <div class="head">
+        <span class="label"></span>
+        <span class="geom"></span>
+      </div>
+      <div class="preview" data-state="empty">
+        <img alt="" decoding="async">
+        <span class="grid"></span>
+        <span class="empty"><b></b><span></span></span>
+      </div>
+      <dl class="metrics">
+        <dt>Size</dt>
+        <dd><span class="v-bytes">-</span><span class="meter"><i></i></span></dd>
+        <dt>Length</dt><dd class="v-seconds">-</dd>
+        <dt>Source</dt><dd class="v-source">-</dd>
+        <dt>Baked</dt><dd class="v-updated" data-iso="">-</dd>
+        <dt>Etag</dt><dd class="v-etag">-</dd>
+      </dl>
+      <p class="device cold"></p>
+    </article>`;
+
+  function setEmpty(pv, title, said) {
+    const box = pv.querySelector(".empty");
+    box.querySelector("b").textContent = title;
+    box.querySelector("span").textContent = said;
+  }
+
+  function buildCards() {
+    const host = $("cards");
+    host.textContent = "";
+    state.cards.clear();
+    state.registry.forEach((p) => {
+      const card = frag(CARD_HTML);
+      card.dataset.panel = p.id;
+      const q = (sel) => card.querySelector(sel);
+      q(".label").textContent = p.label;
+      q(".geom").textContent = p.geometry;
+      const pv = q(".preview");
+      pv.style.setProperty("--pw", p.width);
+      pv.style.setProperty("--ph", p.height);
+      const img = q("img");
+      img.alt = p.label + " live preview";
+      /* GET /p/<id>/current.gif is a JSON 404 before the first bake, and a
+         404 on an <img> is console noise no matter how it is handled. The src
+         is therefore only ever set once /status reports a non-null etag; this
+         handler is the narrow race where the GIF vanished between the two. */
+      img.addEventListener("error", () => {
+        pv.dataset.state = "empty";
+        setEmpty(pv, "Preview unavailable",
+          "Status has an etag for this panel but the GIF did not load.");
+      });
+      setEmpty(pv, "Not baked yet", "Pick a pattern below and bake it.");
+      host.appendChild(card);
+      state.cards.set(p.id, {
+        card: card, pv: pv, img: img,
+        bytes: q(".v-bytes"), meter: q(".meter"), fill: q(".meter i"),
+        seconds: q(".v-seconds"), source: q(".v-source"),
+        updated: q(".v-updated"), etag: q(".v-etag"), device: q(".device"),
+      });
+    });
+  }
+
+  function paintCard(p, st) {
+    const c = state.cards.get(p.id);
+    if (!c) return;
+    const etag = st && st.etag;
+
+    if (etag) {
+      /* server.py's router splits the path on "?" before matching, so a query
+         string is a free cache-buster: the browser refetches when the etag
+         changes and keeps its cached copy when it does not. */
+      const want = "/p/" + encodeURIComponent(p.id) + "/current.gif?e="
+        + encodeURIComponent(bareEtag(etag));
+      if (c.img.getAttribute("src") !== want) c.img.setAttribute("src", want);
+      c.pv.dataset.state = "live";
+    } else {
+      c.pv.dataset.state = "empty";
+      c.img.removeAttribute("src");
+      setEmpty(c.pv, "Not baked yet", "Pick a pattern below and bake it.");
+    }
+
+    const bytes = st && typeof st.bytes === "number" ? st.bytes : 0;
+    c.bytes.textContent = etag ? humanBytes(bytes) : "-";
+    c.bytes.title = etag
+      ? exactBytes(bytes) + " of a " + humanBytes(p.cap) + " cap" : "";
+    const pct = p.cap > 0 && etag ? Math.min(100, (bytes / p.cap) * 100) : 0;
+    c.fill.style.width = pct.toFixed(1) + "%";
+    c.meter.dataset.warn = pct >= 85 ? "1" : "0";
+    c.meter.title = p.cap > 0 ? "cap " + humanBytes(p.cap) : "";
+    /* visibility, not display: an unbaked panel's empty track read as a stray
+       rule across the card, but removing it from the flow would shift every
+       row below the moment the first bake lands. */
+    c.meter.style.visibility = etag ? "visible" : "hidden";
+
+    const secs = st && typeof st.seconds === "number" ? st.seconds : null;
+    c.seconds.textContent = secs === null ? "-" : secs.toFixed(1) + " s";
+    c.source.textContent = (st && st.source) || "-";
+    c.updated.setAttribute("data-iso", (st && st.updated_at) || "");
+    c.etag.textContent = shortEtag(etag) || "-";
+    c.etag.title = etag || "never baked";
+
+    const dev = st && st.device;
+    if (dev) {
+      c.device.classList.remove("cold");
+      c.device.textContent = "Board seen " + ago(dev.last_seen) + ", "
+        + humanBytes(dev.flash_free) + " flash free";
+      c.device.title = "last_seen " + (dev.last_seen || "?")
+        + " / flash_free " + exactBytes(dev.flash_free);
+    } else {
+      c.device.classList.add("cold");
+      c.device.textContent = "This board has not connected yet.";
+      c.device.title = "";
+    }
+  }
+
+  /* -------------------------------------------------------------- selector */
+
+  function buildSelector() {
+    const seg = $("seg");
+    seg.textContent = "";
+    seg.style.setProperty("--cols", state.registry.length + 1);
+
+    /* "both" and "all" are synonyms server-side; only the wording follows the
+       registry size, so a third panel does not make the label a lie. */
+    const everything = state.registry.length === 2 ? "Both panels" : "All panels";
+    const opts = [{
+      value: "both",
+      title: everything,
+      sub: state.registry.map((p) => p.geometry).join(" + "),
+    }].concat(state.registry.map((p) => ({
+      value: p.id,
+      title: p.label,
+      sub: p.geometry,
+    })));
+
+    opts.forEach((o) => {
+      const label = frag(
+        '<label><input type="radio" name="target"><span class="face">'
+        + "<b></b><small></small></span></label>");
+      const input = label.querySelector("input");
+      input.value = o.value;
+      input.checked = o.value === state.target;
+      label.querySelector("b").textContent = o.title;
+      label.querySelector("small").textContent = o.sub;
+      input.addEventListener("change", () => setTarget(o.value));
+      seg.appendChild(label);
+    });
+  }
+
+  function targetIds() {
+    return state.target === "both"
+      ? state.registry.map((p) => p.id) : [state.target];
+  }
+
+  function targetName() {
+    if (state.target === "both") {
+      return state.registry.length === 2 ? "both panels" : "all panels";
+    }
+    const p = state.byId.get(state.target);
+    return p ? p.label : state.target;
+  }
+
+  function setTarget(value) {
+    state.target = value;
+    const ids = targetIds();
+    state.cards.forEach((c, id) => {
+      const on = ids.indexOf(id) !== -1;
+      c.card.classList.toggle("on", on);
+      c.card.classList.toggle("off", !on);
+    });
+    $("bake-go").textContent = "Bake to " + targetName();
+    paintUploadTarget();
+  }
+
+  /* ---------------------------------------------------------------- upload */
+
+  function paintUploadTarget() {
+    const both = state.target === "both";
+    const file = $("f-file");
+    const go = $("up-go");
+    file.disabled = both;
+    go.disabled = both;
+    if (both) {
+      /* Disabled and explained, never hidden and never quietly retargeted:
+         one file cannot be two geometries, and the operator has to know that
+         is why the control went dark. */
+      $("up-note").textContent = "One file cannot be "
+        + state.registry.map((p) => p.geometry).join(" and ")
+        + " at once - pick a single panel to upload to.";
+      go.textContent = "Upload";
+      $("hint-file").textContent = "Pick a single panel above first.";
+    } else {
+      const p = state.byId.get(state.target);
+      $("up-note").textContent = "Replaces the GIF on " + targetName()
+        + " directly, without rendering anything.";
+      go.textContent = "Upload to " + targetName();
+      $("hint-file").textContent = p
+        ? "Logical screen must be exactly " + p.geometry + "; cap is "
+          + humanBytes(p.cap) + "."
+        : "";
+    }
+    $("up-err").textContent = "";
+  }
+
+  /* ---------------------------------------------------------------- status */
+
+  function setConn(up, said) {
+    $("conn").dataset.state = up ? "up" : "down";
+    $("conn-text").textContent = said;
+  }
+
+  async function refreshStatus() {
+    if (state.inflight) return;
+    state.inflight = true;
+    try {
+      const r = await api("/status", null, STATUS_TIMEOUT_MS);
+      if (!r.ok) {
+        /* The server answered, so it is reachable; it just said no. The last
+           known values stay on screen instead of blanking the cards. */
+        setConn(false, "server error " + r.status);
+        return;
+      }
+      const panels = (r.body && r.body.panels) || {};
+      state.registry.forEach((p) => paintCard(p, panels[p.id] || null));
+      paintTimes();
+      setConn(true, state.paused ? "paused" : "live");
+    } catch (_) {
+      /* Timeout, pod restart, laptop asleep, WiFi gone. Say so in the page,
+         keep the numbers we had, and let the next tick try again. No spinner:
+         a failing poll must not look like work in progress. */
+      setConn(false, "server unreachable");
+    } finally {
+      state.inflight = false;
+    }
+  }
+
+  function schedule() {
+    clearTimeout(state.timer);
+    state.timer = setTimeout(tick, POLL_MS);
+  }
+
+  async function tick() {
+    /* A hidden tab polling a single-threaded stdlib server for hours is pure
+       waste; visibilitychange below resumes it. Times still repaint so a
+       returning tab is never briefly wrong. */
+    if (!state.paused && !document.hidden) await refreshStatus();
+    else paintTimes();
+    schedule();
+  }
+
+  /* ------------------------------------------------------------- bake form */
+
+  function syncFormEnable() {
+    const test = $("f-test").value;
+    const isText = test === "text";
+    const text = $("f-text");
+    text.disabled = !isText;
+    text.required = isText;
+    if (!isText) text.setAttribute("aria-invalid", "false");
+    $("hint-text").textContent = isText
+      ? "Required. Up to 200 characters." : "Only for test=text.";
+    $("wrap-text").classList.toggle("muted", !isText);
+    /* bg is accepted for every test but only ever visible behind text. */
+    $("wrap-bg").classList.toggle("muted", !isText);
+    $("hint-bg").textContent = isText
+      ? "Runs behind the text." : "Only visible behind test=text.";
+    const loop = NATURAL_LOOP_S[test];
+    $("hint-seconds").textContent = loop
+      ? "0.2 to 30. Empty means one exact loop, " + loop + " s for " + test + "."
+      : "0.2 to 30. Empty means one exact natural loop.";
+  }
+
+  /* Untouched fields are omitted from the body so the server's own defaults
+     stand: bg plasma, fps 25, colors 32, and an absent seconds means one exact
+     natural loop. Echoing them back would freeze today's defaults into this
+     page and hide the day they change. */
+  function bakeBody() {
+    const test = $("f-test").value;
+    const body = { targets: state.target, test: test };
+    if (test === "text") body.text = $("f-text").value.trim();
+    const bg = $("f-bg").value;
+    if (bg) body.bg = bg;
+    const num = (id, cast) => {
+      const raw = $(id).value.trim();
+      if (raw === "") return undefined;
+      const v = cast(raw);
+      return isFinite(v) ? v : undefined;
+    };
+    const seconds = num("f-seconds", parseFloat);
+    if (seconds !== undefined) body.seconds = seconds;
+    const fps = num("f-fps", (s) => parseInt(s, 10));
+    if (fps !== undefined) body.fps = fps;
+    const colors = num("f-colors", (s) => parseInt(s, 10));
+    if (colors !== undefined) body.colors = colors;
+    return body;
+  }
+
+  async function onBake(ev) {
+    ev.preventDefault();
+    if (state.baking) return;
+    const err = $("bake-err");
+    err.textContent = "";
+    const body = bakeBody();
+
+    if (body.test === "text" && !body.text) {
+      err.textContent = "test=text needs some text to draw.";
+      $("f-text").setAttribute("aria-invalid", "true");
+      $("f-text").focus();
+      return;
+    }
+    $("f-text").setAttribute("aria-invalid", "false");
+
+    const go = $("bake-go");
+    const restore = go.textContent;
+    state.baking = true;
+    go.disabled = true;
+    /* Rendering and quantising two panels takes real seconds. An elapsed
+       counter is the whole difference between "working" and "wedged". */
+    const t0 = Date.now();
+    const tickLabel = () => {
+      go.textContent = "Baking... " + Math.round((Date.now() - t0) / 1000) + "s";
+    };
+    tickLabel();
+    const spin = setInterval(tickLabel, 1000);
+
+    try {
+      const r = await api("/pattern", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      showBake(r, body);
+      await refreshStatus();
+    } catch (_) {
+      showUnreachable("Bake");
+    } finally {
+      clearInterval(spin);
+      state.baking = false;
+      go.disabled = false;
+      go.textContent = restore;
+    }
+  }
+
+  /* --------------------------------------------------------------- results */
+
+  function labelOf(id) {
+    const p = state.byId.get(id);
+    return p ? p.label : id;
+  }
+
+  function okLine(id, res) {
+    const li = frag('<li><span class="who"></span>'
+      + '<span class="facts"></span></li>');
+    li.querySelector(".who").textContent = labelOf(id);
+    const bits = [];
+    const short = shortEtag(res.etag);
+    if (short) bits.push("etag " + short);
+    if (typeof res.bytes === "number") bits.push(humanBytes(res.bytes));
+    if (typeof res.seconds === "number") bits.push(res.seconds.toFixed(1) + " s");
+    if (res.source) bits.push(res.source);
+    const facts = li.querySelector(".facts");
+    facts.textContent = bits.join("  /  ") || "no detail returned";
+    facts.title = res.etag ? "etag " + res.etag : "";
+    return li;
+  }
+
+  function badLine(id, res, fallbackStatus) {
+    const li = frag('<li><span class="who"><span class="name"></span>'
+      + '<span class="st"></span></span><span class="why"></span></li>');
+    li.querySelector(".name").textContent = labelOf(id);
+    li.querySelector(".st").textContent =
+      String(res.status || fallbackStatus || "error");
+    li.querySelector(".why").textContent =
+      res.error || "failed without a message";
+    return li;
+  }
+
+  function column(cls, title, items) {
+    const col = frag('<div class="col"><span class="eyebrow"></span>'
+      + "<ul></ul></div>");
+    if (cls) col.classList.add(cls);
+    col.querySelector(".eyebrow").textContent = title;
+    const ul = col.querySelector("ul");
+    items.forEach((li) => ul.appendChild(li));
+    return col;
+  }
+
+  function resultShell(kind, title, chip, text) {
+    const box = frag('<div class="result"><div class="rhead"><h2></h2>'
+      + '<span class="chip"></span></div><p class="said"></p>'
+      + '<div class="cols"></div></div>');
+    box.classList.add(kind);
+    box.querySelector("h2").textContent = title;
+    box.querySelector(".chip").textContent = chip;
+    const p = box.querySelector(".said");
+    if (text) p.textContent = text; else p.remove();
+    return box;
+  }
+
+  function show(box) {
+    const host = $("results");
+    host.textContent = "";
+    host.appendChild(box);
+    /* Both forms sit above this region, so on a phone the outcome of the tap
+       lands off-screen. Nothing is more confusing than a bake that looks like
+       it did nothing. */
+    box.scrollIntoView({
+      block: "nearest",
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? "auto" : "smooth",
+    });
+  }
+
+  function showBake(r, sent) {
+    const results = (r.body && r.body.results) || {};
+    const ids = Object.keys(results);
+    const good = ids.filter((id) => results[id] && results[id].etag);
+    const bad = ids.filter((id) => !results[id] || !results[id].etag);
+
+    let kind = "ok";
+    let title = "Baked";
+    let text = "";
+    if (r.status === 207) {
+      /* 207 is the case this whole block exists for: the successes are real
+         and already on their panels, the failures did not happen at all, and
+         both halves get the same weight on screen. */
+      kind = "partial";
+      title = "Partly baked";
+      text = good.length + " of " + ids.length + " targets took the bake. The"
+        + " rest are unchanged and still showing whatever was there before.";
+    } else if (!r.ok) {
+      kind = "fail";
+      title = ids.length > 1 ? "Every target failed" : "Bake failed";
+      text = (r.body && r.body.error) || "The server rejected the request.";
+    } else {
+      text = sent.test === "text"
+        ? 'Rendered "' + sent.text + '" to ' + targetName() + "."
+        : "Rendered " + sent.test + " to " + targetName() + ".";
+    }
+
+    const box = resultShell(kind, title, "HTTP " + r.status, text);
+    const cols = box.querySelector(".cols");
+
+    if (good.length) {
+      cols.appendChild(column("", "Landed (" + good.length + ")",
+        good.map((id) => okLine(id, results[id]))));
+    }
+    if (bad.length) {
+      cols.appendChild(column("bad", "Failed (" + bad.length + ")",
+        bad.map((id) => badLine(id, results[id] || {}, r.status))));
+    }
+    if (!ids.length) {
+      /* A validation 400 is refused before any panel is touched, so there is
+         no per-target breakdown to draw and the headline already carries the
+         server's complaint. An empty two-column grid would only imply that
+         something partial happened. */
+      cols.remove();
+    }
+    show(box);
+  }
+
+  function showUpload(r, id, file) {
+    const box = resultShell(
+      r.ok ? "ok" : "fail",
+      r.ok ? "Uploaded" : "Upload rejected",
+      "HTTP " + r.status,
+      r.ok ? file.name + " is now on " + labelOf(id) + "."
+        : "Nothing changed on " + labelOf(id) + ".");
+    const cols = box.querySelector(".cols");
+    cols.appendChild(r.ok
+      ? column("", "Landed (1)", [okLine(id, r.body || {})])
+      : column("bad", "Failed (1)", [badLine(id, {
+        error: (r.body && r.body.error) || "no message",
+        status: r.status,
+      }, r.status)]));
+    show(box);
+  }
+
+  function showUnreachable(what) {
+    const box = resultShell("fail", what + " could not be sent", "no reply",
+      "The server did not answer, so nothing was written to any panel. The"
+      + " status refresh keeps retrying in the background.");
+    box.querySelector(".cols").remove();
+    show(box);
+  }
+
+  /* ---------------------------------------------------------------- upload */
+
+  async function onUpload(ev) {
+    ev.preventDefault();
+    const err = $("up-err");
+    err.textContent = "";
+    if (state.target === "both") return;    // the control is disabled anyway
+    const file = $("f-file").files[0];
+    if (!file) {
+      err.textContent = "Choose a GIF first.";
+      $("f-file").focus();
+      return;
+    }
+    const p = state.byId.get(state.target);
+    if (p && p.cap > 0 && file.size > p.cap) {
+      /* Refuse locally rather than pushing megabytes over WiFi to earn a 413
+         the registry's cap already predicts. */
+      err.textContent = file.name + " is " + humanBytes(file.size) + "; the cap"
+        + " for " + p.label + " is " + humanBytes(p.cap) + ".";
+      return;
+    }
+
+    const go = $("up-go");
+    const restore = go.textContent;
+    go.disabled = true;
+    go.textContent = "Uploading...";
+    try {
+      const r = await api("/p/" + encodeURIComponent(state.target)
+        + "/current.gif", {
+        method: "PUT",
+        headers: { "Content-Type": "image/gif" },
+        body: file,
+      });
+      showUpload(r, state.target, file);
+      await refreshStatus();
+    } catch (_) {
+      showUnreachable("Upload");
+    } finally {
+      go.disabled = false;
+      go.textContent = restore;
+    }
+  }
+
+  /* ------------------------------------------------------------------ boot */
+
+  function bootFailed(said) {
+    const box = $("boot");
+    box.hidden = false;
+    box.classList.add("bad");
+    $("console").hidden = true;
+    $("boot-title").textContent = "Cannot reach the server";
+    $("boot-said").textContent = said + " Retrying every "
+      + POLL_MS / 1000 + " seconds.";
+    $("boot-retry").hidden = false;
+    setConn(false, "server unreachable");
+  }
+
+  async function boot() {
+    try {
+      const r = await api("/panels", null, STATUS_TIMEOUT_MS);
+      if (!r.ok) {
+        bootFailed("GET /panels answered " + r.status + ".");
+        return false;
+      }
+      const registry = normalise(r.body);
+      if (!registry.length) {
+        bootFailed("GET /panels returned no usable panels.");
+        return false;
+      }
+      state.registry = registry;
+      state.byId = new Map(registry.map((p) => [p.id, p]));
+      buildSelector();
+      buildCards();
+      setTarget(state.target);
+      $("boot").hidden = true;
+      $("console").hidden = false;
+      await refreshStatus();
+      return true;
+    } catch (_) {
+      bootFailed("No reply from GET /panels.");
+      return false;
+    }
+  }
+
+  async function bootLoop() {
+    if (await boot()) schedule();
+    else setTimeout(bootLoop, POLL_MS);
+  }
+
+  /* ---------------------------------------------------------------- wiring */
+
+  $("f-test").addEventListener("change", syncFormEnable);
+  $("bake").addEventListener("submit", onBake);
+  $("up").addEventListener("submit", onUpload);
+
+  $("boot-retry").addEventListener("click", () => {
+    $("boot").classList.remove("bad");
+    $("boot-title").textContent = "Loading the panel registry";
+    $("boot-said").textContent = "Asking the server which panels exist.";
+    $("boot-retry").hidden = true;
+    bootLoop();
+  });
+
+  $("pause").addEventListener("click", () => {
+    state.paused = !state.paused;
+    const b = $("pause");
+    b.setAttribute("aria-pressed", String(state.paused));
+    b.textContent = state.paused ? "Resume refresh" : "Pause refresh";
+    if (state.paused) setConn($("conn").dataset.state !== "down", "paused");
+    else refreshStatus();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !state.paused) refreshStatus();
+  });
+
+  syncFormEnable();
+  bootLoop();
+})();
+</script>
+</body>
+</html>
