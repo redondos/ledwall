@@ -29,15 +29,17 @@ and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 
 ## Architecture
 
-One 64×32 panel, three independent feeds, one owner at a time. The numbers
-here are measured on this hardware (2026-08-15 → 17); the deep dives live in
-the linked sections.
+Two panels — a 64×32 MatrixPortal M4 and a 64×64 MatrixPortal S3 — each with
+three independent feeds and one owner at a time. The numbers here are measured
+on this hardware (2026-08-15 → 09-02); the deep dives live in the linked
+sections.
 
 ```
 1 · tethered    Chromatik/any OPC ─TCP :7890─▶ bridge.py ─USB CDC, 4 KB RGB565/frame─▶ framebuffer   30-50 fps
                 ffmpeg/yt-dlp ─--video──────▶    (Mac)
-2 · server      hermes/curl ─POST /pattern─▶ led-visualsgen ─held GET /stream: "NEW"─▶ code.py
-                                                  (k8s)     ◀─one GET /current.gif──  ▼
+2 · server      led-picker (hermes ns) ──┐
+                hermes led-display skill ─┼─POST /pattern {targets}─▶ led-visualsgen ─held GET /p/<id>/stream: "NEW"─▶ code.py
+                visuals.* web UI ─────────┘                             (k8s)       ◀─one GET /p/<id>/current.gif──   ▼
                                                                                /server.gif ─gifio─▶ panel
 3 · standalone  /gifs/*.gif on flash ─gifio─▶ panel                    (side buttons cycle the carousel)
 ```
@@ -130,12 +132,14 @@ function, not a closure.
 - Chromatik's free license caps network output at 1,000 px; the fixture is
   32×16 and `bridge.py` upscales 2× to the panel's 2,048.
 - The flash is FAT with no wear leveling (~100k erases on hot sectors):
-  content-hash etags make identical re-bakes free, and nothing rebakes on a
-  timer by design.
+  content-hash etags make identical re-bakes free for four of the five
+  generators (`fire` is unseeded — see [Flash wear](#flash-wear--the-pattern-to-avoid)),
+  and nothing rebakes on a timer by design.
 - `bridge.py` is the single source of pattern truth: the server imports its
-  generators (`POST /pattern` for `particles` is byte-identical to the
-  shipped `gifs/0-particles.gif`), so there is exactly one copy of the
-  exact-loop math.
+  generators and renders each panel at its own geometry, so there is exactly
+  one copy of the exact-loop math — a `particles` bake reproduces
+  `gifs/0-particles.gif` exactly when it runs on the architecture that baked
+  it (see [Server](#server-led-visualsgen) for the 2-byte cross-arch caveat).
 - Reader and writer are decoupled everywhere frames flow: the bridge keeps
   only the newest frame (senders are never back-pressured, the board can
   never be flooded), and the device's framebuffer blit is a single C-level
@@ -145,19 +149,38 @@ function, not a closure.
 
 | Path | Runs on | Purpose |
 |---|---|---|
-| `device/boot.py` | MatrixPortal | Enables the `usb_cdc` **data** channel (2nd serial port) and documents who owns the flash. Runs only on hard reset. |
-| `device/code.py` | MatrixPortal | Tri-mode: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power holds `led-visualsgen`'s `GET /stream` open and installs a fresh bake the second the server announces it (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
-| `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → serial writer, plus two other frame sources: built-in test animations and `--video` (ffmpeg-decoded file/stream/page URL, see [Playing video](#playing-video)). Self-contained `uv` script (pyserial, numpy, pillow); `--video` also needs ffmpeg, and yt-dlp for page URLs. |
-| `server/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery: imports `bridge.py`'s generators, bakes a 64×32 loop on `POST /pattern`, serves `GET /current.gif` with a strong ETag and pushes `NEW` over a held `GET /stream` the moment a bake lands. See [Server (led-visualsgen)](#server-led-visualsgen). |
+| `device/boot.py` | MatrixPortal **M4** | Enables the `usb_cdc` **data** channel (2nd serial port) and documents who owns the flash. Runs only on hard reset. |
+| `device/code.py` | MatrixPortal **M4** | Tri-mode 64×32 build: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power holds `led-visualsgen`'s `GET /stream` open and installs a fresh bake the second the server announces it (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
+| `device-s3/boot.py` | MatrixPortal **S3** | Same data channel, but the S3's USB endpoint budget forces `console=False` plus HID/MIDI off — see [the S3 section](#matrixportal-s3--6464-alongside-the-m4). |
+| `device-s3/code.py` | MatrixPortal **S3** | The 64×64 twin of `device/code.py`: native `wifi.radio`/`socketpool` instead of ESP32SPI, 8,192-byte frames, five HUB75 address lines, 3MB GIF cap, a fresh board that boots to a picture rather than black, and live frames over **either** USB CDC or its TCP frame port (`src_read` picks the source). |
+| `device-s3/s3-console.py` | Mac | Console/REPL/reset for the S3 over the web workflow, which is its only console. `--for SECONDS` captures periodic output that `--seconds` structurally cannot see. |
+| `device-s3/probe_tcp.py` | MatrixPortal **S3** | Throughput probe: how fast can native WiFi take frames? Answered 517 KB/s, which is why the TCP transport exists. Run from the REPL, paired with `bridge/tcp-blast.py`. |
+| `device-s3/probe_socket.py` | MatrixPortal **S3** | Semantics probe: what do `accept`/`recv_into`/close actually *do* on this build? Every branch in `src_read` cites its measured answers rather than guessing errnos. |
+| `device-s3/settings.toml.example` | MatrixPortal **S3** | Template: WiFi keys, web API password, optional 64×64 server URL, optional `MATRIX_STREAM_PORT`. |
+| `deploy-s3.sh` | Mac | Flashes the pinned S3 UF2, deploys code/libs to a verified S3 volume, and restarts it over WiFi (delegating to `s3-console.py reset`, which verifies). Refuses any volume that is not a MatrixPortal S3. |
+| `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → frame sink, plus two other frame sources: built-in test animations and `--video` (ffmpeg-decoded file/stream/page URL, see [Playing video](#playing-video)). The sink is USB serial by default or `--tcp HOST[:PORT]` for the S3's fast path. Self-contained `uv` script (pyserial, numpy, pillow); `--video` also needs ffmpeg, and yt-dlp for page URLs. |
+| `bridge/tcp-blast.py` | Mac | Drives the two probes above: `--runs 4` for the throughput sweep, `--semantics` for the socket questions. Diagnostics only; not in the frame path. |
+| `server/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery for **both** panels: imports `bridge.py`'s generators, bakes each target at its own geometry on `POST /pattern {targets}`, serves `GET /p/<panel>/current.gif` with a strong ETag and pushes `NEW` over a held `GET /p/<panel>/stream` the moment that panel's bake lands. See [Server (led-visualsgen)](#server-led-visualsgen). |
+| `server/ui.html` | k8s (`visuals/led-visualsgen`) | The web UI served at `GET /`: a card per panel with a pixel-scaled live preview, a Both/M4/S3 target selector, the bake form and an upload box. One self-contained file with no external asset — the pod's only egress is kube-dns, so anything remote would simply hang. |
 | `server/Dockerfile` | — | `linux/amd64` image for the above. Built from *this* directory, not from `server/` — it copies `bridge/bridge.py` in as well. |
 | `run-bridge.sh` | Mac | Launcher: pre-flight checks + auto-restart on device unplug. |
 | `sync-gifs.sh` | Mac | Copies `gifs/*.gif` to the device's `/gifs/` playlist, with a flash-space check. |
-| `fixtures/MatrixPortal.lxf` | Chromatik | Parameterized grid fixture (installed to `~/Chromatik/Fixtures/`). |
-| `chromatik/MatrixPortal.lxp` | Chromatik | Ready-to-open project: fixture added, output pre-enabled (copy in `~/Chromatik/Projects/`). |
-| `gifs/` | — | The 5-entry device playlist (`0-particles`, then `1-`…`4-lastcall-*`), built by `bridge.py --gif`; `./sync-gifs.sh` puts them on the device. |
+| `fixtures/MatrixPortal.lxf` | Chromatik | Parameterized 64×32 grid fixture (installed to `~/Chromatik/Fixtures/`). |
+| `fixtures/MatrixPortalS3.lxf` | Chromatik | The square 64×64 fixture, defaulting to 16×16 to fit Chromatik Free, on OPC port 7891. |
+| `chromatik/MatrixPortal.lxp` | Chromatik | Ready-to-open M4 project: fixture added, output pre-enabled (copy in `~/Chromatik/Projects/`). |
+| `chromatik/MatrixPortalS3.lxp` | Chromatik | The S3 twin of that project, wired to the S3 fixture and script. |
+| `gifs/` | — | The 5-entry M4 playlist (`0-particles`, then `1-`…`4-lastcall-*`), built by `bridge.py --gif`; `./sync-gifs.sh` puts them on the device. |
+| `gifs-s3/` | — | The same five loops rendered at 64×64 for the S3; `./sync-gifs.sh` picks the right set from the board's `boot_out.txt`. |
 | `sync-chromatik.sh` | Mac | Symlinks the repo's Chromatik assets (`scripts/`, `images/banana.png`) into `~/Chromatik/`, and pulls/pushes the project file. Touches only what this project created. |
-| `scripts/` | Chromatik | JavaScript patterns for `ScriptPattern`, linked in as `~/Chromatik/Scripts/matrix-stream`. `warm-particles.js` is the live-show twin of the GIF playlist's particle look. |
+| `scripts/` | Chromatik | JavaScript patterns for `ScriptPattern`, linked in as `~/Chromatik/Scripts/matrix-stream`. `warm-particles.js` is the live-show twin of the GIF playlist's particle look; `warm-particles-s3.js` is its square 16×16 variant. |
 | `images/` | Chromatik | Art authored at the model's native 32×16 (`banana.png`), linked in as `~/Chromatik/Images/banana.png`. |
+| `touchdesigner/Example.toe` | TouchDesigner | The TD project, build 2025.33230: one COMP `/project1/banana64` renders a 64x64 LED-matrix loop of a banana sprite adrift in a starfield (boxPOP birth slab → sprinklePOP `vol` → particlePOP with zero drag → pointspriteMAT, flown +Z past a perspective camera), additively trailed, bloomed, over a crushed simplex3d nebula, graded. Deliverable TOPs: `matrix_out` and `out1` (both 64x64, opaque alpha = 4096 px for `bridge.py`); `preview_up` is 8x blow-up for humans. Custom pars on `banana64` (shortcut B64) tune Res/Brightness/Gamma and Bananascale/Spin/Trail/Bloom/Sparkcolor/Count/Speed/Sparksize; in-COMP docs in `agents_md` textDAT. Costs 0.8% of 60fps budget, duty 0.13. The camera projection is load-bearing, not decoration: screen speed goes as 1/depth (measured 9x near-vs-far spread), and switching to ortho cuts frame-to-frame motion energy 22x to a nearly frozen field. Wire `td/opc_out.py`'s SOURCE to `matrix_out`; note OPC port takes one sender (stop Chromatik first). |
+| `touchdesigner/assets/banana.svg` | -- | The banana art, authored (not fetched) because every candidate found on Wikimedia Commons / Twemoji / Noto Emoji lacked a dark outline and dissolved against the particles at 64 px. SVG is source, 256x256 PNG is what TD loads (path relative to `project.folder`). Load-bearing design rules at this size: ~3px dark outline, flat fills, no drop shadow, face features >= 3px, geometry as a thick circular arc. Same yellow-crescent family as the existing 32x16 `images/banana.png` used by Chromatik. |
+| `td/opc_out.py` | TouchDesigner | OPC/TCP sender: any TOP → `bridge.py`'s OPC port, so TD joins Chromatik as a modality-1 frame source. Paste into a Text DAT, drive from an Execute DAT's `onFrameEnd`. Sends the panel's **native** resolution — TD has no pixel-count licence cap, so nothing is upscaled. |
+| `td/probe_opc.py` | Mac | Wire-format probe for the above, run against `bridge.py`'s real `opc_reader` with no TD and no hardware: proves the vertical flip, the OPC length field, and which pixel counts are accepted vs silently dropped. |
+| `td/td_safe_delete.py` | TouchDesigner | Guard for deleting TD operators from an agent session: literal names only (TD pattern chars refused), optional `expect=` snapshot that refuses deletes when parent's children have changed since snapshot (recoverable from stale snapshots if a COMP is created mid-session), every delete wrapped in `ui.undo.startBlock`/`endBlock` for recovery, and `/ui` / `/sys` / `/local` refused. Exists because a bare `for c in comp.children: c.destroy()` destroyed a COMP the user created during the session; all ten guard branches were forced against the live TD instance before it shipped. |
+| `td/twozero_preflight.sh` | Mac | Gate before opening an agent session against TouchDesigner: verifies the twozero hub answers on 40404, which project it is actually serving, the TD build floor, the `~/.claude.json` registration and port agreement, and who holds the agent slot. Exit 0 = safe to open a session. Checks its own instruments first, and every failure branch was exercised against stub hubs before it shipped. |
+| `docs/operations/` | — | Post-mortems. `incident-2026-09-02-matrixportal-s3-bringup.md` records the S3 bring-up: two overlapping dark-panel causes, three instruments that reported false negatives, two throughput theories tested and rejected, and what changed so they cannot recur. `incident-2026-09-02-twozero-mcp-session-ordering.md` records why an agent session opened before twozero's MCP server existed can never see TouchDesigner, the installer-scratch-project trap that looks like success, and a probe of mine that returned the right answer for the wrong reason. `incident-2026-09-02-td-blanket-destroy.md` records a bare-selector delete, the 9-minute stale snapshot behind it, the measured fact that an unwrapped `destroy()` from `td_execute_python` leaves no undo entry while the same call inside an undo block is recoverable, and the guard that shipped. |
 
 ## Quick start
 
@@ -186,6 +209,332 @@ Video (local file, direct stream URL, or a page URL through yt-dlp):
 
 Useful flags (pass through the launcher): `--port /dev/cu.usbmodemXXX` if
 auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
+
+## MatrixPortal S3 + 64×64, alongside the M4
+
+The M4/64×32 setup remains the default and its device code, GIFs, fixture and
+Chromatik project are unchanged. The S3 has parallel assets:
+
+| M4 / 64×32 | S3 / 64×64 |
+|---|---|
+| `device/` | `device-s3/` |
+| `gifs/` | `gifs-s3/` |
+| `fixtures/MatrixPortal.lxf` | `fixtures/MatrixPortalS3.lxf` |
+| `chromatik/MatrixPortal.lxp` | `chromatik/MatrixPortalS3.lxp` |
+| OPC port 7890 | OPC port 7891 |
+| `bridge.py --panel 64x32` (default) | `bridge.py --panel 64x64` |
+
+### Hardware and first flash
+
+1. Leave power disconnected. Remove the protective amber tape from the
+   MatrixPortal's +5V and GND standoffs. Red goes to **+5V**; black goes to
+   **GND**.
+2. The photographed panel is Adafruit product 3649:
+   `P2.5-2121-64x64-32S-8H-M1.1`, 1/32 scan. Its connector legend puts E on
+   HUB75 pin **8**. Solder the MatrixPortal S3 Address-E jumper's center pad to
+   the pad marked **8**; do not bridge it to 16.
+3. Plug the Portal into the panel's input connector. Viewed from the back, the
+   panel's white arrow points up and right and the Portal overhangs the edge.
+4. For first programming and a dim smoke test, use a known-good USB-C data
+   cable. This panel can require up to **4A at 5V**. For sustained or bright
+   use, power the panel directly from a regulated 5V/4A supply and disconnect
+   the Portal's panel-power lead. The Portal's screw terminals are USB-powered
+   outputs; Adafruit warns against back-powering them while USB is connected.
+5. Double-press RESET (press once, then again while the NeoPixel is purple).
+   When `MATRXS3BOOT` mounts:
+
+   ```sh
+   ./deploy-s3.sh firmware
+   ```
+
+   This installs the repo-pinned
+   `firmware/adafruit-circuitpython-adafruit_matrixportal_s3-en_US-10.3.0.uf2`.
+   If `MATRXS3BOOT` never appears, some S3 boards shipped without TinyUF2; use
+   Adafruit's
+   [factory-reset/bootloader repair](https://learn.adafruit.com/adafruit-matrixportal-s3/factory-reset#factory-reset-and-bootloader-repair-3107941)
+   first.
+6. Wait for `CIRCUITPY`, then deploy only after the script verifies
+   `Board ID:adafruit_matrixportal_s3`:
+
+   ```sh
+   ./deploy-s3.sh deploy
+   cp device-s3/settings.toml.example /Volumes/CIRCUITPY/settings.toml
+   # edit settings.toml: fill WiFi credentials; MATRIX_LED_SERVER is optional
+   ./sync-gifs.sh
+   diskutil unmount /Volumes/CIRCUITPY
+   # press RESET once
+   ```
+
+`device-s3/code.py` is a separate 64×64 build. It uses the S3's native
+`wifi.radio`/`socketpool`, an 8,192-byte RGB565 frame, all five HUB75 address
+lines, and a 3MB per-GIF cap. `device/code.py` remains the measured M4 build
+with ESP32SPI/NINA, a 4,096-byte frame and its 700KB cap.
+
+The S3 cannot expose CIRCUITPY mass storage, a console CDC port and a data CDC
+port together: that exceeds its USB endpoint limit and CircuitPython enters
+safe mode. Its `boot.py` therefore keeps CIRCUITPY and the streaming data port
+but disables the serial console, HID and MIDI. The M4 retains both CDC ports.
+
+### The S3 console lives on the web workflow
+
+With no console CDC port, `print()` output has nowhere to go over USB, so the
+S3 relies on CircuitPython's web workflow. `settings.toml` needs
+`CIRCUITPY_WEB_API_PASSWORD` alongside the WiFi keys. `device-s3/s3-console.py`
+is the client:
+
+```sh
+export S3_HOST=198.51.100.195 S3_WEB_PASSWORD=...     # discover: dns-sd -B _circuitpython._tcp
+./device-s3/s3-console.py --for 11 read               # what is it printing NOW
+./device-s3/s3-console.py read --seconds 4            # what did it print just now
+./device-s3/s3-console.py eval "print(microcontroller.nvm[2])"
+./device-s3/s3-console.py reset                       # reboot, no RESET press
+```
+
+`./deploy-s3.sh restart` execs that same `reset`. Four behaviours of this
+console cost real debugging time on 2026-09-02 and are worth knowing before
+using it:
+
+- **`--seconds` cannot observe periodic output.** It ends a read on N seconds
+  of *silence*, but the board prints `gif:`/`rx:` every 5 s: any window under
+  5 s returns empty, any window over it never returns. Three separate empty
+  reads were misread as "the panel is dark" before the pattern was spotted.
+  Use **`--for SECONDS`** — a fixed wall-clock capture — to answer "what is
+  it printing"; keep `--seconds` for "what did it print just now".
+- **One client only.** A client that is killed rather than closed leaves the
+  session half-open and every later connection hangs. That looks exactly like
+  a dead board or a blank panel — several "the panel must be black"
+  conclusions here were really just blocked sockets. The tool now checks the
+  plain-HTTP `/cp/version.json` first, so an unreachable board and an occupied
+  serial slot report differently, and it always closes the session.
+- **`eval` stops your program.** It sends Ctrl-C to reach the REPL, so
+  `code.py` is not running afterwards until `reload` or `reset`. Diagnosing
+  with `eval` and then reading the console shows a frozen panel you created.
+  A stopped `code.py` also leaves the TCP frame port **unbound** while the web
+  workflow keeps answering — so `curl /cp/version.json` succeeding proves the
+  board is up, not that your program is running. Check the port:
+  `nc -z $S3_HOST 5001`.
+- **The prompt eats one keystroke.** After Ctrl-C the firmware prints "Press
+  any key to enter the REPL" and swallows the next character, so `import x`
+  arrives as `mport x` and fails with a `NameError` that is easy to miss. The
+  tool sends a bare CR first. `deploy-s3.sh restart` had its own copy of this
+  bug, printed success anyway, and left the board at a stopped REPL; it now
+  delegates instead of reimplementing.
+
+`/cp/` is GET-only: there is no HTTP restart route, and writing files over
+WiFi is refused with 409 while `boot.py` presents the USB drive. Files go over
+USB (`./deploy-s3.sh deploy`); only control goes over WiFi.
+
+### A fresh S3 boots to a picture, not to black
+
+`device-s3/code.py` starts the carousel on the first playable slot when
+`nvm[2]` has never been written (a fresh board reads `0xFF`). The M4 build
+maps that to slot 0, which is "black = panel off"; on a newly flashed board
+that is indistinguishable from a wiring, USB-endpoint or address-line fault,
+and it sent this bring-up chasing three non-faults. A *deliberate* black
+(`nvm[2]` actually written to 0) is still remembered across power loss, which
+is the behaviour that slot exists for.
+
+Verified on hardware: a fresh boot lands on `gifs-s3/0-particles.gif` and the
+console reports `gif: 24.8 fps, worst frame 47 ms, worst gap +52 ms,
+1936560 B free` — the 25 fps export rate, with ~1.9 MB free thanks to PSRAM.
+
+### The S3's USB CDC link caps at ~57 KB/s (measured 2026-09-02)
+
+Live USB streaming works on the S3, but not at the M4's rate. Measured on
+hardware with `bridge.py` reporting `out` fps:
+
+| Frame payload | Device rate | Byte rate |
+|---|---|---|
+| 8,192 B (64×64) | 7.0 fps | 57.4 KB/s |
+| 4,096 B (64×32, discarded on the length check) | 13.9 fps | 57.0 KB/s |
+
+The byte rate is constant across frame size. That is what rules out the panel
+blit and the frame geometry: the 4,096-byte case fails the device's length
+check and is discarded through the same reads, so it exercises the link
+without the blit, and still lands on the same ~57 KB/s. For comparison, the
+M4 sustains ~205 KB/s (50 fps at 4 KB/frame) over its own CDC link.
+
+**Two theories tested and rejected**, recorded so they are not retried:
+
+1. *"A nonzero `usb_cdc` timeout is the cost."* In CircuitPython 10.3.0's
+   `shared-module/usb_cdc/Serial.c`, a nonzero `timeout` does make every
+   `readinto` enter an internal wait loop that runs `RUN_BACKGROUND_TASKS`
+   between FIFO reads, and that loop really does return short (its
+   `total_num_read < len` condition compares cumulative bytes against a `len`
+   it decrements as it goes). All true, and all irrelevant here: deploying
+   `ser.timeout = 0`, which skips that loop entirely, left the rate at
+   *exactly* 7.0 fps. Reverted.
+2. *"One 64-byte packet per 1 ms USB frame."* 64 B/ms ≈ 64 KB/s sits
+   seductively close to the measured 57 KB/s. It is a coincidence, and
+   matching arithmetic is not evidence — the ceiling holds regardless of how
+   the Python read loop is written.
+
+The remaining ceiling is below anything `code.py` controls, in the
+ESP32-S3/TinyUSB CDC path in firmware. What this does **not** affect:
+GIF playback from flash and server-push mode, which do not carry frames over
+USB and run at full speed. Only Mac-tethered live streaming is capped — and
+the fix is not to tune the USB path but to leave it: see the TCP transport
+below.
+
+### TCP is the S3's fast transport (~30 fps at 64×64, measured 2026-09-02)
+
+The S3 — unlike the M4, whose crippled ESP32SPI co-processor is the whole
+reason this project chose USB serial — has native WiFi. The board listens on
+`MATRIX_STREAM_PORT` (default 5001) and the bridge connects:
+
+```sh
+./run-bridge.sh --panel 64x64 --tcp 198.51.100.195       # or matrixportal-s3.local
+uv run bridge/bridge.py --panel 64x64 --tcp $S3_HOST --test particles --fps 30
+```
+
+The board listens rather than dialling out, so the device needs no host
+address and mDNS already advertises the board. `--tcp` and `--port` are
+different transports and are refused together.
+
+Framing is **identical** to the USB path — the same self-validating 8-byte
+header — so `parse_len`/`resync`/`discard` are shared and only the byte
+source differs (`src_read` in `device-s3/code.py`).
+
+Measured device-side, from the board's own `rx N fps` counter, which only
+increments after a frame is blitted:
+
+| Path | Frame | Rate | Byte rate |
+|---|---|---|---|
+| USB CDC | 8,200 B | 7.0 fps | 57 KB/s |
+| **TCP, full 64×64 + blit** | 8,200 B | **~30 fps sustained** | **~245 KB/s** |
+| TCP, 64×32 (discarded, no blit) | 4,104 B | ~87 fps | 357 KB/s |
+| TCP raw probe (no framing, no blit) | 8,192 B buffer | — | 517 KB/s |
+| TCP raw probe | 1,024 B buffer | — | 397 KB/s |
+
+Unlike the USB row, the byte rate **changes** with frame size and read-buffer
+size, so TCP is not link-limited: what is left is per-read Python overhead
+(bigger reads amortise it) plus ~17% for the blit. Reading header and payload
+in one buffered read would claw some back; not attempted, because 30 fps at
+64×64 already exceeds what Chromatik is asked to produce here and it would
+touch the framing path both transports share.
+
+**Measure with the console closed.** An open web-workflow console costs a
+large fraction of throughput: the same stream read 13.6 fps device-side with
+the console attached and ~36 fps host-side without it. Any throughput number
+has to say whether the console was open.
+
+**Lifecycle**, verified on hardware end-to-end:
+
+- The device drops a client after `IDLE_S` (3 s) of silence and hands the
+  panel back to the gif carousel, so a paused source costs a reconnect, not a
+  restart. The bridge reconnects on its own (1 s retry, giving up after 30 s
+  so `run-bridge.sh` can retry).
+- One listener serves client after client; dropping a client never costs the
+  port (four sequential accepts measured).
+- Resetting the board mid-stream reads as
+  `dropped (Broken pipe); reconnecting` → `out 0.0 fps | dropped 146` →
+  `back (reconnect 1)` → `rx 29.3 fps (tcp)`.
+
+`out` fps counts only frames the sink **delivered**. It used to count
+attempts, which let it report a healthy 30 fps at a board that was not
+listening at all; see `docs/operations/incident-2026-09-02-matrixportal-s3-bringup.md`.
+
+Socket semantics here are measured, not assumed —
+`device-s3/probe_socket.py` settles them and `src_read` cites the results.
+The load-bearing one: an orderly peer close **never returns 0** on this
+build, it raises `ENOTCONN` (128) on every call, so the errno is what
+distinguishes "idle" from "gone".
+
+### Chromatik streaming (USB or WiFi)
+
+Identify the ports first; `--port` matters once two boards are attached,
+because auto-detection assumes the M4's two-CDC layout:
+
+```sh
+uv run --with pyserial python -m serial.tools.list_ports -v
+```
+
+The S3 exposes exactly one port, described `MatrixPortal S3` and named after
+its UID (e.g. `/dev/cu.usbmodem090796C974861`) — that single port *is* the
+data channel. The M4 exposes two; its data channel is the second.
+
+Hardware smoke test:
+
+```sh
+./run-bridge.sh --panel 64x64 --port /dev/cu.usbmodem<S3-UID>1 \
+  --test text --text "S3 OK" --bg sweep --fps 20 --max-duty 0.15
+```
+
+`--max-duty` matters on a 64×64 running off USB VBUS: it has twice the M4's
+pixel count, so a bright frame draws roughly twice the current
+([Power](#power-read-this-before-unplugging)).
+
+Install the second fixture/project without replacing the M4 project:
+
+```sh
+./sync-chromatik.sh link
+./sync-chromatik.sh push-s3
+```
+
+Open `MatrixPortalS3.lxp` in Chromatik. Its 16×16 fixture stays under
+Chromatik Free's 1,000-output-pixel cap and the S3 bridge upscales 4× to
+64×64. With Lite+, change both fixture dimensions to 64 for native output.
+The tempting 32×32 middle setting is 1,024 pixels and therefore does not fit
+the Free cap.
+
+Chromatik never talks to the board. It speaks OPC to `bridge.py` on
+`127.0.0.1`, and only the bridge's own hop to the panel is wireless:
+
+```
+Chromatik --OPC/TCP 127.0.0.1:7891-- bridge.py --TCP :5001 over WiFi-- S3
+```
+
+So the wireless run is one flag different - `--tcp <board-ip>` replaces
+`--port <serial>`. This is the path 64×64 wants: ~30 fps against USB's 7.
+
+```sh
+./run-bridge.sh --panel 64x64 --tcp 198.51.100.195 --opc-port 7891
+```
+
+**`--opc-port 7891` is mandatory.** It defaults to 7890 - the M4's port - so
+omitting it leaves the S3 fixture connecting to nothing while the bridge sits
+there looking healthy. Verified 2026-09-02: 16×16 OPC in, `in 27.0 | out 27.0
+| dropped 0` at the bridge, `rx 30.7 fps (tcp)` device-side.
+
+`duty` in the bridge log is **brightness, not CPU** - the frame's mean
+subpixel level, a panel-current proxy. A Chromatik pattern of saturated
+colour reads ~0.59 where dark text on plasma reads ~0.23; that is the
+content, not the upscale. Use `--max-duty` to cap current, not to fix frame
+rate.
+
+Both displays can run concurrently. Pin each bridge to its board's transport;
+the separate OPC ports match their fixtures:
+
+```sh
+./run-bridge.sh --panel 64x32 --port /dev/cu.usbmodem<M4-DATA> --opc-port 7890
+./run-bridge.sh --panel 64x64 --tcp <S3-IP> --opc-port 7891
+```
+
+**Do not verify this with a particle pattern.** `warm-particles-s3.js` is the
+live twin of `gifs-s3/0-particles.gif`, which is the slot the board boots
+into, so a working stream is indistinguishable from flash playback - a
+confusion that cost two debugging rounds on 2026-09-02. Ask the device
+instead; `rx` versus `gif:` is unambiguous:
+
+```sh
+./device-s3/s3-console.py --for 11 read
+```
+
+### Server mode for both panels
+
+One `led-visualsgen` process serves both boards on panel-scoped paths, so the
+S3 needs no second instance and no second port:
+
+```sh
+uv run server/server.py --port 8080 --data-dir ./data
+```
+
+`MATRIX_LED_SERVER` stays the bare origin on **both** boards
+(`http://HOST:8080`); each firmware appends its own `/p/<geometry>/` prefix,
+derived from its `WIDTH`/`HEIGHT` so a panel swap cannot leave a board
+fetching the other display's loop. The store is one subdirectory per panel
+(`data/m4/`, `data/s3/`), and a bake names its target — see
+[Server (led-visualsgen)](#server-led-visualsgen).
 
 ## Playing video
 
@@ -325,6 +674,28 @@ works on some sites and is dead on YouTube. Everything here was measured on
   Piping by default is both simpler and the thing that actually works — the
   fallback ladder (zero frames → pipe, escalate the yt-dlp too) stays for
   `--video-direct` and for mid-stream expiry.
+- **A mid-playback 403 restarts the video from frame 0, and the errors you see
+  are two hops from the cause.** Measured 2026-09-02: a 10-minute YouTube video
+  piped from yt-dlp died ~85 s in with `HTTP Error 403: Forbidden`, ffmpeg
+  reported `Error splitting the input into NAL units`, and `--video-loop`
+  faithfully respawned the chain from the top. The tell is the `duty` column
+  replaying its opening sequence (`0.87 0.88 0.93 …`) — frame rate stays a
+  healthy 30 fps throughout, so the stats line looks fine. Downstream, the
+  frame gap crosses the device's `IDLE_S` = 3 s, so `code.py` closes the socket
+  with unread data, the board sends RST, and the host's next `sendall` raises
+  `[Errno 32] Broken pipe`. Chasing that pipe error, or the board, is chasing a
+  symptom: nothing on the device is wrong and `reset_reason` stays `POWER_ON`.
+  The fix is to take the expiring URL out of the playback path:
+
+  ```sh
+  uvx yt-dlp -f 'bv*[height<=480]' -o /tmp/clip.mp4 'https://…'
+  ./run-bridge.sh --video /tmp/clip.mp4 --video-fit cover --video-punch \
+                  --video-loop --panel 64x64 --tcp <board-ip>
+  ```
+
+  A local file is seekable, so ffmpeg loops it in-process with `-stream_loop`
+  and nothing refetches. `frames()` now prints the frame count and the fetch
+  command when a piped source ends mid-playback, instead of restarting mutely.
 - **Seeking on the pipe is done by our ffmpeg, not by yt-dlp.**
   `--download-sections "*S-"` was tried and removed: yt-dlp cuts with its own
   ffmpeg and, writing to stdout, produced a stream ours could not open
@@ -758,8 +1129,8 @@ Other sizes are dropped and reported in the bridge stats line.
 ## Server mode (k8s)
 
 The third way to get pixels on the panel: `led-visualsgen` (namespace
-`visuals`, homelab gitops) bakes a 64×32 GIF loop in the cluster and the
-board fetches it over WiFi — no Mac, no bridge, no cable except power.
+`visuals`, homelab gitops) bakes a GIF loop per panel in the cluster and each
+board fetches its own over WiFi — no Mac, no bridge, no cable except power.
 
 Verified end-to-end on hardware 2026-08-16: `POST /pattern {"test":"text",
 "text":"K8S OK","bg":"fire"}` against the cluster, board moved to wall power,
@@ -800,15 +1171,17 @@ Pinning a different esp32spi on 10.x cannot go through `/lib` — `.frozen`
 precedes it in `sys.path` — copy the package to the CIRCUITPY root instead,
 which sits at index 1, ahead of `.frozen`.
 
-How the link works: the board holds `GET {MATRIX_LED_SERVER}/stream` open with
+How the link works: the board holds
+`GET {MATRIX_LED_SERVER}/p/<geometry>/stream` open with
 `If-None-Match` from `/server.etag`. The server answers `PING` every 25 s
 (liveness), `NEW <etag>` the instant a bake publishes (immediately on connect
 if the cached etag is already stale), and `BYE` at its 10-minute cap, after
 which the board reconnects (~350-450 ms, the only blocking step). A `NEW`
-triggers one conditional `GET /current.gif`: the `200` is streamed to
+triggers one conditional `GET /p/<geometry>/current.gif`: the `200` is streamed to
 `/server.gif.tmp` 1 KB at a time (never buffered whole — the board has 192 KB
 of RAM), checked for a `GIF87a`/`GIF89a` magic and for `Content-Length`
-agreement, capped at 700 KB, then renamed over `/server.gif` and the new etag
+agreement, capped at that panel's budget (700 KB on the M4, 3 MB on the S3),
+then renamed over `/server.gif` and the new etag
 persisted. Anything that does not add up deletes the temp file and leaves the
 previous loop playing.
 
@@ -856,12 +1229,29 @@ leveling** under CircuitPython's FAT filesystem, against ~100k rated erases.
 | **Automated rebake of *changing* content on a timer** (clock face, ticker, cron) | **months — never build this** |
 
 Two design facts keep normal use safe: the server's etag is a content hash,
-so re-baking an identical deterministic pattern produces the same etag and
-writes nothing; and failed or truncated downloads are discarded at the tmp
-file without touching the current loop. If live-ish data on the panel is ever
+so re-baking a *deterministic* pattern produces the same etag and writes
+nothing; and failed or truncated downloads are discarded at the tmp file
+without touching the current loop. If live-ish data on the panel is ever
 wanted, that is a streaming-mode or long-refresh design conversation — not a
 fast rebake cron. (The hermes-side `led-display` skill carries the same
 prohibition.)
+
+**Which patterns are actually deterministic** — measured 2026-09-02 by baking
+each twice at 64×32 and comparing etags:
+
+| pattern | rebake |
+|---|---|
+| `particles`, `plasma`, `sweep`, `text` | same etag → `304`, no flash write |
+| **`fire`** | **new etag every time → a flash erase every time** |
+
+`particles` seeds its RNG (`np.random.default_rng(7)`, `bridge.py:364`); the
+fire renderer calls `default_rng()` unseeded (`bridge.py:418`) and so draws
+fresh entropy per bake. So the "identical rebake is free" escape hatch does
+**not** cover `fire`: a cron re-baking `fire` on an interval wears flash at
+the full rate even though the *request* never changes, which is the exact
+failure the rule above exists to prevent. Seeding line 418 would close the
+gap at the cost of every `fire` render looking the same on the USB path too —
+deliberately not changed here.
 
 `boot.py` deliberately does *not* do the read-write remount: CircuitPython
 starts its USB stack after `boot.py` runs, so `supervisor.runtime.usb_connected`
@@ -872,12 +1262,100 @@ when enumeration has settled (`flash_writable()`).
 ## Server (led-visualsgen)
 
 `server/server.py` is the cluster half of [server mode](#server-mode-k8s): a
-stdlib HTTP service that bakes a 64×32 GIF loop on demand and hands it to the
-board. It **imports** the bridge rather than reimplementing it — `sys.path`
-insert of `../bridge`, then `bridge.export_gif` — so there is exactly one
-copy of the generators and their exact-loop math. `POST /pattern` for
-`particles` returns a file byte-identical to `gifs/0-particles.gif`
-(`34cc8283…`, 172 372 bytes), which is the cheapest possible proof of that.
+stdlib HTTP service that bakes GIF loops on demand for **both** panels and
+hands each board its own. It **imports** the bridge rather than reimplementing
+it — `sys.path` insert of `../bridge`, then `bridge.export_gif` — so there is
+exactly one copy of the generators and their exact-loop math.
+
+The cheap proof of that, and its one honest caveat — a `particles` bake for
+`m4`, measured 2026-09-03 with pillow 12.3.0 and numpy 2.5.2 on both sides:
+
+| Where | bytes | file md5 |
+|---|---|---|
+| `bridge.py` direct, this Mac (arm64 darwin) | 172 372 | `0d02e4db…` |
+| `server.py`, this Mac (arm64 darwin) | 172 372 | `0d02e4db…` |
+| shipped `gifs/0-particles.gif` | 172 372 | `0d02e4db…` |
+| **the cluster image (amd64 linux)** | **172 374** | `e760d817…` |
+
+So on one architecture the server's bake is byte-identical to the shipped GIF
+— the generators really are shared, not copied. Across architectures it drifts
+**2 bytes**, first diverging at offset 148906, deep in the frame data: the
+particle sim's floating-point rounding differs between arm64 and x86-64, which
+shifts LZW output slightly. Same pillow, same numpy, same parameters; the
+0.2.0 and 0.3.0 images produce identical bytes, so this is not a regression and
+has been true since 0.1.x.
+
+What this does **not** touch is [flash wear](#flash-wear--the-pattern-to-avoid):
+that rule needs determinism *within one server*, and re-baking `particles`
+twice in the cluster image returns the same etag both times (verified
+2026-09-03), so the board still sees a `304` and writes nothing.
+
+| id | board | geometry | cap | device routes |
+|---|---|---|---|---|
+| `m4` | MatrixPortal **M4** | 64×32 | 700 KB (small FAT filesystem) | `/p/m4/current.gif`, `/p/m4/stream` |
+| `s3` | MatrixPortal **S3** | 64×64 | 3 MB (8 MB flash, own store) | `/p/s3/current.gif`, `/p/s3/stream` |
+
+Aliases resolve both in the path and in `targets`, case- and
+separator-insensitively (`Big-Screen`, `the big screen`, `BIG_SCREEN`):
+
+- `m4` ← `64x32`, `big`, `big screen`, `big display`, `old`, `old screen`, `old display`, `wall`
+- `s3` ← `64x64`, `small`, `small screen`, `small display`, `new`, `new screen`, `new display`
+
+`big` being the 64×32 board is deliberate: it is the wide panel on the wall,
+while the S3 drives a 160×160 mm P2.5 square. The mapping is about physical
+size, not pixel count — where the S3's 4096 is the bigger number.
+
+**One pod, not one per panel**, and that is forced by the network rather than
+taste: the boards have no DNS and no UI to re-point, so their URL is a pinned
+MetalLB VIP, and `192.0.2.159` was the *last free address* in
+`local-addresspool` (150-159, audited live 2026-08-16). There is no second VIP
+to give a second Deployment, so both panels are served from one address on
+panel-scoped paths, out of one PVC with a subdirectory each. One lock
+serializes every bake across both: `bridge.configure_panel()` mutates
+module-global geometry, so two concurrent bakes at different sizes would race
+on `bridge.WIDTH`. A `targets: both` request bakes twice in sequence, ~0.2 s
+each.
+
+### Who writes to it, and from where
+
+Three writers share one server, and they are not layered — each talks to the
+same API directly. Nothing proxies anything else, so a failure in one never
+takes the others down:
+
+| Writer | Where it runs | Reaches the server at | Scope |
+|---|---|---|---|
+| **led-picker** | `hermes` ns, its own Deployment + ingress at `led.example.com` / `led.example.home` | `$VISUALS_API` (cluster DNS) | **`m4` only** — every GIF in its 16-entry catalog has a 64×32 logical screen, and `s3` answers those with `422` |
+| **hermes `led-display` skill** | inside the hermes agent | `$VISUALS_API` | either panel, `targets` resolved from the user's words |
+| **the built-in web UI** | served by this server at `/` | same origin, `visuals.example.com` / `visuals.example.home` | either panel, per-panel previews and uploads |
+
+And the boards read at `http://192.0.2.159:8080/p/<geometry>/…` — the pinned
+VIP, never a hostname. They cannot answer a Cloudflare Access SSO challenge,
+so **the ingress is for humans only**; putting a board behind it would blank
+the panel at the login redirect. Three doors, one Service.
+
+**led-picker is a curated inventory, this server's UI is raw control.** The
+picker holds hand-made art (`disco-ball`, `meteor-shower`, …) in ConfigMaps
+with thumbnails and a "what is on the wall now" badge that it resolves by
+**hashing the live bytes**, because the etag is a version token and not a
+content digest. This server keeps only the *current* GIF per panel and knows
+nothing about a library. Neither replaces the other; keeping the catalog out
+of the bakery is why the bakery has no database.
+
+Writes are **last-writer-wins per panel**, with no locking between writers: a
+picker restore, a hermes bake and a UI upload all just publish, and the newest
+one is what the board fetches. That is fine for a wall nobody contends over,
+and it is the reason the picker's live badge hashes bytes rather than trusting
+what it last sent.
+
+led-picker predates panel scoping and had to be migrated for 0.3.0 — it now
+**discovers** the API generation with one `GET /panels` (404 on 0.2.x, cached
+60 s) and prefixes `/p/m4` only when the server offers it. That is what lets
+the server and the picker deploy in either order without the wall going stale:
+hardcoding either shape would have broken one side of the rollout.
+
+> The picker's source lives **only** in the `led-picker-app` ConfigMap, not in
+> git — hermes deployed it at runtime through its `k8s-deploy` skill. Anything
+> that reinstalls it from a chart will revert the 0.3.0 migration above.
 
 It runs anywhere Python does, cluster or laptop:
 
@@ -892,59 +1370,96 @@ uv run server.py --port 8080 --data-dir ./data
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/pattern` | Bake `{test,text,bg,seconds,fps,colors}` and replace the current loop. |
-| `PUT` | `/current.gif` | Upload a ready-made GIF instead of baking one. |
-| `GET` | `/stream` | The push channel. Held open; body is one line per event: `PING` every 25 s, `NEW <etag>` when the published loop changes (then close — fetch `/current.gif` and reconnect), `BYE` at the 10-minute cap. `If-None-Match` makes an already-stale client get its `NEW` immediately, so a reconnect after a missed bake degenerates to one poll. `curl -sN $S/stream` watches it live. |
-| `GET` | `/current.gif` | The data plane: what the board fetches when `/stream` says `NEW`. Strong `ETag`, `304` on `If-None-Match`, `404` before the first bake. |
-| `GET` | `/status` | `{etag, bytes, updated_at, source, device}` — `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar; `device` is `{flash_free, last_seen}` from the board's `X-Flash-Free` header (sent on stream connects and fetches), or `null` if it has never checked in. |
+| `GET` | `/` | The web UI: one card per panel with a live pixel-scaled preview, a **Both / M4 / S3** target selector, the bake form and an upload box. Self-contained — no external asset of any kind, because the pod's only egress is kube-dns. |
+| `GET` | `/panels` | The registry: `{"panels":[{panel,label,width,height,geometry,cap_bytes,aliases}, …]}`, `m4` first. The UI and the hermes skill read it instead of hardcoding the panel list, so a third display is one tuple entry here. |
+| `POST` | `/pattern` | Bake `{targets,test,text,bg,seconds,fps,colors}`. **`targets` is required** — `"both"`, an id, an alias, or a list. There is deliberately no default display: a bake with no target is a `400`, which is what stops one landing on the wrong panel. |
+| `POST` | `/p/<panel>/pattern` | The same bake for exactly one panel, target from the path. A `targets` field here is a `400` naming the conflict. |
+| `PUT` | `/p/<panel>/current.gif` | Upload a ready-made GIF for that panel. Single-panel by construction: one file cannot be 64×32 and 64×64. |
+| `GET` | `/p/<panel>/stream` | That panel's push channel. Held open; body is one line per event: `PING` every 25 s, `NEW <etag>` when *that panel's* published loop changes (then close — fetch its `current.gif` and reconnect), `BYE` at the 10-minute cap. `If-None-Match` makes an already-stale client get its `NEW` immediately, so a reconnect after a missed bake degenerates to one poll. `curl -sN $S/p/s3/stream` watches it live. |
+| `GET` | `/p/<panel>/current.gif` | The data plane: what that board fetches when its stream says `NEW`. Strong `ETag`, `304` on `If-None-Match`, `404` before that panel's first bake. |
+| `GET` | `/status` | `{"panels":{"m4":{…},"s3":{…}}}`. Each entry carries `etag, bytes, seconds, updated_at, source, width, height, geometry, cap_bytes, device`; `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar; `device` is `{flash_free, last_seen}` from that board's `X-Flash-Free` header, or `null` if it has never checked in. |
+| `GET` | `/p/<panel>/status` | Just that panel's entry. |
 | `GET` | `/healthz` | `ok`. Constant-time, never touches the disk or the bake lock, so it is safe as a liveness probe during a bake. |
+| `GET` | `/current.gif`, `/stream` | Permanent aliases for `m4`'s two device routes — the same bound handlers, not a second implementation. The M4 is on a wall with no OTA path and the firmware in the field predates panel-scoped paths; without these it would fall back to its flash playlist until someone walks over with a USB cable. |
 
 ```sh
 S=http://192.0.2.159:8080     # in-cluster: http://led-visualsgen.visuals.svc.cluster.local:8080
 
-curl -X POST $S/pattern -d '{"test":"particles"}'
-# {"etag": "\"34cc82833d5691fb67e3b91951b42143\"", "bytes": 172372, "seconds": 6.0, "source": "pattern"}
+# One panel, by alias
+curl -X POST $S/pattern -d '{"targets":"the big screen","test":"particles"}'
+# {"results": {"m4": {"etag": "\"684d9b2db7678b23757647f4f8d930a5\"", "bytes": 172374, "seconds": 6.0, "source": "pattern"}}}
 
-curl -X POST $S/pattern -d '{"test":"text","text":"LAST CALL","bg":"fire","seconds":4,"fps":20}'
-# {"etag": "\"ba291082ec394711eec528cffb8c8504\"", "bytes": 108233, "seconds": 4.0, "source": "pattern"}
+# Both at once: one render per geometry, M4 first. Measured 2026-09-02.
+curl -X POST $S/pattern -d '{"targets":"both","test":"text","text":"LAST CALL","bg":"fire","seconds":4,"fps":20}'
+# {"results": {"m4": {…"bytes": 108965…}, "s3": {…"bytes": 127015…}}}
 
-curl -sD- -o loop.gif $S/current.gif | grep -i etag     # ETag: "ba291082ec394711eec528cffb8c8504"
-curl -o /dev/null -w '%{http_code}\n' \
-     -H 'If-None-Match: "ba291082ec394711eec528cffb8c8504"' $S/current.gif   # 304
+# Partial failure is 207, never a quiet success: at colors=32 a 12 s plasma is
+# 412 850 bytes at 64x32 (fits) and 720 523 at 64x64 (does not, if the S3's
+# own flash report leaves less than that).
+curl -so /dev/null -w '%{http_code}\n' -X POST $S/pattern \
+     -d '{"targets":"both","test":"plasma","colors":32}'   # 207
 
-curl -X PUT $S/current.gif --data-binary @loop.gif      # …"source": "upload"
-curl $S/status
+# Path form needs no body target. `fire` is the one non-deterministic
+# generator, so its etag and byte count differ on every bake (~250 KB at
+# 64x64) — see the determinism table in Flash wear.
+curl -X POST $S/p/s3/pattern -d '{"test":"fire"}'
+# {"panel": "s3", "etag": "\"9b59ea55…\"", "bytes": 250346, "seconds": 6.0, "source": "pattern"}
+
+et=$(curl -sD- -o loop.gif $S/p/m4/current.gif | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')
+curl -o /dev/null -w '%{http_code}\n' -H "If-None-Match: $et" $S/p/m4/current.gif   # 304
+
+curl -X PUT $S/p/m4/current.gif --data-binary @loop.gif      # …"source": "upload"
+curl $S/status | jq '.panels | map_values({bytes, source, device})'
 ```
 
 The `etag` in those JSON bodies **includes** its double quotes (it is a strong
 ETag); hand it back to `If-None-Match` verbatim.
 
+A `targets: both` bake is **200** only when every panel succeeded. Mixed
+outcomes are **207** with per-target results, where a failure carries its own
+`{"error", "status"}` — so a 207 must never be reported as a clean success. If
+every target fails the same way (both over cap, say) the shared status is
+returned instead.
+
 ### Limits, defaults, failure modes
 
-- **Size cap = min(700 KB, the board's reported capacity − 8 KB)**, enforced
-  on both write paths. The board reports **installable capacity** with every
+- **Size cap = min(that panel's static cap, the board's reported capacity
+  − 8 KB)**, enforced on both write paths. Static caps are 700 KB for `m4`
+  and 3 MB for `s3`. Each board reports **installable capacity** with every
   stream connect and fetch (`X-Flash-Free` = free flash *plus* the current `/server.gif` — the
   old loop is deleted before downloading when a replacement would not fit
-  beside it, so its own size never blocks its successor). The report survives
-  server restarts via `device.json`. An upload over the cap is `413` at the
-  header stage; a *bake* over it is also `413` with the previous loop left
-  untouched — the message names which bound won and when the board last
-  reported. Before any report exists, the static 700 KB stands alone; the
-  board also refuses oversize transfers locally as a backstop.
+  beside it, so its own size never blocks its successor), and the two reports
+  are tracked separately. They survive server restarts via each panel's
+  `device.json`. An upload over the cap is `413` at the header stage; a *bake*
+  over it is also `413` with the previous loop left untouched — the message
+  names which bound won, for which panel, and when that board last reported.
+  Before a report exists, the static cap stands alone; the boards also refuse
+  oversize transfers locally as a backstop.
 - Defaults: `fps` 25, `colors` 32, `bg` plasma, and `seconds` unset meaning
   **one exact loop** (6 s particles/text, 12 s plasma, 2 s sweep; 6 s with a
   crossfade wrap for the aperiodic fire and marquee cases). Same knobs, same
-  numbers as `bridge.py --gif`; the shipped playlist was baked at `colors 32`.
-- `422` for anything the board could not play: bad magic, a truncated file, or
-  a logical screen that is not 64×32. `400` for bad parameters, including
-  `{"test":"text"}` with no text — it will not silently caption `LAST CALL`.
-- `$DATA_DIR` (`/data` in the cluster) holds `current.gif` plus a
-  `current.json` sidecar. Every write is tmp-file + `os.replace`, so a poller
-  mid-download can never see half a GIF, and the etag survives a pod restart —
-  a board that reboots with a stored etag still gets its `304`.
-- One bake at a time (a lock), ~2 s for a 150-frame loop on an M2. Reads never
-  take that lock, and held `/stream`s wait on a Condition the publish path
-  notifies, so the board is never stuck behind hermes.
+  numbers as `bridge.py --gif`; the shipped playlists were baked at
+  `colors 32`. The same request costs more bytes at 64×64: `text`/`fire`/4 s
+  measured 108 965 on `m4` against 127 015 on `s3`, and a `colors 32` plasma
+  412 850 against 720 523 — which is why `s3` gets the larger cap and why a
+  `both` bake can succeed on one panel and 413 on the other.
+- `422` for anything a board could not play: bad magic, a truncated file, or a
+  logical screen that is not *that panel's* geometry — a 64×32 GIF `PUT` to
+  `s3` is refused with both sizes named. `400` for bad parameters, including a
+  missing `targets` and `{"test":"text"}` with no text — it will not silently
+  caption `LAST CALL`.
+- `$DATA_DIR` (`/data` in the cluster) holds one subdirectory per panel:
+  `m4/current.gif` + `m4/current.json` + `m4/device.json`, and the same for
+  `s3/`. Every write is tmp-file + `os.replace`, so a fetch mid-publish can
+  never see half a GIF, and the etag survives a pod restart — a board that
+  reboots with a stored etag still gets its `304`. A pre-0.3.0 flat layout
+  (`current.gif` at the root) is moved into `m4/` once, on startup, so an
+  upgrade does not blank the wall.
+- One bake at a time across *both* panels (a single lock, because
+  `bridge.configure_panel()` is process-global), ~0.2 s for a 150-frame loop
+  in-cluster. Reads never take that lock, and each panel's held `/stream`s
+  wait on their own Condition that only their own publish notifies — verified
+  by holding both and baking one: the other stayed silent.
 
 ### Build and push
 
@@ -957,8 +1472,8 @@ not from `server/`: the image needs `bridge/bridge.py` too.
 ```sh
 cd matrix-stream
 docker build --platform linux/amd64 -f server/Dockerfile \
-  -t registry.example.home/led-visualsgen:0.1.1 .
-docker push registry.example.home/led-visualsgen:0.1.1
+  -t registry.example.home/led-visualsgen:0.3.0 .
+docker push registry.example.home/led-visualsgen:0.3.0
 ```
 
 `registry.example.home` resolves to the LAN ingress LoadBalancer
@@ -975,8 +1490,8 @@ With podman the same doc's flow is a flag instead of a config file:
 
 ```sh
 podman build --platform linux/amd64 -f server/Dockerfile \
-  -t registry.example.home/led-visualsgen:0.1.1 .
-podman push --tls-verify=false registry.example.home/led-visualsgen:0.1.1
+  -t registry.example.home/led-visualsgen:0.3.0 .
+podman push --tls-verify=false registry.example.home/led-visualsgen:0.3.0
 ```
 
 That LAN path is for pushing from a Mac. Builds that run *inside* the cluster
@@ -1014,10 +1529,11 @@ after a rebuild.
 - **Update `boot.py`**: requires a hard reset to take effect. `sync`, then
   **eject the volume** (`diskutil unmount /Volumes/CIRCUITPY`), then press
   RESET (or run `microcontroller.reset()` from the REPL).
-- **Serial console** (logs, `rx N fps` while streaming, `gif: N fps` while
+- **M4 serial console** (logs, `rx N fps` while streaming, `gif: N fps` while
   looping from flash): first CDC port at 115200,
   e.g. `screen /dev/cu.usbmodem101 115200`. The data channel enumerates as the
-  second port (`…103`).
+  second port (`…103`). The S3 intentionally exposes only its data CDC port;
+  see its USB endpoint constraint above.
 - **Change the playlist**: `./sync-gifs.sh` (replaces `/gifs/`, keeps the
   remembered carousel position). The serial console prints
   `gif: carousel = …` / `gif: playing /gifs/NAME.gif` on every switch.
@@ -1028,8 +1544,10 @@ after a rebuild.
   ```
   and Ctrl-D to soft-reload. The console then prints which slot it opened.
   (Index 1 means the first gif when no `/server.gif` is cached.)
-- **Point the board at the cluster**: add `MATRIX_LED_SERVER =
-  "http://192.0.2.159:8080"` to `/Volumes/CIRCUITPY/settings.toml` (the file
+- **Point a board at the cluster**: add `MATRIX_LED_SERVER =
+  "http://192.0.2.159:8080"` to `/Volumes/CIRCUITPY/settings.toml` — the
+  bare origin, identical on both boards, because each firmware appends its own
+  `/p/64x32/` or `/p/64x64/` prefix derived from its `WIDTH`/`HEIGHT` (the file
   that already holds the WiFi credentials; it is gitignored on purpose — the
   repo carries no copy). Unset means "local playlist only", printed once at
   startup.
@@ -1231,7 +1749,7 @@ re-answer what a NINA change reopens.
   from the Mac, power from the wall adapter, and it connects at boot, before
   the first frame.
 - **Panel keeps showing an old loop** → the etag matched, so the server
-  believes nothing changed: check `curl -I http://<LB_IP>:8080/current.gif`
+  believes nothing changed: check `curl -I http://<LB_IP>:8080/p/<geometry>/current.gif`
   against `/server.etag` on the board. Delete `/server.etag` (see Device
   maintenance) to force a full refetch.
 - **`srv: bad download (N of M bytes)` / `srv: refusing N bytes`** → the
