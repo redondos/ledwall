@@ -17,3 +17,10 @@ settings.toml
 # Adafruit_CircuitPython_MatrixPortal is a clone of upstream.
 /Adafruit_CircuitPython_MatrixPortal/
 /chromatik/
+
+# TouchDesigner writes a numbered copy on every save (Example.3.toe) and keeps
+# its own rolling Backup/ directory. Only the live Example.toe is tracked —
+# the rest is save-counter churn that changes on every open.
+matrix-stream/touchdesigner/*.[0-9].toe
+matrix-stream/touchdesigner/*.[0-9][0-9].toe
+matrix-stream/touchdesigner/Backup/

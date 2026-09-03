@@ -1,8 +1,8 @@
 #!/bin/sh
-# Copy the gifs/ playlist onto the MatrixPortal's flash.
+# Copy the matching playlist onto either MatrixPortal's flash.
 #
-#   ./sync-gifs.sh                  # sync every gifs/*.gif
-#   ./sync-gifs.sh gifs/fire.gif …  # sync just these
+#   ./sync-gifs.sh                  # M4 -> gifs/, S3 -> gifs-s3/
+#   ./sync-gifs.sh gifs/fire.gif …  # sync an explicit set
 #
 # The device plays /gifs/*.gif in alphabetical order and switches with the
 # side buttons (UP = next, DOWN = previous). Copying files does not disturb
@@ -16,8 +16,21 @@ VOL=${CIRCUITPY:-/Volumes/CIRCUITPY}
     echo "error: $VOL not mounted (plug in the display)" >&2
     exit 1
 }
+[ -f "$VOL/boot_out.txt" ] || {
+    echo "error: $VOL has no boot_out.txt; refusing to replace files on an unverified volume" >&2
+    exit 1
+}
+BOOT_OUT=$(cat "$VOL/boot_out.txt")
+case "$BOOT_OUT" in
+    *"Board ID:matrixportal_m4"*) DEFAULT_GIFS='gifs/*.gif' ;;
+    *"Board ID:adafruit_matrixportal_s3"*) DEFAULT_GIFS='gifs-s3/*.gif' ;;
+    *)
+        echo "error: $VOL is not a supported MatrixPortal; refusing to replace files" >&2
+        exit 1
+        ;;
+esac
 
-[ "$#" -gt 0 ] || set -- gifs/*.gif
+[ "$#" -gt 0 ] || set -- $DEFAULT_GIFS
 
 need=0
 for f in "$@"; do
@@ -30,8 +43,8 @@ have=$free
 [ -d "$VOL/gifs" ] && have=$((free + $(du -sk "$VOL/gifs" | cut -f1) * 1024))
 if [ "$need" -gt "$have" ]; then
     echo "error: playlist needs $((need / 1024)) KB, only $((have / 1024)) KB available" >&2
-    echo "       (re-export with a smaller --gif-colors, or clear the unused" >&2
-    echo "        weather-display leftovers: $VOL/lib and $VOL/fonts)" >&2
+    echo "       (re-export with a smaller --gif-colors or remove unrelated" >&2
+    echo "        files from the board after backing them up)" >&2
     exit 1
 fi
 

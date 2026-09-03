@@ -1,10 +1,12 @@
 #!/bin/sh
 # Point Chromatik's content directory at the assets THIS REPO owns.
 #
-#   ./sync-chromatik.sh          # status: what is linked, what has drifted
-#   ./sync-chromatik.sh link     # (re)create the symlinks — idempotent
-#   ./sync-chromatik.sh pull     # copy the live project file back into the repo
-#   ./sync-chromatik.sh push     # install the repo's project file into Chromatik
+#   ./sync-chromatik.sh          # status: links, S3 fixture, both projects
+#   ./sync-chromatik.sh link     # (re)create links and install the S3 fixture
+#   ./sync-chromatik.sh pull     # copy the live M4 project back into the repo
+#   ./sync-chromatik.sh push     # install the repo's M4 project
+#   ./sync-chromatik.sh pull-s3  # copy the live S3 project back into the repo
+#   ./sync-chromatik.sh push-s3  # install the repo's S3 project
 #
 # Chromatik resolves a RELATIVE media path against its content directory
 # (~/Chromatik), not against the project file, so repo assets cannot just be
@@ -14,11 +16,10 @@
 # `reload` trigger with no copy step to forget.
 #
 # SCOPE — this script only ever touches assets created by this project:
-#     Scripts/matrix-stream  ->  scripts/
-#     Images/banana.png      ->  images/banana.png
-# Everything else in ~/Chromatik belongs to the user. In particular:
-#   - Fixtures/MatrixPortal.lxf is a plain copy, left alone (the repo keeps its
-#     own in fixtures/; `reload_fixtures` picks up edits, nothing watches disk).
+#     Scripts/matrix-stream       -> scripts/
+#     Images/banana.png           -> images/banana.png
+#     Fixtures/MatrixPortalS3.lxf <- fixtures/MatrixPortalS3.lxf
+# The existing M4 fixture and everything else in ~/Chromatik stay untouched.
 #   - The Banana channel's other ImagePatterns point at ABSOLUTE paths under
 #     ~/Pictures. A MediaPathParameter accepts absolute paths as well as
 #     content-relative ones; those files are not this repo's to move.
@@ -36,21 +37,31 @@ LX=${CHROMATIK_HOME:-$HOME/Chromatik}
 [ -d "$LX" ] || { echo "error: $LX not found (is Chromatik installed?)" >&2; exit 1; }
 
 link() {
-    mkdir -p "$LX/Images" "$LX/Scripts"
+    mkdir -p "$LX/Images" "$LX/Scripts" "$LX/Fixtures"
     ln -sfn "$REPO/scripts"           "$LX/Scripts/matrix-stream"
     ln -sfn "$REPO/images/banana.png" "$LX/Images/banana.png"
+    cp "$REPO/fixtures/MatrixPortalS3.lxf" "$LX/Fixtures/MatrixPortalS3.lxf"
     echo "[sync] Scripts/matrix-stream -> scripts/    (scriptName: matrix-stream/<name>.js)"
     echo "[sync] Images/banana.png     -> images/banana.png    (fileName: Images/banana.png)"
+    echo "[sync] installed Fixtures/MatrixPortalS3.lxf"
 }
 
 pull() {
     cp "$LX/Projects/MatrixPortal.lxp" chromatik/MatrixPortal.lxp || exit 1
     echo "[sync] pulled MatrixPortal.lxp into chromatik/ — commit it"
 }
+pull_s3() {
+    cp "$LX/Projects/MatrixPortalS3.lxp" chromatik/MatrixPortalS3.lxp || exit 1
+    echo "[sync] pulled MatrixPortalS3.lxp into chromatik/ — commit it"
+}
 
 push() {
     cp chromatik/MatrixPortal.lxp "$LX/Projects/MatrixPortal.lxp" || exit 1
     echo "[sync] pushed MatrixPortal.lxp — reopen it in Chromatik to load"
+}
+push_s3() {
+    cp chromatik/MatrixPortalS3.lxp "$LX/Projects/MatrixPortalS3.lxp" || exit 1
+    echo "[sync] pushed MatrixPortalS3.lxp — reopen it in Chromatik to load"
 }
 
 status() {
@@ -63,18 +74,26 @@ status() {
             echo "  absent $(basename "$l")  (run: $0 link)"
         fi
     done
-    if cmp -s "$LX/Projects/MatrixPortal.lxp" chromatik/MatrixPortal.lxp 2>/dev/null; then
-        echo "  same   MatrixPortal.lxp"
+    if cmp -s "$LX/Fixtures/MatrixPortalS3.lxf" fixtures/MatrixPortalS3.lxf 2>/dev/null; then
+        echo "  same   MatrixPortalS3.lxf"
     else
-        echo "  DRIFT  MatrixPortal.lxp — live file differs from chromatik/MatrixPortal.lxp"
-        echo "         (pull to take the live one, push to overwrite it)"
+        echo "  DRIFT  MatrixPortalS3.lxf — run: $0 link"
     fi
+    for p in MatrixPortal MatrixPortalS3; do
+        if cmp -s "$LX/Projects/$p.lxp" "chromatik/$p.lxp" 2>/dev/null; then
+            echo "  same   $p.lxp"
+        else
+            echo "  DRIFT  $p.lxp — live file differs from chromatik/$p.lxp"
+        fi
+    done
 }
 
 case "${1:-status}" in
-    link)   link ;;
-    pull)   pull ;;
-    push)   push ;;
-    status) status ;;
-    *) echo "usage: $0 [link|pull|push|status]" >&2; exit 2 ;;
+    link)     link ;;
+    pull)     pull ;;
+    push)     push ;;
+    pull-s3)  pull_s3 ;;
+    push-s3)  push_s3 ;;
+    status)   status ;;
+    *) echo "usage: $0 [link|pull|push|pull-s3|push-s3|status]" >&2; exit 2 ;;
 esac

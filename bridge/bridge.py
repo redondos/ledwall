@@ -10,7 +10,7 @@
 """Chromatik -> MatrixPortal USB bridge.
 
 Accepts Open Pixel Control (OPC) over TCP on --listen (Chromatik's native
-"opc"/"tcp" output), converts RGB888 to the device's native 64x32 RGB565
+"opc"/"tcp" output), converts RGB888 to the selected panel's native RGB565
 little-endian framebuffer layout, and streams framed payloads over the
 MatrixPortal's usb_cdc data channel.
 
@@ -19,15 +19,14 @@ keeps only the latest frame; the serial writer runs at its own pace. If the
 sender outruns the device, frames are dropped (realtime semantics) instead of
 back-pressuring Chromatik or wedging the board.
 
-Supported input sizes: 64x32 (native), 32x16 (2x upscale, fits Chromatik's
-free-tier 1000-pixel output cap), 16x8 (4x upscale).
+Panel profiles:
+- 64x32 (default): native 64x32, or 2x/4x input for the M4 panel.
+- 64x64: native 64x64, or 2x/4x square input for the S3 panel.
 
-    ./bridge.py                      # OPC server on :7890 -> auto-detected port
-    ./bridge.py --test plasma        # built-in animation, no Chromatik needed
-    ./bridge.py --test text --text "LAST CALL"   # caption blurring in/out over plasma
-    ./bridge.py --video clip.mp4     # ffmpeg-decoded video: file, stream or page URL
-    ./bridge.py --video 'https://youtu.be/…' --video-fit cover --video-punch
-    ./bridge.py --port /dev/cu.usbmodemXXX --fps 30
+    ./bridge.py --panel 64x32
+    ./bridge.py --panel 64x64 --test plasma
+    ./bridge.py --panel 64x64 --video clip.mp4
+    ./bridge.py --panel 64x64 --port /dev/cu.usbmodemXXX --fps 30
 """
 
 import argparse
@@ -51,17 +50,33 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 import serial
 from serial.tools import list_ports
 
-WIDTH, HEIGHT = 64, 32
 MAGIC = b"\xa5\x5a\xc3\x3c"
-FRAME_BYTES = WIDTH * HEIGHT * 2
-# Self-validating header: magic + length + length complement.
-FRAME_HEADER = (
-    MAGIC
-    + FRAME_BYTES.to_bytes(2, "little")
-    + (FRAME_BYTES ^ 0xFFFF).to_bytes(2, "little")
-)
-# OPC pixel count -> (w, h, upscale factor)
-SIZES = {2048: (64, 32, 1), 512: (32, 16, 2), 128: (16, 8, 4)}
+PANELS = {"64x32": (64, 32), "64x64": (64, 64)}
+# The MatrixPortal S3's TCP frame port (device-s3/code.py's MATRIX_STREAM_PORT
+# default). USB CDC on that board caps at 57 KB/s; this path measured
+# 517 KB/s device-side, so it is the only way to drive 64x64 at full rate.
+STREAM_PORT = 5001
+
+
+def configure_panel(name: str):
+    """Select process-wide geometry before any renderer or source is built."""
+    global WIDTH, HEIGHT, FRAME_BYTES, FRAME_HEADER, SIZES, VIDEO_BYTES
+    WIDTH, HEIGHT = PANELS[name]
+    FRAME_BYTES = WIDTH * HEIGHT * 2
+    FRAME_HEADER = (
+        MAGIC
+        + FRAME_BYTES.to_bytes(2, "little")
+        + (FRAME_BYTES ^ 0xFFFF).to_bytes(2, "little")
+    )
+    SIZES = {
+        (WIDTH // scale) * (HEIGHT // scale):
+            (WIDTH // scale, HEIGHT // scale, scale)
+        for scale in (1, 2, 4)
+    }
+    VIDEO_BYTES = WIDTH * HEIGHT * 3
+
+
+configure_panel("64x32")
 
 
 def find_data_port(explicit: str | None) -> str:
@@ -88,7 +103,7 @@ def find_data_port(explicit: str | None) -> str:
 
 
 def rgb888_to_frame(payload: bytes, cap: float = 1.0) -> tuple:
-    """OPC RGB888 payload -> (4096-byte RGB565-LE 64x32 frame, duty).
+    """OPC RGB888 payload -> (native RGB565-LE frame, duty).
 
     `duty` is the frame's mean subpixel level, 0..1 — a linear proxy for panel
     current, because the panel's drive is duty-cycled per bit plane. The
@@ -106,7 +121,13 @@ def rgb888_to_frame(payload: bytes, cap: float = 1.0) -> tuple:
     w, h, scale = size
     px = np.frombuffer(payload, dtype=np.uint8, count=n * 3).reshape(h, w, 3)
     if scale > 1:
-        px = px.repeat(scale, axis=0).repeat(scale, axis=1)
+        # Nearest-neighbour (px.repeat) turns every source pixel into a hard
+        # scale x scale block, which is what makes a 16x16 Chromatik fixture
+        # read as Lego on a 64x64 panel. Bilinear cannot add detail that the
+        # 1,000-pixel Free cap denied us, but these patterns are glows and
+        # gradients, and those reconstruct far better smoothed than blocked.
+        px = np.asarray(Image.fromarray(px).resize((WIDTH, HEIGHT),
+                                                   Image.BILINEAR))
     duty = float(px.mean()) / 255.0
     if cap < 1.0 and duty > cap:
         px = (px * (cap / duty)).astype(np.uint8)
@@ -489,11 +510,10 @@ def make_test_renderer(pattern: str, text: str = "", bg: str = "plasma"):
 
 # ---- video -----------------------------------------------------------------
 # ffmpeg owns the hard parts: container, codec, frame-rate conversion and the
-# scale to 64x32. 1080p -> 2048 pixels is a ~500:1 area reduction, so the
-# resampler matters more than the codec: flags=area box-averages every source
-# pixel that lands in a panel pixel, where the default bicubic rings and drops
-# thin bright features. Output is rgb24 at native panel size — the same shape
-# the test renderers produce, so rgb888_to_frame converts it unchanged.
+# scale to the selected panel. Area resampling preserves thin bright features
+# during large reductions better than the default bicubic filter. Output is
+# rgb24 at native panel size, the same shape the test renderers produce.
+# Set by configure_panel(); kept global because VideoSource runs per process.
 VIDEO_BYTES = WIDTH * HEIGHT * 3
 # Suffixes ffmpeg opens itself; any other http(s) source goes through yt-dlp.
 DIRECT_SUFFIXES = (".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".ts",
@@ -618,10 +638,8 @@ def _video_filter(fps: float, fit: str, punch: bool) -> str:
                   f":flags=area,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2")
     chain = [f"fps={fps:g}", fitter]
     if punch:
-        # The panel is 4 bits per channel behind RGB565 on a 64x32 grid:
-        # mid-tone footage reads as mush unless contrast and saturation are
-        # pushed, and a little sharpening restores the edges the box filter
-        # averaged away.
+        # Four-bit matrix output makes mid-tones muddy; contrast, saturation,
+        # and light sharpening restore edges lost in the area reduction.
         chain += _punch_chain()
     return ",".join(chain)
 
@@ -681,7 +699,7 @@ def _header_opts(headers: dict) -> list[str]:
 
 
 class VideoSource:
-    """64x32 rgb24 frames decoded from a file, a stream URL or a video page.
+    """Native-size rgb24 frames decoded from a file, stream URL, or video page.
 
     Local paths and direct media URLs go straight into ffmpeg, which can seek
     them and loop them in-process (`-stream_loop -1`).
@@ -905,6 +923,18 @@ class VideoSource:
                 if code:
                     print(f"[video] ffmpeg exited {code}: {why}")
                 return
+            if self.delivered:
+                # Mid-playback end on a piped source. We cannot tell a truncated
+                # fetch from a real EOF here, so say so instead of silently
+                # replaying frame 0 - which is what the restart looks like from
+                # the panel, and what cost a debugging session on 2026-09-02
+                # (yt-dlp hit HTTP 403 ~85 s in, every time).
+                print(f"[video] source ended after {self.delivered} frames "
+                      f"({why}); restarting from the beginning. If this was "
+                      f"mid-playback, the URL was throttled or expired - fetch "
+                      f"the file once and stream that instead:\n"
+                      f"  uvx yt-dlp -f 'bv*[height<=480]' -o /tmp/clip.mp4 URL")
+                self.delivered = 0
             self._spawn()  # unseekable: loop by refetching from the top
 
     def close(self) -> int:
@@ -1026,8 +1056,8 @@ def video_generator(source: VideoSource, fps: float, mailbox: LatestFrame,
     """Pace decoded frames into the mailbox at fps.
 
     Pacing here instead of with ffmpeg's -re makes the OS pipe the flow
-    control: decoding to 64x32 is far faster than realtime, so ffmpeg blocks on
-    a full pipe and the mailbox never has to drop a frame.
+    control: decoding to matrix resolution is far faster than realtime, so
+    ffmpeg blocks on a full pipe and the mailbox never has to drop a frame.
     """
     period = 1.0 / fps
     next_t = time.monotonic()
@@ -1047,9 +1077,137 @@ def video_generator(source: VideoSource, fps: float, mailbox: LatestFrame,
     done.set()
 
 
+class SerialSink:
+    """usb_cdc.data, the transport both boards share."""
+
+    transport = "serial"
+
+    def __init__(self, dev: str):
+        self.name = dev
+        try:
+            # exclusive=True sets TIOCEXCL: a second bridge is refused instead
+            # of interleaving frames into the same port. Two writers at 30 fps
+            # each exceed the link's measured ~205 KB/s, the device counts the
+            # sum (observed: rx 46 fps for two 30 fps senders), and the board
+            # dropped off USB entirely during one such overlap.
+            self.ser = serial.Serial(dev, baudrate=115200, write_timeout=5,
+                                     exclusive=True)
+        except serial.SerialException as err:
+            sys.exit(f"[serial] cannot open {dev}: {err}\n"
+                     f"[serial] another bridge already owns it? "
+                     f"pgrep -fl bridge.py")
+        # Flush pad: a device desynced by a mid-frame interruption scans past
+        # zeros (which cannot contain the magic) and locks onto the next header.
+        self.ser.write(b"\x00" * 8192)
+
+    def write(self, data: bytes) -> bool:
+        self.ser.write(data)
+        return True
+
+    def close(self) -> None:
+        self.ser.close()
+
+
+class TcpSink:
+    """The S3's frame port. The board listens; we connect.
+
+    Reconnects on purpose. The device hands the panel back to its gif
+    carousel after 3 s of silence (IDLE_S in device-s3/code.py) and closes
+    the client, so any gap in the source costs a reconnect rather than a dead
+    bridge - a paused Chromatik must not need the bridge restarted. Frames
+    that arrive while the link is down are dropped, which is the same
+    realtime contract the mailbox already applies.
+    """
+
+    transport = "tcp"
+    RETRY_S = 1.0  # between reconnect attempts
+    GIVEUP_S = 30.0  # down this long: exit non-zero and let run-bridge.sh retry
+
+    def __init__(self, host: str, port: int):
+        self.host, self.port = host, port
+        self.name = f"{host}:{port}"
+        self.sock: socket.socket | None = None
+        self.reconnects = 0
+        self._down_since = 0.0
+        self._next_try = 0.0
+        try:
+            self._open()
+        except OSError as err:
+            sys.exit(f"[tcp] cannot reach {self.name}: {err}\n"
+                     f"[tcp] is the board up and listening? "
+                     f"curl -m 4 -s http://{host}/cp/version.json")
+
+    def _open(self) -> None:
+        sk = socket.create_connection((self.host, self.port), timeout=5)
+        # Every write is a whole frame, so Nagle would only add latency.
+        sk.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # A wedged device must surface as an error, never as a hung writer.
+        sk.settimeout(5)
+        # Same 8 KB zero pad as the serial path. Strictly unnecessary on a
+        # fresh connection - the device's read loop starts at a boundary - but
+        # 16 ms of link time removes a whole class of "did it keep partial
+        # state" reasoning after a mid-frame drop.
+        sk.sendall(b"\x00" * 8192)
+        self.sock = sk
+
+    def _mark_down(self, err: OSError) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        now = time.monotonic()
+        if not self._down_since:
+            self._down_since = now
+            print(f"[tcp] {self.name} dropped ({err}); reconnecting")
+        self._next_try = now + self.RETRY_S
+
+    def write(self, data: bytes) -> bool:
+        """True when the bytes actually went to the board.
+
+        The return value is load-bearing: main() must not count a frame it
+        only attempted. While this sink was reconnecting it swallowed every
+        frame and still let `out` report a healthy 30 fps, which hid a board
+        that had been sitting at a stopped REPL for 30 s (2026-09-02).
+        """
+        if self.sock is None:
+            now = time.monotonic()
+            if now < self._next_try:
+                return False  # dropped: the next frame retries
+            try:
+                self._open()
+            except OSError as err:
+                self._next_try = now + self.RETRY_S
+                if now - self._down_since > self.GIVEUP_S:
+                    raise ConnectionError(
+                        f"{self.name} unreachable for "
+                        f"{self.GIVEUP_S:.0f}s: {err}") from err
+                return False
+            self.reconnects += 1
+            self._down_since = 0.0
+            print(f"[tcp] {self.name} back (reconnect {self.reconnects})")
+        try:
+            self.sock.sendall(data)
+        except OSError as err:
+            self._mark_down(err)
+            return False
+        return True
+
+    def close(self) -> None:
+        if self.sock is not None:
+            self.sock.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--port", help="usb_cdc data serial port (auto-detect if omitted)")
+    ap.add_argument("--tcp", metavar="HOST[:PORT]",
+                    help="stream to a listening MatrixPortal S3 over TCP "
+                         f"instead of USB serial (default port {STREAM_PORT}); "
+                         "~9x the USB CDC rate, so it is what 64x64 needs")
+    ap.add_argument("--panel", choices=PANELS, default="64x32",
+                    help="target panel geometry (default: 64x32)")
     ap.add_argument("--listen", default="127.0.0.1", help="OPC bind address")
     ap.add_argument("--opc-port", type=int, default=7890, help="OPC TCP port")
     ap.add_argument("--test", nargs="?", const="plasma",
@@ -1068,15 +1226,14 @@ def main():
                          "yt-dlp). Needs ffmpeg on PATH")
     ap.add_argument("--video-fit", default="contain",
                     choices=["contain", "cover", "stretch"],
-                    help="how non-2:1 footage meets the 64x32 panel: letterbox "
-                         "(contain), crop to fill (cover), or distort (stretch)")
+                    help="how source footage meets the selected panel: "
+                         "letterbox, crop to fill, or distort")
     ap.add_argument("--video-start", type=float, default=0.0, metavar="SECONDS",
                     help="seek this far into the source before playing")
     ap.add_argument("--video-loop", action="store_true",
                     help="repeat the source instead of exiting at its end")
     ap.add_argument("--video-punch", action="store_true",
-                    help="boost contrast/saturation and re-sharpen edges, which "
-                         "most footage needs to read at 64x32")
+                    help="boost contrast/saturation and re-sharpen edges")
     ap.add_argument("--max-duty", type=float, default=1.0, metavar="FRACTION",
                     help="dim any frame whose mean subpixel level exceeds this "
                          "(1.0 = off). Panel current tracks that mean: the GIF "
@@ -1107,12 +1264,15 @@ def main():
                     help="tail crossfade that hides the wrap seam of aperiodic "
                          "patterns (0 disables); ignored when the loop is exact")
     ap.add_argument("--gif-colors", type=int, default=256, choices=range(2, 257),
-                    metavar="N", help="palette size per frame; lower shrinks the "
-                                      "file for the device's 2 MB flash")
+                    metavar="N", help="palette size per frame; lower shrinks "
+                                      "the file stored on the device")
     args = ap.parse_args()
+    configure_panel(args.panel)
 
     if args.video and args.test:
         ap.error("--video and --test are different sources; pick one")
+    if args.tcp and args.port:
+        ap.error("--tcp and --port are different transports; pick one")
 
     if args.gif:
         if args.video:
@@ -1145,23 +1305,12 @@ def main():
               + (", looping" if args.video_loop else "")
               + ("" if source.seekable else ", piped from yt-dlp"))
 
-    dev = find_data_port(args.port)
-    try:
-        # exclusive=True sets TIOCEXCL: a second bridge is refused instead of
-        # interleaving frames into the same port. Two writers at 30 fps each
-        # exceed the link's measured ~205 KB/s, the device counts the sum
-        # (observed: rx 46 fps for two 30 fps senders), and the board dropped
-        # off USB entirely during one such overlap.
-        ser = serial.Serial(dev, baudrate=115200, write_timeout=5,
-                            exclusive=True)
-    except serial.SerialException as err:
-        sys.exit(f"[serial] cannot open {dev}: {err}\n"
-                 f"[serial] another bridge already owns it? "
-                 f"pgrep -fl bridge.py")
-    print(f"[serial] streaming to {dev}")
-    # Flush pad: a device desynced by a mid-frame interruption scans past
-    # zeros (which cannot contain the magic) and locks onto the next header.
-    ser.write(b"\x00" * 8192)
+    if args.tcp:
+        _host, _, _port = args.tcp.partition(":")
+        sink = TcpSink(_host, int(_port or STREAM_PORT))
+    else:
+        sink = SerialSink(find_data_port(args.port))
+    print(f"[{sink.transport}] streaming to {sink.name}")
 
     mailbox = LatestFrame()
     stats = {"rx": 0, "tx": 0, "badsize": None, "played": 0, "duty": 0.0}
@@ -1196,8 +1345,11 @@ def main():
         while True:
             frame = mailbox.take(timeout=1.0)
             if frame is not None:
-                ser.write(header + frame)
-                stats["tx"] += 1
+                # Only count what the sink actually delivered. Counting
+                # attempts let `out` read 30 fps at a board that was not
+                # listening at all (2026-09-02).
+                if sink.write(header + frame):
+                    stats["tx"] += 1
             elif done.is_set():
                 break  # video ended: the device falls back to its playlist
             now = time.monotonic()
@@ -1220,14 +1372,14 @@ def main():
                 last_report = now
     except KeyboardInterrupt:
         pass
-    except serial.SerialException as err:
-        # The board reset or was unplugged mid-frame ("Device not configured").
-        # run-bridge.sh already retries until it comes back, so report one line
-        # instead of a traceback.
+    except (serial.SerialException, ConnectionError) as err:
+        # The board reset, was unplugged mid-frame ("Device not configured"),
+        # or stayed unreachable past TcpSink.GIVEUP_S. run-bridge.sh already
+        # retries until it comes back, so report one line, not a traceback.
         lost = True
-        print(f"[serial] {dev} went away ({err})")
+        print(f"[{sink.transport}] {sink.name} went away ({err})")
     finally:
-        ser.close()
+        sink.close()
         if source is not None:
             source.close()
 

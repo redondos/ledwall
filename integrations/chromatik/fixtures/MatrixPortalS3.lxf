@@ -1,0 +1,50 @@
+{
+  "label": "MatrixPortal S3 64x64",
+  "tags": [ "matrix", "grid" ],
+
+  "parameters": {
+    "columns": {
+      "type": "int", "default": 16, "min": 16, "max": 64,
+      "label": "Columns", "description": "Grid width. 16x16 fits Chromatik Free and bridge upscales 4x; 32x32 needs more than 1,000 output pixels; 64x64 needs Lite+"
+    },
+    "rows": {
+      "type": "int", "default": 16, "min": 16, "max": 64,
+      "label": "Rows", "description": "Keep square and equal to Columns"
+    },
+    "host": {
+      "type": "string", "default": "127.0.0.1",
+      "label": "Bridge host", "description": "Host running matrix-stream bridge.py"
+    },
+    "port": {
+      "type": "int", "default": 7891, "min": 1, "max": 65535,
+      "label": "Bridge port", "description": "7891 avoids the M4 bridge on 7890"
+    },
+    "fps": {
+      "type": "int", "default": 30, "min": 1, "max": 60,
+      "label": "FPS", "description": "Output frame-rate cap"
+    }
+  },
+
+  "components": [
+    {
+      "type": "strip",
+      "instances": "$rows",
+      "numPoints": "$columns",
+      "spacing": 1,
+      "x": 0,
+      "y": "$rows - 1 - $instance"
+    }
+  ],
+
+  "outputs": [
+    {
+      "protocol": "opc",
+      "transport": "tcp",
+      "host": "$host",
+      "port": "$port",
+      "channel": 0,
+      "byteOrder": "rgb",
+      "fps": "$fps"
+    }
+  ]
+}

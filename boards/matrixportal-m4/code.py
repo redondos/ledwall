@@ -59,6 +59,12 @@ IDLE_S = 3.0  # stream silence before falling back to gif
 # Server mode (modality 2). The URL is the pinned LoadBalancer address of the
 # led-visualsgen Service, e.g. MATRIX_LED_SERVER="http://192.0.2.159:8080".
 SERVER_BASE = os.getenv("MATRIX_LED_SERVER")
+# led-visualsgen serves both panels from that one address (the MetalLB pool
+# has no spare VIP), so every request is panel-scoped. The prefix is DERIVED
+# from this board's own geometry rather than written out: a panel swap that
+# changes WIDTH/HEIGHT can then never leave the board fetching the other
+# display's loop. The server resolves "64x32" as an alias of its `m4` id.
+SERVER_ROOT = "/p/%dx%d" % (WIDTH, HEIGHT)
 SERVER_GIF = "/server.gif"  # deliberately outside /gifs: sync-gifs.sh owns that
 SERVER_TMP = "/server.gif.tmp"
 ETAG_PATH = "/server.etag"
@@ -196,8 +202,10 @@ if selected >= 64:
 # fetches it over WiFi. Everything below is best-effort: any failure leaves
 # the local playlist (modality 3) playing and only costs a console line.
 
-srv_url = (SERVER_BASE.rstrip("/") + "/current.gif") if SERVER_BASE else None
-# The push channel (GET /stream) rides a raw socket, not adafruit_requests:
+srv_url = ((SERVER_BASE.rstrip("/") + SERVER_ROOT + "/current.gif")
+           if SERVER_BASE else None)
+# The push channel (GET <SERVER_ROOT>/stream) rides a raw socket, not
+# adafruit_requests:
 # requests owns request/response lifecycles, and this socket deliberately has
 # neither — it is a held connection whose body is an unbounded line stream.
 if SERVER_BASE:
@@ -570,9 +578,9 @@ def stream_connect():
         # getaddrinfo resolves to a packed IP first — the same path
         # adafruit_requests takes, and it costs ~2 ms.
         sk.connect(srv_pool.getaddrinfo(SRV_HOST, SRV_PORT)[0][4])
-        req = ("GET /stream HTTP/1.1\r\nHost: %s:%d\r\n"
+        req = ("GET %s/stream HTTP/1.1\r\nHost: %s:%d\r\n"
                "Connection: close\r\nAccept: text/x-led-stream\r\n"
-               % (SRV_HOST, SRV_PORT))
+               % (SERVER_ROOT, SRV_HOST, SRV_PORT))
         fs = srv_flash_state()
         if fs is not None:
             req += "X-Flash-Free: %d\r\n" % (fs[0] + fs[1])

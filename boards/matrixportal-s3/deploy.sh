@@ -1,0 +1,91 @@
+#!/bin/sh
+# Flash, deploy or restart the MatrixPortal S3 without touching the M4 volume.
+#
+#   ./deploy-s3.sh firmware   # UF2 -> MATRXS3BOOT
+#   ./deploy-s3.sh deploy     # code/boot/lib -> mounted CIRCUITPY
+#   ./deploy-s3.sh restart    # reboot the board over WiFi (no RESET press)
+#
+# restart exists because this board has no console CDC port to hold a REPL
+# (see README: the S3 USB endpoint budget), so microcontroller.reset() is not
+# reachable over USB and every code.py change would otherwise need a physical
+# RESET press. It drives the web workflow's WebSocket REPL at /cp/serial/.
+# There is deliberately no WiFi file push: CircuitPython refuses to write its
+# own filesystem while boot.py presents the USB drive (409, verified
+# 2026-09-02), so files go over USB with 'deploy'.
+# Needs S3_HOST plus the settings.toml web API password:
+#   export S3_HOST=198.51.100.195 S3_WEB_PASSWORD=...
+set -eu
+
+cd "$(dirname "$0")"
+ROOT=$(pwd)
+MODE=${1:-deploy}
+
+case "$MODE" in
+  firmware)
+    BOOT=${MATRIXS3BOOT:-/Volumes/MATRXS3BOOT}
+    UF2="$ROOT/../firmware/adafruit-circuitpython-adafruit_matrixportal_s3-en_US-10.3.0.uf2"
+    [ -d "$BOOT" ] || {
+      echo "error: $BOOT is not mounted; double-press RESET while the status LED is purple" >&2
+      exit 1
+    }
+    [ -f "$BOOT/INFO_UF2.TXT" ] || {
+      echo "error: $BOOT does not look like a UF2 boot volume" >&2
+      exit 1
+    }
+    # cat writes only the UF2 payload. macOS cp tries to chmod after TinyUF2
+    # has already rebooted/unmounted, reporting a false fcopyfile failure.
+    cat "$UF2" >"$BOOT/$(basename "$UF2")"
+    sync
+    echo "[s3] CircuitPython 10.3.0 copied; wait for /Volumes/CIRCUITPY, then run: $0 deploy"
+    ;;
+
+  deploy)
+    DEST=${CIRCUITPY:-/Volumes/CIRCUITPY}
+    [ -d "$DEST" ] || {
+      echo "error: $DEST is not mounted" >&2
+      exit 1
+    }
+    [ -f "$DEST/boot_out.txt" ] || {
+      echo "error: $DEST has no boot_out.txt; refusing to overwrite an unverified volume" >&2
+      exit 1
+    }
+    BOOT_OUT=$(cat "$DEST/boot_out.txt")
+    case "$BOOT_OUT" in
+      *"Board ID:adafruit_matrixportal_s3"*) ;;
+      *)
+        echo "error: $DEST is not a MatrixPortal S3; refusing to overwrite it" >&2
+        exit 1
+        ;;
+    esac
+
+    BUNDLE="$ROOT/../bundles/adafruit-circuitpython-bundle-10.x-mpy-20260825/lib"
+    mkdir -p "$DEST/lib"
+    cp "$ROOT/device-s3/boot.py" "$DEST/boot.py"
+    cp "$ROOT/device-s3/code.py" "$DEST/code.py"
+    cp "$BUNDLE/adafruit_connection_manager.mpy" "$DEST/lib/"
+    cp "$BUNDLE/adafruit_requests.mpy" "$DEST/lib/"
+    sync
+    echo "[s3] code, boot configuration, and native-Wi-Fi libraries deployed"
+    echo "[s3] copy device-s3/settings.toml.example to $DEST/settings.toml and fill credentials"
+    echo "[s3] install the board-matched 64x64 loops with: CIRCUITPY=$DEST ./sync-gifs.sh"
+    echo "[s3] eject $DEST, then press RESET once (or: $0 restart) so boot.py applies"
+    ;;
+
+  restart)
+    # Delegated, not reimplemented. This used to drive the REPL inline and
+    # got both hard parts wrong (2026-09-02): it sent Ctrl-C then the reset
+    # command 0.4 s later, but CircuitPython's "Press any key to enter the
+    # REPL" EATS the first keystroke, so `import microcontroller...` arrived
+    # as `mport microcontroller...` and raised NameError. It then printed
+    # success unconditionally, so a board left sitting at a stopped REPL -
+    # web workflow alive, code.py not running, frame port unbound - looked
+    # like a healthy restart. s3-console.py absorbs that keystroke and
+    # verifies the board actually drops and comes back.
+    exec "$(dirname "$0")/device-s3/s3-console.py" reset
+    ;;
+
+  *)
+    echo "usage: $0 [firmware|deploy|restart]" >&2
+    exit 2
+    ;;
+esac
