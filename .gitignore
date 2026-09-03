@@ -11,7 +11,15 @@ __pycache__/
 
 # Secrets: WiFi credentials + OpenWeather API key.
 # Kept on disk (needed for device restore), never committed.
+# The bare name matches at any depth, so backups/*/settings.toml is covered
+# too - but /backups/ is listed below as well, because a whole-volume copy is
+# a local restore artifact and carries the filled file by definition.
 settings.toml
+
+# Pre-change copies of a board's CIRCUITPY volume, made before overwriting
+# code.py (see README "Device maintenance"). Local safety net, not history:
+# they contain the filled settings.toml with live credentials in it.
+/backups/
 
 # Standalone git repos, tracked by their own .git (not this repo).
 # Adafruit_CircuitPython_MatrixPortal is a clone of upstream.
