@@ -45,6 +45,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0c0c0d">
 <title>led-visualsgen</title>
+<!-- The icon is drawn by the server (an 8x8 LED matrix, PIL), so this file
+     stays text-only and the same image serves every size. -->
+<link rel="icon" type="image/png" sizes="64x64" href="/icon.png?size=64">
+<link rel="apple-touch-icon" sizes="180x180" href="/icon.png?size=180">
 <style>
   :root {
     /* Dark native widgets (file button, range thumb) on a dark page. */
@@ -304,15 +308,20 @@
      from GET /fx each time it opens, so nothing below names an effect. -->
 <div id="sheet" hidden>
   <div class="back" id="sheet-back"></div>
-  <div class="body" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+  <div class="body" role="dialog" aria-modal="true" aria-labelledby="sheet-title" tabindex="-1">
     <div class="shead">
       <h2 id="sheet-title"></h2>
       <button class="link" id="sheet-close" type="button">close</button>
     </div>
     <p class="doc" id="sheet-doc"></p>
+    <!-- Opening the sheet never changes the panel: the picture is the
+         simulator, knob changes are kept on the board for when the effect
+         runs, and this line plus the show button say which case we are in. -->
+    <p class="doc" id="sheet-where"></p>
     <div id="sheet-view"><img id="sheet-img" alt="" decoding="async"></div>
     <div id="sheet-rows"></div>
     <div class="sfoot">
+      <button class="btn" id="sheet-show" type="button">show</button>
       <button class="link" id="sheet-reset" type="button">reset</button>
       <button class="link" id="sheet-saveas" type="button">save as preset</button>
     </div>
@@ -1264,14 +1273,16 @@
     sheetSaid("");
     state.sheet = s;
     $("sheet").hidden = false;
+    paintSheetWhere();
     loadPreview();
     s.onKey = (ev) => {
       if (ev.key === "Escape") { ev.preventDefault(); closeSheet(); }
     };
     /* Capture: a range input eats Escape on some engines before it bubbles. */
     document.addEventListener("keydown", s.onKey, true);
-    const first = host.querySelector("input");
-    (first || $("sheet-close")).focus();
+    /* Focus the dialog, not its first slider: a slider ring on open reads
+       as "this one is selected" when nothing has been touched. */
+    $("sheet").querySelector(".body").focus();
   }
 
   function closeSheet() {
@@ -1307,6 +1318,55 @@
       moved = true;
     });
     if (moved) schedulePreview();
+    paintSheetWhere();
+  }
+
+  function panelLabel(id) {
+    const p = state.registry.find((x) => x.id === id);
+    return p ? p.label : id;
+  }
+
+  /* Is the sheet's effect what the board reports it is on right now? */
+  function sheetIsCurrent() {
+    const s = state.sheet;
+    const st = s && state.status[s.panel];
+    const cur = st && st.current;
+    return !!(cur && cur.kind === "fx" && cur.name === s.fx);
+  }
+
+  function paintSheetWhere() {
+    const s = state.sheet;
+    if (!s) return;
+    const label = panelLabel(s.panel);
+    const btn = $("sheet-show");
+    if (sheetIsCurrent()) {
+      $("sheet-where").textContent = "showing on the " + label
+        + " \u2014 the sliders change it live.";
+      btn.textContent = "showing";
+      btn.disabled = true;
+    } else {
+      $("sheet-where").textContent = "not on the " + label
+        + " \u2014 this is the simulator; the sliders are kept for when it runs.";
+      btn.textContent = "show on the " + label;
+      btn.disabled = !!state.busy[s.panel];
+    }
+  }
+
+  /* The sheet's one way to touch the panel: an fx show carrying every
+     slider's value, so what lands is exactly what the preview showed. */
+  async function showFromSheet() {
+    const s = state.sheet;
+    if (!s || sheetIsCurrent()) return;
+    const knobs = {};
+    s.rows.forEach((row, key) => { knobs[key] = Number(row.input.value); });
+    $("sheet-show").disabled = true;
+    sheetSaid("sending " + s.fx + " \u2026");
+    await postShow(s.panel, { kind: "fx", name: s.fx, knobs: knobs }, s.fx);
+    if (state.sheet === s) {
+      const say = state.say[s.panel];
+      sheetSaid(say ? say.text : "", say && say.bad);
+      paintSheetWhere();
+    }
   }
 
   async function sendKnob(row) {
@@ -1472,6 +1532,7 @@
 
   $("sheet-close").addEventListener("click", closeSheet);
   $("sheet-back").addEventListener("click", closeSheet);
+  $("sheet-show").addEventListener("click", showFromSheet);
   $("sheet-reset").addEventListener("click", resetKnobs);
   $("sheet-saveas").addEventListener("click", openSaveAs);
   $("sheet-save-go").addEventListener("click", savePreset);

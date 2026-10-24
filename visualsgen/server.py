@@ -73,7 +73,6 @@ import io
 import json
 import os
 import re
-import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -273,10 +272,14 @@ class Previewer:
                 del self._cache[next(iter(self._cache))]
             return data
 
-    def render_pattern(self, name: str, panel: Panel, bake_lock: threading.Lock) -> bytes:
+    def render_pattern(self, name: str, panel: Panel, bake_lock: threading.Lock,
+                       scratch_dir: Path) -> bytes:
         """A short bake of a generator at the panel's geometry — the library
         thumbnail for `pattern` entries. Patterns are the server's own
-        renderers, so the preview is the real thing at 2 s / 12 fps."""
+        renderers, so the preview is the real thing at 2 s / 12 fps. The
+        scratch file goes under $DATA_DIR like bake()'s: the pod's root
+        filesystem is read-only, there is no /tmp (0.6.0 shipped blank
+        pattern tiles for exactly that)."""
         key = ("pattern", name, panel.id)
         with self._lock:
             hit = self._cache.get(key)
@@ -284,7 +287,8 @@ class Previewer:
             return hit
         with bake_lock:  # geometry is process-global; same lock as bake()
             geometry.configure_panel(panel.geometry)
-            path = Path(tempfile.gettempdir()) / f"preview-{panel.id}-{name}-{os.getpid()}.gif"
+            scratch_dir.mkdir(parents=True, exist_ok=True)
+            path = scratch_dir / f"preview-{panel.id}-{name}.scratch.gif"
             try:
                 gen.export_gif(str(path), name, "Hello" if name == "text" else "",
                                "plasma", 12.0, 2.0, colors=32)
@@ -589,6 +593,42 @@ class Catalog:
                 path.unlink(missing_ok=True)
             (root / "src" / f"{item_id}.py").unlink(missing_ok=True)
             self._save_user_registry()
+
+
+# The site icon: an 8x8 LED matrix, mostly off, a few cells lit the way the
+# aurora effect lights a panel — green low, teal above, one amber spark.
+# Drawn with PIL on request (sized by ?size=), so the UI ships no binary.
+ICON_CELLS = {  # (col, row) -> rgb; row 7 is the bottom
+    (1, 7): (40, 170, 70), (1, 6): (30, 120, 60), (1, 5): (20, 70, 45),
+    (2, 7): (60, 200, 90), (2, 6): (45, 165, 85), (2, 5): (30, 110, 70), (2, 4): (20, 70, 60),
+    (3, 7): (40, 170, 70), (3, 6): (25, 110, 60),
+    (5, 7): (50, 190, 120), (5, 6): (40, 160, 130), (5, 5): (30, 110, 110), (5, 4): (20, 70, 80),
+    (6, 7): (40, 160, 90), (6, 6): (28, 115, 75),
+    (4, 2): (235, 170, 60),
+}
+_icon_cache: dict[int, bytes] = {}
+
+
+def icon_png(size: int) -> bytes:
+    data = _icon_cache.get(size)
+    if data is not None:
+        return data
+    im = Image.new("RGB", (size, size), (12, 12, 13))
+    px = im.load()
+    cell = size / 8.0
+    gap = max(1, round(cell * 0.22))
+    for cy in range(8):
+        for cx in range(8):
+            rgb = ICON_CELLS.get((cx, cy), (26, 26, 28))
+            x0, y0 = round(cx * cell) + gap, round(cy * cell) + gap
+            x1, y1 = round((cx + 1) * cell) - gap, round((cy + 1) * cell) - gap
+            for y in range(y0, y1):
+                for x in range(x0, x1):
+                    px[x, y] = rgb
+    buf = io.BytesIO()
+    im.save(buf, "PNG", optimize=True)
+    data = _icon_cache[size] = buf.getvalue()
+    return data
 
 
 def black_gif(width: int, height: int) -> bytes:
@@ -1525,6 +1565,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/shows": self._shows_all,
                 "/presets": self._presets_list,
                 "/catalog": self._catalog,
+                "/icon.png": self._icon,
                 # The M4's deployed firmware predates panel-scoped paths and
                 # the board has no OTA path: same handlers, one hop earlier.
                 "/current.gif": lambda: self._get_gif(self._legacy_store()),
@@ -1875,7 +1916,8 @@ class Handler(BaseHTTPRequestHandler):
         if name not in PATTERNS:
             raise ApiError(404, f"no pattern {name!r}; have {', '.join(PATTERNS)}")
         panel = resolve_panel(self._query().get("panel", LEGACY_PANEL))
-        self._send_gif(self.previewer.render_pattern(name, panel, self.bakery.bake_lock))
+        self._send_gif(self.previewer.render_pattern(name, panel, self.bakery.bake_lock,
+                                                     self.bakery.dir))
 
     def _now_gif(self, store: Store):
         """What the panel is showing right now, as a GIF the UI can put in
@@ -1914,6 +1956,17 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(304, b"", "image/gif", headers)
             return
         self._respond(200, data, "image/gif", headers)
+
+    def _icon(self):
+        try:
+            size = int(self._query().get("size", "64"))
+        except ValueError:
+            raise ApiError(400, "size must be an integer")
+        if not 16 <= size <= 512:
+            raise ApiError(400, "size 16..512")
+        self._respond(200, icon_png(size), "image/png",
+                      (("Cache-Control", "max-age=86400"),))
+
 
     def _presets_list(self):
         self._json(200, {"presets": self.presets.list()})
