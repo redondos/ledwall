@@ -170,6 +170,7 @@ function, not a closure.
 | `boards/matrixportal-s3/settings.toml.example` | MatrixPortal **S3** | Template: WiFi keys, web API password, optional 64×64 server URL, optional `MATRIX_STREAM_PORT`, optional `WIFI_<n>_*` fallback networks (scan once, join the strongest known SSID; per-network server, none = server mode off — the home VIP does not exist elsewhere and the public name is behind Cloudflare Access, which boards cannot answer). |
 | `boards/matrixportal-s3/deploy.sh` | Mac | Flashes the pinned S3 UF2, deploys code/libs to a verified S3 volume over USB, **pushes** `code.py`/`fx/*.py` over WiFi with readback when the board is wall-powered, and restarts it over WiFi (delegating to `s3-console.py reset`, which verifies). Refuses any volume that is not a MatrixPortal S3. |
 | `ledwall/` | Mac + k8s | The Python package: `ledwall.gen` (pattern renderers, `VideoSource`, GIF baking — pure, no board), `ledwall.sink` (USB serial, the S3's TCP port, the OPC server), `ledwall.geometry` (panel profiles, the process-wide frame geometry) and `ledwall.cli` — the `ledwall` command: OPC/TCP server → RGB565 conversion/upscale → frame sink, plus two other frame sources: built-in test animations and `--video` (ffmpeg-decoded file/stream/page URL, see [Playing video](#playing-video)). The sink is USB serial by default or `--tcp HOST[:PORT]` for the S3's fast path. `pyproject.toml` pins the deps (pyserial, numpy, pillow); `uv run ledwall …`; `--video` also needs ffmpeg, and yt-dlp for page URLs. |
+| `ledwall/fxsim.py`, `tests/` | Mac | The effects simulator (ulab→numpy shim, virtual clock; see [Simulating off-board](#simulating-off-board)) and the test suite: `tests/test_fx.py` checks every `fx/*.py` against the module contract, `tests/test_visualsgen.py` runs `server.py` in-process against a fake board holding `/stream` — bakes at each geometry, 422 on the wrong one, `X-Slots` → `/status`, `/ctl` 409/202 and the `CTL` line on the wire, `NEW` on bake, `PING`, the ghost-hold reconnect. `uv run pytest`, ~2 s. |
 | `boards/matrixportal-s3/tcp-blast.py` | Mac | Drives the two probes above: `--runs 4` for the throughput sweep, `--semantics` for the socket questions. Diagnostics only; not in the frame path. |
 | `visualsgen/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery for **both** panels: imports `ledwall.gen`, bakes each target at its own geometry on `POST /pattern {targets}`, serves `GET /p/<panel>/current.gif` with a strong ETag and pushes `NEW` over a held `GET /p/<panel>/stream` the moment that panel's bake lands. 0.4.0: `POST /p/<panel>/ctl` relays the S3's control-port grammar down the same stream as `CTL` lines, and `/status` carries the board's reported carousel. See [Server (led-visualsgen)](#server-led-visualsgen). |
 | `visualsgen/ui.html` | k8s (`visuals/led-visualsgen`) | The web UI served at `GET /`: a card per panel with a pixel-scaled live preview, a Both/M4/S3 target selector, the bake form, an upload box and — once the board has reported — a row of buttons for its on-board effects and gifs. One self-contained file with no external asset — the pod's only egress is kube-dns, so anything remote would simply hang. |
@@ -986,6 +987,26 @@ Colourising and scaling happen in C (`display.refresh`, ~12 ms for a dirty
 `0` runs flat out. `SIZE` must divide 64. An effect that fails to import or
 raises mid-run is dropped from the lap like an undecodable gif, and the
 module is unloaded (`sys.modules` + `gc.collect()`) when the slot ends.
+
+### Simulating off-board
+
+`ledwall/fxsim.py` runs the same modules under CPython + numpy: `ulab.numpy`
+becomes a forwarding module (with ulab's `np.float` = float32 and friends),
+`displayio.Palette` a 256×3 array, and the module's `time` a virtual clock
+that advances 1/FPS per frame so a 10,000 fps simulation still animates at
+board speed and seeded runs reproduce exactly.
+
+```sh
+uv run python -m ledwall.fxsim                       # every effect: luminance, peak, motion
+uv run python -m ledwall.fxsim aurora --gif /tmp/a.gif --frames 300
+uv run pytest                                        # tests/test_fx.py: the contract above, per effect
+```
+
+This is how aurora v1's black panel was diagnosed (mean luminance 0.4/255 —
+a floor squared twice) and how a new effect should be tuned before it
+goes anywhere near the board. It proves imports, shapes, dtypes, palette
+ranges, darkness and motion; it cannot see the allocation rules or the
+frame time, which only the board measures (next table).
 
 ### What the board can afford (measured 2026-10-23)
 

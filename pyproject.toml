@@ -20,4 +20,8 @@ build-backend = "hatchling.build"
 packages = ["ledwall"]
 
 [dependency-groups]
-dev = ["pyflakes>=3.2"]
+dev = ["pyflakes>=3.2", "pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
