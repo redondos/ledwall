@@ -381,7 +381,7 @@
      what moves the highlight. Hidden until a board has reported. */
   .card .slots { margin: 0 0 12px; }
   .card .slots:empty { display: none; }
-  .slots .eyebrow {
+  .slots .eyebrow, .presets .eyebrow {
     display: block;
     font-size: 11px;
     letter-spacing: .1em;
@@ -389,13 +389,13 @@
     color: var(--ink-faint);
     margin: 0 0 6px;
   }
-  .slots .row {
+  .slots .row, .presets .row {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
     margin-bottom: 8px;
   }
-  .slots button {
+  .slots button, .presets button {
     font: 500 12px/1 var(--mono);
     color: var(--ink-dim);
     background: var(--bg-3);
@@ -405,15 +405,25 @@
     cursor: pointer;
     transition: border-color var(--ease), color var(--ease), opacity var(--ease);
   }
-  .slots button:hover { color: var(--ink); border-color: var(--ink-faint); }
+  .slots button:hover, .presets button:hover {
+    color: var(--ink);
+    border-color: var(--ink-faint);
+  }
   .slots button.now { color: var(--amber); border-color: var(--amber-dim); }
-  .slots button:disabled { opacity: .5; cursor: progress; }
-  .slots .said { margin: 0; font-size: 12px; color: var(--ink-faint); }
-  .slots .said.bad { color: var(--bad); }
+  .slots button:disabled, .presets button:disabled { opacity: .5; cursor: progress; }
+
+  /* One said line per card, under both rows: a slot click and a preset click
+     are the same verb (POST /show) and must not answer in two places. */
+  .card > .said { margin: 0 0 12px; font-size: 12px; color: var(--ink-faint); }
+  .card > .said:empty { display: none; }
+  /* A 202 is not a failure - the command went out, the board just has not
+     proved it yet - so it gets the accent, not the error colour. */
+  .card > .said.warn { color: var(--amber); }
+  .card > .said.bad { color: var(--bad); }
 
   /* A slot button and its knob opener travel together: wrapping them keeps
      the pair from being split across lines by the row's flex wrap. */
-  .slots .pair { display: inline-flex; gap: 3px; }
+  .slots .pair, .presets .pair { display: inline-flex; gap: 3px; }
   .slots button.tune {
     padding: 6px 7px;
     color: var(--ink-faint);
@@ -421,6 +431,21 @@
     letter-spacing: .08em;
   }
   .slots button.tune:hover { color: var(--amber); }
+
+  /* Saved show requests, same button vocabulary as the slots: a preset is
+     one more thing this panel can be put on. */
+  .card .presets { margin: 0 0 12px; }
+  .card .presets .head { display: flex; align-items: baseline; gap: 8px; }
+  .card .presets .head .eyebrow { flex: 1 1 auto; }
+  .presets button.manage {
+    padding: 4px 7px;
+    font-size: 11px;
+    letter-spacing: .08em;
+    color: var(--ink-faint);
+  }
+  .presets button.manage[aria-pressed="true"] { color: var(--amber); }
+  .presets button.kill { padding: 6px 8px; color: var(--bad); }
+  .presets .hint { margin: 0 0 8px; font-size: 11px; color: var(--ink-faint); }
 
   /* ------------------------------------------------------------ knob sheet */
   /* A bottom sheet, not a centred modal: this console is driven one-handed
@@ -515,6 +540,12 @@
   }
   .sheet .said { margin: 0; flex: 1 1 160px; font-size: 12px; color: var(--ink-faint); }
   .sheet .said.bad { color: var(--bad); }
+
+  /* The name field lives in the sheet, not in window.prompt(): prompt() is a
+     no-op in several WebViews this console is opened from. */
+  .sheet .saveas { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+  .sheet .saveas[hidden] { display: none; }
+  .sheet .saveas input { flex: 1 1 180px; width: auto; }
 
   /* ------------------------------------------------------------------ form */
   section.panelbox {
@@ -864,7 +895,14 @@
     <div id="knob-rows"></div>
     <div class="sfoot">
       <button id="knob-reset" class="ghost" type="button">Reset to defaults</button>
+      <button id="knob-save" class="ghost" type="button">Save as preset</button>
       <p class="said" id="knob-said" role="status" aria-live="polite"></p>
+    </div>
+    <div class="saveas" id="knob-saveas" hidden>
+      <input id="knob-name" type="text" maxlength="48" autocomplete="off"
+             spellcheck="false" aria-label="Preset name" placeholder="preset name">
+      <button id="knob-save-go" class="ghost" type="button">Save</button>
+      <button id="knob-save-cancel" class="ghost" type="button">Cancel</button>
     </div>
   </div>
 </div>
@@ -895,6 +933,17 @@
   const KNOB_DEBOUNCE_MS = 250;
   const PREVIEW_DEBOUNCE_MS = 400;
 
+  /* A preset click is armed before it deletes: a mis-tap on a 12px x in a
+     wrapped row is otherwise unrecoverable. */
+  const PRESET_ARM_MS = 4000;
+  /* The server waits this long for the board's own landing evidence; the
+     fetch has to outlive it, with room for the round trip. */
+  const SHOW_WAIT_S = 8;
+  const SHOW_TIMEOUT_MS = (SHOW_WAIT_S + 12) * 1000;
+  /* Server-side rule for GET/PUT /presets/<name>, applied here so a bad name
+     never costs a round trip. */
+  const PRESET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,47}$/;
+
   const state = {
     registry: [],      // normalised, in registry order
     byId: new Map(),   // id -> registry entry
@@ -905,6 +954,7 @@
     timer: 0,
     inflight: false,
     fx: {},            // name -> {size, fps, doc, knobs}; {} on an older server
+    presets: {},       // name -> {kind, name, knobs, panel?, saved_at}
     sheet: null,       // the open knob sheet, see openKnobs()
   };
 
@@ -1036,6 +1086,8 @@
         <dt>Etag</dt><dd class="v-etag">-</dd>
       </dl>
       <div class="slots"></div>
+      <div class="presets"></div>
+      <p class="said" role="status" aria-live="polite"></p>
       <p class="device cold"></p>
     </article>`;
 
@@ -1079,7 +1131,14 @@
         seconds: q(".v-seconds"), source: q(".v-source"),
         updated: q(".v-updated"), etag: q(".v-etag"), device: q(".device"),
         slots: q(".slots"), slotsKey: "", knobs: {},
+        presets: q(".presets"), said: q(".said"),
+        manage: false,     // the x buttons are revealed per card
+        armed: "",         // preset name one more click would delete
+        armedAt: 0,
       });
+      /* The row exists from the first paint: its hint is the answer when
+         there are no presets yet, and /shows may still be in flight. */
+      paintPresets(p);
     });
   }
 
@@ -1170,9 +1229,9 @@
         /* Names, not indices: a bake landing between the report and the click
            shifts every index after the server slot, and the board resolves a
            name against its live carousel. */
-        b.dataset.cmd = s.kind === "fx" || s.kind === "gif"
-          ? s.kind + " " + s.name : s.kind;
-        b.addEventListener("click", () => onSlot(p, c, b));
+        b.dataset.kind = s.kind;
+        b.dataset.name = s.name;
+        b.addEventListener("click", () => onSlot(p, c, s));
         /* Only effects the server reports knobs for get an opener: a slot the
            board carries but this server has no module for (or one with an
            empty KNOBS) has nothing to put on a slider. */
@@ -1196,32 +1255,189 @@
       c.slots.appendChild(eye);
       c.slots.appendChild(row);
     });
-    const said = document.createElement("p");
-    said.className = "said";
-    c.slots.appendChild(said);
   }
 
-  async function onSlot(p, c, b) {
-    const said = c.slots.querySelector(".said");
-    const buttons = c.slots.querySelectorAll("button");
+  function cardSaid(c, text, tone) {
+    c.said.className = tone ? "said " + tone : "said";
+    c.said.textContent = text;
+  }
+
+  /* Every button a click could race: both rows go dark for the one request,
+     because the board can only be landing one show at a time. */
+  function showButtons(c) {
+    return c.card.querySelectorAll(".slots button, .presets button");
+  }
+
+  /* The one path to the panel. POST /p/<id>/show answers 200 only when the
+     board itself proved the landing (a fresh X-Slots report, or the device's
+     fetch of a new etag), so this never claims success on a timer. */
+  async function postShow(p, c, body, label) {
+    const buttons = showButtons(c);
     buttons.forEach((x) => { x.disabled = true; });
-    said.className = "said";
-    said.textContent = "relaying " + b.dataset.cmd + " ...";
-    const r = await api("/p/" + encodeURIComponent(p.id) + "/ctl", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cmd: b.dataset.cmd }),
-    }, 10000);
-    if (r.ok) {
-      /* The board acts on the line within a frame, drops its stream and
-         reconnects with the new '*' in ~1-2 s; the next poll repaints. */
-      said.textContent = "sent; the board reconnects with its new state";
-      setTimeout(refreshStatus, 2500);
-    } else {
-      said.className = "said bad";
-      said.textContent = "HTTP " + r.status + ": " + (r.body.error || "failed");
+    cardSaid(c, "sending " + label + " ...");
+    let r = null;
+    try {
+      r = await api("/p/" + encodeURIComponent(p.id) + "/show", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.assign({ wait: SHOW_WAIT_S }, body)),
+      }, SHOW_TIMEOUT_MS);
+    } catch (_) {
+      r = null;
     }
     buttons.forEach((x) => { x.disabled = false; });
+    if (!r) {
+      cardSaid(c, "no reply from the server; " + label + " may still land", "bad");
+      return;
+    }
+    if (r.status === 200) {
+      const ev = r.body.evidence || {};
+      const waited = typeof ev.waited_s === "number" ? ev.waited_s.toFixed(1) : "?";
+      cardSaid(c, "landed: " + label + " (" + waited + " s)");
+    } else if (r.status === 202) {
+      /* Sent, just not witnessed yet: the amber tone says "in flight", not
+         "failed" - the board may well be a second behind. */
+      cardSaid(c, r.body.note || "sent; no landing evidence yet", "warn");
+    } else {
+      cardSaid(c, "HTTP " + r.status + ": " + (r.body.error || "failed"), "bad");
+      return;
+    }
+    /* The board reconnects with its new report right after acting; a 202 is
+       the case where that report is still owed. */
+    setTimeout(refreshStatus, 2500);
+  }
+
+  function onSlot(p, c, s) {
+    postShow(p, c, { kind: s.kind, name: s.name }, s.name);
+  }
+
+  /* --------------------------------------------------------------- presets */
+
+  /* Saved show requests live on the server, not in this page: the hermes
+     skill and curl write the same file. One fetch feeds every card. */
+  async function loadPresets() {
+    try {
+      const r = await api("/shows", null, STATUS_TIMEOUT_MS);
+      const presets = r.ok && r.body && r.body.presets;
+      state.presets = presets && typeof presets === "object" ? presets : {};
+    } catch (_) {
+      state.presets = {};
+    }
+    state.registry.forEach((p) => paintPresets(p));
+  }
+
+  /* "fx aurora - PEAK=205 SPEED=2": what the button is about to ask for,
+     spelled out, because the name alone is whatever the operator typed. */
+  function presetSummary(spec) {
+    const knobs = (spec && spec.knobs) || {};
+    const keys = Object.keys(knobs);
+    const head = String(spec.kind || "?") + " " + String(spec.name || "?");
+    return keys.length
+      ? head + " - " + keys.map((k) => k + "=" + knobs[k]).join(" ") : head;
+  }
+
+  function paintPresets(p) {
+    const c = state.cards.get(p.id);
+    if (!c) return;
+    c.presets.textContent = "";
+    const head = document.createElement("div");
+    head.className = "head";
+    const eye = document.createElement("span");
+    eye.className = "eyebrow";
+    eye.textContent = "Presets";
+    head.appendChild(eye);
+
+    /* A preset pinned to the other panel is not a choice here: applying one
+       is a 400 server-side, so it never gets a button to press. */
+    const names = Object.keys(state.presets).filter((n) => {
+      const pin = state.presets[n] && state.presets[n].panel;
+      return !pin || pin === p.id;
+    });
+
+    if (names.length) {
+      const manage = document.createElement("button");
+      manage.type = "button";
+      manage.className = "manage";
+      manage.textContent = "manage";
+      manage.setAttribute("aria-pressed", String(c.manage));
+      manage.title = "show a delete button beside each preset";
+      manage.addEventListener("click", () => {
+        c.manage = !c.manage;
+        c.armed = "";
+        paintPresets(p);
+      });
+      head.appendChild(manage);
+    }
+    c.presets.appendChild(head);
+
+    if (!names.length) {
+      const hint = document.createElement("p");
+      hint.className = "hint";
+      hint.textContent = "Save one from an effect's tune sheet.";
+      c.presets.appendChild(hint);
+      return;
+    }
+
+    const row = document.createElement("div");
+    row.className = "row";
+    names.forEach((name) => {
+      const spec = state.presets[name] || {};
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = name;
+      b.title = presetSummary(spec);
+      b.addEventListener("click", () => postShow(p, c, { preset: name }, name));
+      if (!c.manage) {
+        row.appendChild(b);
+        return;
+      }
+      const pair = document.createElement("span");
+      pair.className = "pair";
+      const kill = document.createElement("button");
+      kill.type = "button";
+      kill.className = "kill";
+      kill.textContent = "\u00d7";
+      kill.title = "delete the preset " + name;
+      kill.setAttribute("aria-label", "Delete preset " + name);
+      kill.addEventListener("click", () => onDeletePreset(p, c, name));
+      pair.appendChild(b);
+      pair.appendChild(kill);
+      row.appendChild(pair);
+    });
+    c.presets.appendChild(row);
+  }
+
+  /* Two clicks, no confirm() - it is another dialog WebViews may swallow, and
+     the said line is already where this card answers. */
+  async function onDeletePreset(p, c, name) {
+    if (c.armed !== name || Date.now() - c.armedAt > PRESET_ARM_MS) {
+      c.armed = name;
+      c.armedAt = Date.now();
+      cardSaid(c, "delete " + name + "? click again", "warn");
+      return;
+    }
+    c.armed = "";
+    const buttons = showButtons(c);
+    buttons.forEach((x) => { x.disabled = true; });
+    cardSaid(c, "deleting " + name + " ...");
+    let r = null;
+    try {
+      r = await api("/presets/" + encodeURIComponent(name), { method: "DELETE" },
+        10000);
+    } catch (_) {
+      r = null;
+    }
+    buttons.forEach((x) => { x.disabled = false; });
+    if (!r) {
+      cardSaid(c, "no reply from the server; " + name + " not deleted", "bad");
+      return;
+    }
+    if (!r.ok) {
+      cardSaid(c, "HTTP " + r.status + ": " + (r.body.error || "failed"), "bad");
+      return;
+    }
+    cardSaid(c, "deleted preset " + name);
+    await loadPresets();        // every card, not just this one
   }
 
   /* ----------------------------------------------------------------- knobs */
@@ -1383,6 +1599,8 @@
     setEmpty(pv, "Rendering", "Asking the simulator for " + name + ".");
     pv.dataset.state = "empty";
     $("knob-reset").disabled = false;
+    $("knob-save").disabled = false;
+    closeSaveAs();                     // a new effect, not the last name
     knobSaid("");
 
     state.sheet = sheet;
@@ -1410,6 +1628,7 @@
     document.removeEventListener("keydown", s.onKey, true);
     $("knob-sheet").hidden = true;
     $("knob-rows").textContent = "";
+    closeSaveAs();
     /* Drop the src so a reopen cannot flash the previous effect's loop, and
        so a still-downloading GIF stops costing the phone anything. */
     $("knob-img").removeAttribute("src");
@@ -1532,6 +1751,89 @@
     clearTimeout(s.previewTimer);
     s.previewTimer = 0;
     loadPreview();
+  }
+
+  /* ------------------------------------------------- save a tune as preset */
+
+  /* What is on the sliders right now, which is what the board is running:
+     every knob, because a preset omitting one would apply the module default
+     the day the sheet is reopened. */
+  function sheetKnobs(s) {
+    const knobs = {};
+    s.rows.forEach((row, key) => { knobs[key] = Number(row.input.value); });
+    return knobs;
+  }
+
+  /* Enough to tell two saves of the same effect apart without typing: the
+     first knob is the one the operator reached for first. */
+  function defaultPresetName(s) {
+    const first = s.rows.values().next().value;
+    const tail = first ? " " + first.key + "=" + knobText(first, first.input.value) : "";
+    return (s.fx + tail).slice(0, 48).trim();
+  }
+
+  function openSaveAs() {
+    const s = state.sheet;
+    if (!s) return;
+    const box = $("knob-saveas");
+    const field = $("knob-name");
+    box.hidden = false;
+    field.value = defaultPresetName(s);
+    field.setAttribute("aria-invalid", "false");
+    knobSaid("name it, then Save");
+    field.focus();
+    field.select();
+  }
+
+  function closeSaveAs() {
+    const box = $("knob-saveas");
+    if (box.hidden) return;
+    box.hidden = true;
+    $("knob-name").value = "";
+  }
+
+  async function savePreset() {
+    const s = state.sheet;
+    if (!s) return;
+    const field = $("knob-name");
+    const name = field.value.trim();
+    /* The server's own rule, checked here so a bad name costs no round trip
+       and the caret stays in the field. */
+    if (!PRESET_NAME_RE.test(name)) {
+      field.setAttribute("aria-invalid", "true");
+      field.focus();
+      knobSaid("1-48 characters: letters, digits, space, . _ -", true);
+      return;
+    }
+    field.setAttribute("aria-invalid", "false");
+    const go = $("knob-save-go");
+    go.disabled = true;
+    knobSaid("saving " + name + " ...");
+    let r = null;
+    try {
+      r = await api("/presets/" + encodeURIComponent(name), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        /* No panel pin: these values are an effect's tuning, and the same
+           effect runs on any board that carries it. */
+        body: JSON.stringify({ kind: "fx", name: s.fx, knobs: sheetKnobs(s) }),
+      }, 10000);
+    } catch (_) {
+      r = null;
+    }
+    go.disabled = false;
+    if (state.sheet !== s) return;     // closed mid-flight; nothing to say
+    if (!r) {
+      knobSaid("no reply from the server; " + name + " not saved", true);
+      return;
+    }
+    if (!r.ok) {
+      knobSaid("HTTP " + r.status + ": " + (r.body.error || "rejected"), true);
+      return;
+    }
+    closeSaveAs();
+    knobSaid("saved preset " + name);
+    loadPresets();                     // every card's row, behind the sheet
   }
 
   /* Every slider, not just the one that moved: the GIF is one render of the
@@ -2023,6 +2325,9 @@
       setTarget(state.target);
       $("boot").hidden = true;
       $("console").hidden = false;
+      /* After buildCards so each row has somewhere to land; not awaited with
+         /status, which is the thing the page is waiting on. */
+      loadPresets();
       await refreshStatus();
       return true;
     } catch (_) {
@@ -2045,6 +2350,20 @@
   $("knob-close").addEventListener("click", closeKnobs);
   $("knob-back").addEventListener("click", closeKnobs);
   $("knob-reset").addEventListener("click", resetKnobs);
+  $("knob-save").addEventListener("click", openSaveAs);
+  $("knob-save-go").addEventListener("click", savePreset);
+  $("knob-save-cancel").addEventListener("click", () => {
+    closeSaveAs();
+    knobSaid("");
+  });
+  /* Enter is how a name field is finished on a phone keyboard; the sheet's
+     Escape handler already closes the whole thing, so this only backs out
+     of the field. */
+  $("knob-name").addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter") return;
+    ev.preventDefault();
+    savePreset();
+  });
 
   /* A pointerup anywhere ends a drag: releasing outside the track is how a
      thumb leaves a 30px-tall control on a phone, and the slider would

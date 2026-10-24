@@ -1014,6 +1014,40 @@ values, panel-sized; the UI's "tune" button beside each effect opens a
 bottom sheet with one slider per knob, the preview above them, and
 "Reset to defaults".
 
+### Shows: one verb, with evidence
+
+Everything above — slots, effects, knobs, bakes — collapses into two calls
+for anyone driving the panels from outside (hermes, `ledp`, a shortcut on a
+phone): **`GET /p/<panel>/shows`** lists what that panel can show right
+now, **`POST /p/<panel>/show`** puts one of them up and waits for the board
+to prove it.
+
+```sh
+curl -s $S/p/s3/shows | jq '.shows[] | {kind, name, current}'
+curl -s -X POST $S/p/s3/show -d '{"kind":"fx","name":"aurora","knobs":{"PEAK":120,"SPEED":0.6}}'
+# 200 {"landed": true, "queued": ["set aurora PEAK 120","set aurora SPEED 0.6","fx aurora"],
+#      "evidence": {"waited_s": 1.8, "current": {"kind":"fx","name":"aurora",…}, …}}
+curl -s -X POST $S/p/m4/show -d '{"kind":"pattern","name":"text","knobs":{"text":"hi","bg":"sweep"}}'
+# 200 {"landed": true, "etag": "…", "evidence": {"fetched": {"etag": "…", "at": "…"}, …}}
+```
+
+The list is the board's own report (`X-Slots`) joined with what the server
+knows — `fx/`'s `KNOBS` schema and the current overrides for each effect,
+the baked loop's etag, every bake pattern with its parameters as knobs —
+so a panel that has never reported (the M4) lists just `server` and the
+patterns, which is exactly what it can be asked for.
+
+"Landed" is never a timer. For the slot kinds it is the board acting on the
+`CTL` line, dropping its stream and reconnecting with `*` on the requested
+slot; for a `pattern` it is the device's `200` on the new etag. Without
+that within `wait` seconds the answer is a `202` with a `note` — the
+command was sent, the proof hasn't arrived, poll `/status` (`current`,
+`fetched`). A `409` means no board holds the stream (off, on USB). Presets
+(`PUT /presets/<name>` with the same body) make "the calm one" a single
+`{"preset": "calm evening"}`; the knob sheet saves them, each card lists
+them. Step 6 adds the catalog's GIFs as a `catalog` kind, step 7 live
+streaming as `stream` — the verb stays the same.
+
 ### Module contract
 
 `fx/gray_scott.py` is the reference. `code.py`'s `open_fx` imports
@@ -1598,8 +1632,11 @@ uv run visualsgen/server.py --port 8080 --data-dir ./data
 | `POST` | `/p/<panel>/knob` | `{"fx":"aurora","knob":"PEAK","value":203}` or `{"fx":"aurora","reset":true}` (0.5.0). Validates against the effect's `KNOBS` (unknown fx/knob/non-number → `400`), clamps + snaps to the step + casts, relays `set FX KEY VALUE` / `unset FX` as a `CTL` line (`409` as `/ctl` when no stream is held), and updates `status.knobs` optimistically — the board applies without reconnecting. `202` carries the coerced value. See [Knobs](#knobs-tuning-a-running-effect). |
 | `GET` | `/fx` | `{"fx":{"aurora":{"size","fps","doc","knobs":{KEY:{type,default,min,max,step,scope,help}}}}}` — every `fx/*.py`'s declaration, knobs in slider order. Loaded at boot; an invalid `KNOBS` row refuses to start. |
 | `GET` | `/fx/<name>/preview.gif?KEY=VALUE…` | 48 frames at 12 fps of the effect rendered by `ledwall.fxsim` with those knob values (omitted = defaults), 64×64. ~150 ms uncached, small LRU keyed by the query; unknown knob `400`, unknown effect `404`. |
+| `GET` | `/shows`, `/p/<panel>/shows` | **The one list of what a panel can show** (0.5.0): `{"panel","shows":[{kind,name,current,…}],"presets":{…}}`. Entries come from the board's own `X-Slots` report — `black`, each `gif`, each `fx` (with `doc`, its `KNOBS` schema and the current `values`) — plus `server` (the baked loop: `etag`, `source`) and every bake `pattern` with its parameters as knobs (`text` has `text` (required) and `bg` (enum); all have `seconds`, `fps`, `colors`). A board that has never reported (the M4) lists only `server` and the patterns: those are the only kinds it can be asked for. `/shows` is the two-panel form plus the presets. |
+| `POST` | `/p/<panel>/show` | **One verb for "put this on the panel"** (0.5.0): `{"kind","name","knobs","wait"}` or `{"preset": NAME, "wait"}`. `fx` with `knobs` → `set` lines then `fx NAME` on the stream (sticky on the board); `gif`/`black`/`server` → that command; `pattern` → a bake with `knobs` as the pattern's parameters. Then it waits up to `wait` s (default 8, max 30, 0 = don't) for **landing evidence from the board itself**: for the slot kinds, a fresh `X-Slots` report (the board drops and reconnects after acting) with `*` on the requested slot; for `pattern`, the device's `200` on `current.gif` with the new etag (the request carrying `X-Flash-Free` — browsers don't count). **`200` = landed, with `evidence` `{waited_s, current, fetched, slots_reported_since}`; `202` = sent/baked but no evidence in time, with a `note` saying what to poll.** `400` names the fault (unknown kind, a gif the board didn't report, a bad knob, `text` without text); `409` as `/ctl` when the slot kinds find no stream. Nothing here is ever reported done on a timer. |
+| `GET`/`PUT`/`DELETE` | `/presets`, `/presets/<name>` | Named show requests in `$DATA_DIR/presets.json` (0.5.0). `PUT` body = a show spec without `wait` (validated like one; knobs coerced), optionally `"panel"` to pin it to one display — applying a pinned preset to the other panel is a `400`. Names: 1–48 chars of letters, digits, space, `.`, `_`, `-` (URL-encode the space). `POST /p/<panel>/show {"preset": NAME}` applies one; the response carries `preset` beside the usual `landed` evidence. |
 | `GET` | `/p/<panel>/current.gif` | The data plane: what that board fetches when its stream says `NEW`. Strong `ETag`, `304` on `If-None-Match`, `404` before that panel's first bake. |
-| `GET` | `/status` | `{"panels":{"m4":{…},"s3":{…}}}`. Each entry carries `etag, bytes, seconds, updated_at, source, width, height, geometry, cap_bytes, device, slots, slots_at, streams`; `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar; `device` is `{flash_free, last_seen}` from that board's `X-Flash-Free` header, or `null` if it has never checked in; `slots` is `[{kind, index, name, current}]` from its last `X-Slots` (null for the M4, which does not send one); `streams` is the number of `/stream` holds right now. |
+| `GET` | `/status` | `{"panels":{"m4":{…},"s3":{…}}}`. Each entry carries `etag, bytes, seconds, updated_at, source, width, height, geometry, cap_bytes, device, slots, slots_at, streams`; `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar; `device` is `{flash_free, last_seen}` from that board's `X-Flash-Free` header, or `null` if it has never checked in; `slots` is `[{kind, index, name, current}]` from its last `X-Slots` (null for the M4, which does not send one); `streams` is the number of `/stream` holds right now; `fetched` is `{etag, at}` of the device's last `200` on `current.gif` and `current` the slot its last report marked `*` — the two facts `/show` waits on. |
 | `GET` | `/p/<panel>/status` | Just that panel's entry. |
 | `GET` | `/healthz` | `ok`. Constant-time, never touches the disk or the bake lock, so it is safe as a liveness probe during a bake. |
 | `GET` | `/current.gif`, `/stream` | Permanent aliases for `m4`'s two device routes — the same bound handlers, not a second implementation. The M4 is on a wall with no OTA path and the firmware in the field predates panel-scoped paths; without these it would fall back to its flash playlist until someone walks over with a USB cable. |

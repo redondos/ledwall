@@ -432,6 +432,11 @@ class Store:
         # Knob overrides the board reports (X-Knobs) or we just relayed:
         # {fx name: {KEY: value}}; absent key = the module's default.
         self.knobs: dict[str, dict] = {}
+        # Landing evidence for show(): the device's last 200 on current.gif,
+        # and a counter bumped per X-Slots report (so a waiter can tell a
+        # fresh report from the one it started with).
+        self.fetched: dict | None = None
+        self.slots_seq = 0
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -493,6 +498,8 @@ class Store:
         out["slots_at"] = self.slots_at
         out["streams"] = self.streams
         out["knobs"] = self.knobs
+        out["fetched"] = self.fetched
+        out["current"] = self.current()
         return out
 
     # ---- writes ------------------------------------------------------------
@@ -554,6 +561,22 @@ class Store:
         with self.change:
             self.slots = slots or None
             self.slots_at = _now_iso()
+            self.slots_seq += 1
+            self.change.notify_all()  # a show() waiting for landing evidence
+
+    def note_fetch(self, etag: str):
+        """The device downloaded this snapshot (a 200 on its current.gif,
+        not a 304): the first half of a `pattern` show's landing evidence."""
+        with self.change:
+            self.fetched = {"etag": etag, "at": _now_iso()}
+            self.change.notify_all()
+
+    def current(self) -> dict | None:
+        """The slot the board says it is on, or None without a report."""
+        for s in self.slots or ():
+            if s["current"]:
+                return s
+        return None
 
     def note_knobs(self, header: str):
         """Parse the device's X-Knobs header: one `fx.KEY=value` word per
@@ -709,6 +732,86 @@ class Bakery:
             store.load()
 
 
+class Presets:
+    """Named show requests, one JSON file under $DATA_DIR. A preset is the
+    body of POST /p/<panel>/show minus `wait`, optionally pinned to a panel:
+    {"kind": "fx", "name": "aurora", "knobs": {"PEAK": 120}, "panel": "s3"}."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self.items: dict[str, dict] = {}
+
+    def load(self):
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text())
+        except ValueError:
+            log(f"[presets] {self.path} is not JSON; starting empty")
+            return
+        if isinstance(data, dict):
+            self.items = {k: v for k, v in data.items() if isinstance(v, dict)}
+            log(f"[presets] loaded {len(self.items)}: {', '.join(sorted(self.items))}")
+
+    def _save(self):
+        _write_atomic(self.path, json.dumps(self.items, indent=2, sort_keys=True)
+                      .encode() + b"\n")
+
+    def list(self) -> dict:
+        with self._lock:
+            return {k: dict(v) for k, v in sorted(self.items.items())}
+
+    def get(self, name: str) -> dict:
+        with self._lock:
+            item = self.items.get(name)
+        if item is None:
+            raise ApiError(404, f"no preset {name!r}; have "
+                                f"{', '.join(sorted(self.items)) or 'none'}")
+        return dict(item)
+
+    def put(self, name: str, spec: dict):
+        with self._lock:
+            spec = dict(spec)
+            spec["saved_at"] = _now_iso()
+            self.items[name] = spec
+            self._save()
+        return spec
+
+    def delete(self, name: str):
+        with self._lock:
+            if name not in self.items:
+                raise ApiError(404, f"no preset {name!r}")
+            del self.items[name]
+            self._save()
+
+
+PRESET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,47}")
+SHOW_WAIT_DEFAULT_S = 8.0
+SHOW_WAIT_MAX_S = 30.0
+
+
+def pattern_knob_schema(name: str) -> dict:
+    """The bake parameters as a knob schema, so a `pattern` show carries its
+    settings the way an `fx` show carries its KNOBS. Same bounds as
+    parse_pattern_request, which still does the validating."""
+    knobs = {}
+    if name == "text":
+        knobs["text"] = {"type": "str", "required": True, "max": MAX_TEXT_CHARS,
+                         "help": "the message; both panels are 64 px wide, long "
+                                 "strings scroll"}
+        knobs["bg"] = {"type": "enum", "default": "plasma", "options": list(BACKGROUNDS),
+                       "help": "what runs behind the text"}
+    knobs["seconds"] = {"type": "float", "default": None, "min": 0.2, "max": MAX_SECONDS,
+                        "help": "loop length; omit for one exact period (6 s for "
+                                "aperiodic patterns)"}
+    knobs["fps"] = {"type": "int", "default": DEFAULT_FPS, "min": 5, "max": 50,
+                    "help": "GIF frame rate; 10, 20, 25 and 50 are exact"}
+    knobs["colors"] = {"type": "int", "default": DEFAULT_COLORS, "min": 2, "max": 256,
+                       "help": "palette size; fewer colours, smaller GIF"}
+    return knobs
+
+
 def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
     """Validate a pattern payload into gen.export_gif arguments.
 
@@ -776,6 +879,153 @@ def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
     return params, raw.get("targets")
 
 
+SHOW_KINDS = ("black", "server", "gif", "fx", "pattern")
+
+
+def shows_for(store: Store, fx_catalog: dict) -> list[dict]:
+    """Everything this panel can be asked to show, one entry per (kind, name):
+    the slots the board reported (black, its gifs, its effects — enriched
+    with the KNOBS schema and the current overrides when fx/ knows the
+    name), the server loop, and every bake pattern with its parameters as
+    knobs. A board that has not reported (the M4 never does) lists only the
+    last two: those are the only kinds it can be asked for."""
+    cur = store.current()
+    out = []
+
+    def entry(kind, name, **extra):
+        e = {"kind": kind, "name": name,
+             "current": bool(cur and cur["kind"] == kind and cur["name"] == name)}
+        e.update(extra)
+        return e
+
+    for s in store.slots or ():
+        if s["kind"] in ("black", "gif"):
+            out.append(entry(s["kind"], s["name"]))
+        elif s["kind"] == "fx":
+            info = fx_catalog.get(s["name"])
+            if info:
+                out.append(entry("fx", s["name"], doc=info["doc"], knobs=info["knobs"],
+                                 values=store.knobs.get(s["name"], {})))
+            else:
+                out.append(entry("fx", s["name"], doc="", knobs={}, values={}))
+    snap = store.snapshot
+    out.append(entry("server", "server", etag=snap.etag if snap else None,
+                     source=snap.source if snap else None))
+    for name in PATTERNS:
+        out.append(entry("pattern", name, knobs=pattern_knob_schema(name)))
+    return out
+
+
+def validate_show_spec(spec, fx_catalog: dict) -> dict:
+    """Shape-check a show request / preset body without touching a board:
+    kind, name, knobs (coerced for fx; parsed for pattern), optional panel.
+    Returns the normalized spec; raises ApiError 400."""
+    if not isinstance(spec, dict):
+        raise ApiError(400, 'body wants {"kind": ..., "name": ..., "knobs": {...}}')
+    kind = spec.get("kind")
+    if kind not in SHOW_KINDS:
+        raise ApiError(400, f"kind must be one of {', '.join(SHOW_KINDS)}")
+    name = kind if kind in ("black", "server") else spec.get("name")
+    if not isinstance(name, str) or not name or len(name) > 64 \
+            or not all(32 < ord(c) < 127 for c in name):
+        raise ApiError(400, f"{kind} wants a name (printable, no spaces)")
+    knobs = spec.get("knobs") or {}
+    if not isinstance(knobs, dict):
+        raise ApiError(400, "knobs must be an object")
+    out = {"kind": kind, "name": name, "knobs": {}}
+    if kind == "pattern":
+        if name not in PATTERNS:
+            raise ApiError(400, f"pattern must be one of {', '.join(PATTERNS)}")
+        body = dict(knobs)
+        body["test"] = name
+        params, _ = parse_pattern_request(json.dumps(body).encode(), scoped=True)
+        out["knobs"] = {k: v for k, v in params.items() if k != "test"}
+    elif kind == "fx":
+        schema = fx_catalog.get(name, {}).get("knobs", {})
+        for key, value in knobs.items():
+            if key not in schema:
+                raise ApiError(400, f"{name} has no knob {key!r}; it has "
+                                    f"{', '.join(schema) or 'none'}")
+            if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                raise ApiError(400, f"{key}: value must be a number")
+            try:
+                out["knobs"][key] = fxsim.knob_coerce(schema[key], value)
+            except ValueError as exc:
+                raise ApiError(400, f"{key}: {exc}") from exc
+    elif knobs:
+        raise ApiError(400, f"{kind} takes no knobs")
+    panel = spec.get("panel")
+    if panel is not None:
+        out["panel"] = resolve_panel(str(panel)).id
+    return out
+
+
+def run_show(store: Store, spec: dict, wait_s: float) -> tuple[int, dict]:
+    """Put one thing on the panel and wait up to wait_s for evidence that it
+    landed. `spec` comes from validate_show_spec.
+
+    Evidence is what the board itself does afterwards, never a timer:
+    - black/server/gif/fx: the board acts on the CTL line, drops its stream
+      and reconnects with a fresh X-Slots — a report newer than the one we
+      started with, with `*` on the requested slot.
+    - pattern: the board fetched the new etag (a 200 on its current.gif);
+      whether it then jumped to the server slot is reported too when a later
+      X-Slots says so, but is not required — the M4 never reports slots.
+    200 when landed, 202 when queued/baked without evidence in time: the
+    caller then polls GET /p/<panel>/status (`current`, `fetched`)."""
+    kind, name, knobs = spec["kind"], spec["name"], spec["knobs"]
+    t0 = time.monotonic()
+    result = {"panel": store.panel.id, "kind": kind, "name": name, "knobs": knobs}
+    with store.change:
+        seq0 = store.slots_seq
+    if kind == "pattern":
+        params = dict(knobs)
+        params["test"] = name
+        snap = store.bake(params)
+        result.update({"etag": snap.etag, "bytes": len(snap.data), "seconds": snap.seconds})
+
+        def landed():
+            return bool(store.fetched and store.fetched["etag"] == snap.etag)
+    else:
+        reported = {(s["kind"], s["name"]) for s in store.slots or ()}
+        if kind in ("gif", "fx") and store.slots is not None and (kind, name) not in reported:
+            raise ApiError(400, f"{store.panel.id} reports no {kind} named {name!r}; "
+                                f"GET /p/{store.panel.id}/shows lists what it has")
+        lines = [f"set {name} {k} {fmt_knob(v)}" for k, v in knobs.items()]
+        lines.append(f"{kind} {name}" if kind in ("gif", "fx") else kind)
+        with store.change:
+            if store.streams == 0:
+                raise ApiError(409, f"{store.panel.id} holds no /stream right now "
+                                    f"(off, on USB, or reconnecting); nothing to "
+                                    f"relay the command to")
+            store.ctl_queue.extend(lines)
+            if knobs:
+                store.knobs.setdefault(name, {}).update(knobs)
+            store.change.notify_all()
+        result["queued"] = lines
+
+        def landed():
+            cur = store.current()
+            return store.slots_seq > seq0 and bool(cur) \
+                and cur["kind"] == kind and cur["name"] == name
+
+    with store.change:
+        store.change.wait_for(landed, timeout=max(0.0, wait_s))
+        ok = landed()
+        result["landed"] = ok
+        result["evidence"] = {
+            "waited_s": round(time.monotonic() - t0, 2),
+            "fetched": store.fetched,
+            "current": store.current(),
+            "slots_reported_since": store.slots_seq > seq0,
+        }
+    if not ok:
+        result["note"] = (f"no landing evidence within {wait_s:g} s; the board may "
+                          f"still be fetching or reconnecting — poll "
+                          f"GET /p/{store.panel.id}/status (current, fetched)")
+    return (200 if ok else 202), result
+
+
 def etag_matches(header: str | None, etag: str) -> bool:
     """RFC 9110 If-None-Match: `*`, or any (weak-prefixed) tag in the list."""
     if not header:
@@ -802,6 +1052,7 @@ class Handler(BaseHTTPRequestHandler):
     ui_etag: str
     fx: dict            # fxsim.fx_catalog(): what GET /fx serves
     previewer: Previewer
+    presets: Presets
 
     # ---- plumbing ----------------------------------------------------------
 
@@ -870,6 +1121,9 @@ class Handler(BaseHTTPRequestHandler):
                     and self.command == "GET":
                 self._fx_preview(unquote(parts[1]))
                 return
+            if len(parts) == 2 and parts[0] == "presets":
+                self._preset(unquote(parts[1]))
+                return
             self._json(404, {"error": f"no route for {self.command} {path}"})
         except ApiError as exc:
             self._error(exc)
@@ -887,6 +1141,8 @@ class Handler(BaseHTTPRequestHandler):
                 "/panels": self._panels,
                 "/status": self._status_all,
                 "/fx": self._fx,
+                "/shows": self._shows_all,
+                "/presets": self._presets_list,
                 # The M4's deployed firmware predates panel-scoped paths and
                 # the board has no OTA path: same handlers, one hop earlier.
                 "/current.gif": lambda: self._get_gif(self._legacy_store()),
@@ -896,6 +1152,7 @@ class Handler(BaseHTTPRequestHandler):
                 "current.gif": self._get_gif,
                 "stream": self._stream,
                 "status": self._status_one,
+                "shows": self._shows_one,
             },
         )
 
@@ -903,10 +1160,14 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch({"/pattern": self._post_pattern},
                        {"pattern": self._post_pattern_scoped,
                         "ctl": self._post_ctl,
-                        "knob": self._post_knob})
+                        "knob": self._post_knob,
+                        "show": self._post_show})
 
     def do_PUT(self):
         self._dispatch({}, {"current.gif": self._put_gif})
+
+    def do_DELETE(self):
+        self._dispatch({}, {})
 
     def _legacy_store(self) -> Store:
         return self.bakery.stores[LEGACY_PANEL]
@@ -1121,6 +1382,63 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, f"value: {exc}") from exc
         self._json(202, store.set_knob(name, key, value))
 
+    def _shows_all(self):
+        self._json(200, {"panels": {p.id: shows_for(self.bakery.stores[p.id], self.fx)
+                                    for p in PANELS},
+                         "presets": self.presets.list()})
+
+    def _shows_one(self, store: Store):
+        self._json(200, {"panel": store.panel.id, "shows": shows_for(store, self.fx),
+                         "presets": self.presets.list()})
+
+    def _post_show(self, store: Store):
+        """One verb for "put this on the panel": {"kind","name","knobs","wait"}
+        or {"preset": NAME, "wait"}. See run_show for what 200 vs 202 mean."""
+        try:
+            body = json.loads(self._read_body(MAX_JSON_BYTES))
+        except ValueError as exc:
+            raise ApiError(400, "body is not JSON") from exc
+        if not isinstance(body, dict):
+            raise ApiError(400, 'body wants {"kind": ..., "name": ...} or {"preset": ...}')
+        wait = body.get("wait", SHOW_WAIT_DEFAULT_S)
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)) \
+                or not 0 <= wait <= SHOW_WAIT_MAX_S:
+            raise ApiError(400, f"wait must be a number of seconds, 0..{SHOW_WAIT_MAX_S:g}")
+        if "preset" in body:
+            spec = self.presets.get(str(body["preset"]))
+            if spec.get("panel") not in (None, store.panel.id):
+                raise ApiError(400, f"preset {body['preset']!r} is pinned to "
+                                    f"{spec['panel']}, not {store.panel.id}")
+            spec = validate_show_spec(spec, self.fx)  # re-check: fx/ may have changed
+        else:
+            spec = validate_show_spec(body, self.fx)
+        status, result = run_show(store, spec, float(wait))
+        if "preset" in body:
+            result["preset"] = body["preset"]
+        self._json(status, result)
+
+    def _presets_list(self):
+        self._json(200, {"presets": self.presets.list()})
+
+    def _preset(self, name: str):
+        if not PRESET_NAME.fullmatch(name):
+            raise ApiError(400, "preset names are 1-48 chars of letters, digits, "
+                                "space, dot, underscore or dash")
+        if self.command == "GET":
+            self._json(200, {"name": name, "preset": self.presets.get(name)})
+        elif self.command == "PUT":
+            try:
+                body = json.loads(self._read_body(MAX_JSON_BYTES))
+            except ValueError as exc:
+                raise ApiError(400, "body is not JSON") from exc
+            spec = validate_show_spec(body, self.fx)
+            self._json(200, {"name": name, "preset": self.presets.put(name, spec)})
+        elif self.command == "DELETE":
+            self.presets.delete(name)
+            self._json(200, {"name": name, "deleted": True})
+        else:
+            raise ApiError(405, "presets take GET, PUT, DELETE")
+
     def _get_gif(self, store: Store):
         self._note_flash_header(store)
         snap = store.snapshot
@@ -1134,6 +1452,10 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(304, b"", "image/gif", headers)
             return
         self._respond(200, snap.data, "image/gif", headers)
+        # A 200 here is the device taking the new loop (browsers hit the
+        # cache-busted URL too, but only the device sends X-Flash-Free).
+        if self.headers.get("X-Flash-Free") is not None:
+            store.note_fetch(snap.etag)
 
     def _post_pattern(self):
         """Multi-target bake. One render per panel, sequentially, one lock."""
@@ -1231,6 +1553,8 @@ def main():
     Handler.ui_etag = _etag(ui_body)
     Handler.fx = fx_catalog
     Handler.previewer = Previewer(fx_catalog)
+    Handler.presets = Presets(data_dir / "presets.json")
+    Handler.presets.load()
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     log("[serve] led-visualsgen on http://%s:%d (data %s, ui %d bytes)"

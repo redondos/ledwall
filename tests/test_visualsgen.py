@@ -46,12 +46,15 @@ def server(tmp_path_factory):
     srv.Handler.ui_etag = srv._etag(srv.Handler.ui_body)
     srv.Handler.fx = srv.fxsim.fx_catalog()
     srv.Handler.previewer = srv.Previewer(srv.Handler.fx)
+    srv.Handler.presets = srv.Presets(data / "presets.json")
+    srv.Handler.presets.load()
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
     httpd.daemon_threads = True
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     base = "http://127.0.0.1:%d" % httpd.server_address[1]
     yield type("S", (), {"mod": srv, "base": base, "port": httpd.server_address[1],
+                         "presets_path": data / "presets.json",
                          "bakery": bakery})
     httpd.shutdown()
     httpd.server_close()
@@ -370,3 +373,187 @@ def test_board_without_x_knobs_leaves_the_mirror_alone(server):
         assert st()["knobs"] == {"ripples": {"RAIN": 2}}
     finally:
         board.close()
+
+
+# ---- /shows, /show with landing evidence, presets -----------------------------
+
+def slots_with_current(kind, name):
+    words = []
+    for w in SLOTS.split():
+        w = w.lstrip("*")
+        k, _, n = w.split(":")
+        words.append(("*" if (k, n) == (kind, name) else "") + w)
+    return " ".join(words)
+
+
+def test_shows_lists_board_slots_server_and_patterns(server):
+    # no report yet on m4: only what it can be asked for
+    status, _, body = jcall(server, "GET", "/p/m4/shows")
+    assert status == 200
+    kinds = [(s["kind"], s["name"]) for s in body["shows"]]
+    assert kinds[0] == ("server", "server")
+    assert set(k for k, _ in kinds) == {"server", "pattern"}
+    text = next(s for s in body["shows"] if s["name"] == "text")
+    assert text["knobs"]["text"]["required"] and "bg" in text["knobs"]
+    assert set(next(s for s in body["shows"] if s["name"] == "fire")["knobs"]) \
+        == {"seconds", "fps", "colors"}
+
+    etag = current_etag(server)
+    board = FakeBoard(server, etag=etag, knobs="aurora.PEAK=205")
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 1)
+        body = jcall(server, "GET", "/p/s3/shows")[2]
+        byname = {(s["kind"], s["name"]): s for s in body["shows"]}
+        assert ("black", "black") in byname and ("gif", "rain") in byname
+        aurora = byname[("fx", "aurora")]
+        assert aurora["knobs"]["PEAK"]["scope"] == "palette"
+        assert aurora["values"] == {"PEAK": 205}
+        assert byname[("black", "black")]["current"] is True
+        assert byname[("server", "server")]["etag"] == etag
+        allp = jcall(server, "GET", "/shows")[2]
+        assert set(allp["panels"]) == {"m4", "s3"} and "presets" in allp
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+
+
+def test_show_fx_with_knobs_lands_when_the_board_reports_back(server):
+    """The fake board plays its part: reads the CTL lines, 'acts' by
+    reconnecting with `*` on the requested slot. 200 + landed only then."""
+    etag = current_etag(server)
+    board = FakeBoard(server, etag=etag, knobs="")
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 1)
+    out = {}
+
+    def board_acts():
+        lines = [board.line() for _ in range(3)]
+        out["lines"] = lines
+        board.close()
+        time.sleep(0.3)
+        out["second"] = FakeBoard(server, etag=etag, slots=slots_with_current("fx", "gray_scott"),
+                                  knobs="gray_scott.STEPS=2 gray_scott.PEAK=120")
+    t = threading.Thread(target=board_acts)
+    t.start()
+    status, _, body = jcall(server, "POST", "/p/s3/show",
+                            {"kind": "fx", "name": "gray_scott",
+                             "knobs": {"STEPS": 2, "PEAK": 118}, "wait": 10})
+    t.join()
+    try:
+        assert status == 200, body
+        assert body["landed"] is True
+        assert body["queued"] == ["set gray_scott STEPS 2", "set gray_scott PEAK 120",
+                                  "fx gray_scott"]
+        assert out["lines"] == ["CTL " + q for q in body["queued"]]
+        assert body["evidence"]["current"]["name"] == "gray_scott"
+        assert body["evidence"]["slots_reported_since"] is True
+        assert body["knobs"] == {"STEPS": 2, "PEAK": 120}
+        st = jcall(server, "GET", "/p/s3/status")[2]
+        assert st["current"]["name"] == "gray_scott"
+        assert st["knobs"]["gray_scott"] == {"STEPS": 2, "PEAK": 120}
+    finally:
+        out["second"].close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+
+
+def test_show_without_evidence_is_202_not_a_lie(server):
+    etag = current_etag(server)
+    board = FakeBoard(server, etag=etag)  # reads the line, never reconnects
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 1)
+        t0 = time.monotonic()
+        status, _, body = jcall(server, "POST", "/p/s3/show",
+                                {"kind": "gif", "name": "rain", "wait": 0.5})
+        assert status == 202 and body["landed"] is False and "note" in body
+        assert 0.4 <= time.monotonic() - t0 < 3
+        assert board.line() == "CTL gif rain"
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+
+
+def test_show_validation(server):
+    etag = current_etag(server)
+    board = FakeBoard(server, etag=etag)
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 1)
+        for bad in ({"kind": "disco", "name": "x"},
+                    {"kind": "gif", "name": "nope"},            # board reports no such gif
+                    {"kind": "fx", "name": "aurora", "knobs": {"NOPE": 1}},
+                    {"kind": "black", "knobs": {"PEAK": 1}},    # black takes no knobs
+                    {"kind": "pattern", "name": "text"},        # text needs text
+                    {"kind": "pattern", "name": "fire", "knobs": {"fps": 999}},
+                    {"kind": "gif", "name": "rain", "wait": 99},
+                    {"preset": "does-not-exist"}):
+            status, _, body = jcall(server, "POST", "/p/s3/show", bad)
+            assert status in (400, 404), (bad, body)
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+    status, _, body = jcall(server, "POST", "/p/s3/show", {"kind": "black", "wait": 0})
+    assert status == 409, body
+
+
+def test_show_pattern_lands_on_the_device_fetch(server):
+    """A pattern show bakes, then counts as landed when the *device* (the
+    request carrying X-Flash-Free) downloads the new etag — the M4 path,
+    which never reports slots."""
+    def device_fetches():
+        time.sleep(0.4)
+        st = jcall(server, "GET", "/p/m4/status")[2]
+        call(server, "GET", "/p/m4/current.gif", headers={"X-Flash-Free": "500000"})
+        return st
+    t = threading.Thread(target=device_fetches)
+    t.start()
+    status, _, body = jcall(server, "POST", "/p/m4/show",
+                            {"kind": "pattern", "name": "text",
+                             "knobs": {"text": "hi", "bg": "sweep", "seconds": 1}, "wait": 10})
+    t.join()
+    assert status == 200, body
+    assert body["landed"] is True and body["etag"] and body["bytes"] > 0
+    assert body["evidence"]["fetched"]["etag"] == body["etag"]
+    assert body["knobs"]["text"] == "hi" and body["knobs"]["bg"] == "sweep"
+    assert body["evidence"]["slots_reported_since"] is False  # the M4 never does
+    # a browser's fetch (no X-Flash-Free) is not evidence
+    st = jcall(server, "GET", "/p/m4/status")[2]
+    assert st["fetched"]["etag"] == body["etag"] and st["current"] is None
+
+
+def test_presets_roundtrip_and_apply(server):
+    spec = {"kind": "fx", "name": "aurora", "knobs": {"PEAK": 203, "SPEED": "2.0"}}
+    status, _, body = jcall(server, "PUT", "/presets/calm%20evening", spec)
+    assert status == 200 and body["preset"]["knobs"] == {"PEAK": 205, "SPEED": 2.0}
+    assert "saved_at" in body["preset"]
+    assert jcall(server, "PUT", "/presets/bad", {"kind": "fx", "name": "aurora",
+                                                 "knobs": {"X": 1}})[0] == 400
+    assert jcall(server, "PUT", "/presets/" + "x" * 60, spec)[0] == 400
+    assert jcall(server, "PUT", "/presets/m4only",
+                 {"kind": "pattern", "name": "sweep", "panel": "big"})[0] == 200
+    listing = jcall(server, "GET", "/presets")[2]["presets"]
+    assert set(listing) == {"calm evening", "m4only"}
+    assert listing["m4only"]["panel"] == "m4"
+    # persisted: a fresh Presets on the same file sees them
+    p2 = server.mod.Presets(server.presets_path)
+    p2.load()
+    assert set(p2.list()) == {"calm evening", "m4only"}
+
+    # pinned preset refuses the other panel; applying needs a stream like any show
+    status, _, body = jcall(server, "POST", "/p/s3/show", {"preset": "m4only", "wait": 0})
+    assert status == 400 and "pinned" in body["error"]
+    status, _, body = jcall(server, "POST", "/p/s3/show", {"preset": "calm evening", "wait": 0})
+    assert status == 409
+
+    etag = current_etag(server)
+    board = FakeBoard(server, etag=etag)
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 1)
+        status, _, body = jcall(server, "POST", "/p/s3/show", {"preset": "calm evening", "wait": 0})
+        assert status == 202 and body["preset"] == "calm evening"
+        assert body["queued"] == ["set aurora PEAK 205", "set aurora SPEED 2.0", "fx aurora"]
+        assert [board.line() for _ in range(3)] == ["CTL " + q for q in body["queued"]]
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+
+    assert jcall(server, "DELETE", "/presets/m4only")[0] == 200
+    assert jcall(server, "DELETE", "/presets/m4only")[0] == 404
+    assert jcall(server, "GET", "/presets/calm%20evening")[2]["preset"]["kind"] == "fx"
