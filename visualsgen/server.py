@@ -1965,6 +1965,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 2 and parts[0] == "catalog":
                 self._catalog_item(unquote(parts[1]))
                 return
+            if len(parts) == 2 and parts[0] == "docs" and self.command == "GET":
+                self._docs(unquote(parts[1]))
+                return
             if len(parts) == 2 and parts[0] == "live":
                 self._live_item(unquote(parts[1]))
                 return
@@ -1997,6 +2000,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/presets": self._presets_list,
                 "/catalog": self._catalog,
                 "/live": self._live_list,
+                "/docs": self._docs_index,
                 "/icon.png": self._icon,
                 # The M4's deployed firmware predates panel-scoped paths and
                 # the board has no OTA path: same handlers, one hop earlier.
@@ -2424,6 +2428,29 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "size 16..512")
         self._respond(200, icon_png(size), "image/png",
                       (("Cache-Control", "max-age=86400"),))
+
+
+    # The authoring contracts, served from the image so anything in the
+    # cluster can read them: the repo is private and on a laptop, and an
+    # agent that cannot read the rules writes something that cannot run.
+    DOCS = {
+        "live": (live.SEED_LIVE_DIR / "README.md",
+                 "writing a live script: what the server runs and streams (your path)"),
+        "fx": (Path(__file__).resolve().parent.parent / "fx" / "README.md",
+               "writing an on-board effect: the board's own contract and budget"),
+    }
+
+    def _docs_index(self):
+        self._json(200, {"docs": [{"name": n, "about": about,
+                                   "url": f"/docs/{n}", "bytes": p.stat().st_size}
+                                  for n, (p, about) in self.DOCS.items() if p.exists()]})
+
+    def _docs(self, name: str):
+        entry = self.DOCS.get(name)
+        if entry is None or not entry[0].exists():
+            raise ApiError(404, f"no doc {name!r}; GET /docs lists them")
+        self._respond(200, entry[0].read_bytes(), "text/markdown; charset=utf-8",
+                      (("Cache-Control", "max-age=300"),))
 
 
     def _live_list(self):

@@ -1007,3 +1007,15 @@ def test_live_script_that_hangs_is_killed(server, frame_port, monkeypatch):
     assert jcall(server, "GET", "/p/s3/status")[2]["now"]["kind"] != "live"
     jcall(server, "POST", "/p/s3/show", {"kind": "stream", "name": "stop"})
     assert jcall(server, "DELETE", "/live/hang")[0] == 200
+
+
+def test_docs_are_served_from_the_image(server):
+    status, _, body = jcall(server, "GET", "/docs")
+    assert status == 200
+    names = {d["name"]: d for d in body["docs"]}
+    assert {"fx", "live"} <= set(names) and names["live"]["bytes"] > 1000
+    status, hdrs, text = call(server, "GET", "/docs/live")
+    assert status == 200 and hdrs["Content-Type"].startswith("text/markdown")
+    assert b"def start(geo)" in text and b"KNOBS" in text
+    assert b"Allocation rules" in call(server, "GET", "/docs/fx")[2]
+    assert jcall(server, "GET", "/docs/nope")[0] == 404
