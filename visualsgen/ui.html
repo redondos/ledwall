@@ -28,10 +28,15 @@
     GET  /fx/<n>/preview.gif?K=V      simulator render, thumbnail and sheet
     GET  /pattern/<n>/preview.gif     2 s bake of a generator at that geometry
     POST /p/<panel>/show              the one verb for "put this on"
-    POST /p/<panel>/knob              live tuning of a running effect
+    POST /p/<panel>/knob              live tuning: a running effect, or the
+                                      running stream/live script, in place
     PUT  /catalog/<id>.gif            add a GIF to the library (both panels)
     PUT/DELETE /catalog/<id>          its name, tags; remove a user entry
     GET/PUT/DELETE /presets[/<name>]  saved show requests
+    GET  /live                        live scripts: id, doc, knobs, fps
+    PUT  /live/<id>.py                add one (422 carries the traceback)
+    DELETE /live/<id>                 remove a user script
+    GET  /live/<id>/preview.gif?panel=  a few seconds of it, as a thumbnail
 
   Deliberately NOT used: GET /p/<panel>/stream. That is the device push
   channel and the server holds it open in a handler thread; a browser tab left
@@ -225,6 +230,23 @@
   }
   .textrow input:focus-visible { border-color: var(--sel); outline: none; }
 
+  /* A live script's traceback: the author's own error, verbatim, and the
+     one monospace block on this page. It scrolls rather than growing. */
+  .trace {
+    margin: 6px 0 0;
+    font: 400 11px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--mut);
+    white-space: pre;
+    overflow: auto;
+    max-height: 150px;
+    border-left: 1px solid var(--line);
+    padding: 4px 0 4px 8px;
+  }
+  .trace:empty { display: none; }
+  /* Inside the upload row (a flex line), the traceback takes a line of its
+     own under the controls. */
+  .upload .trace { flex: 1 1 100%; }
+
   .note { font-size: 13px; color: var(--mut); margin: 12px 0 0; }
 
   .upload {
@@ -278,6 +300,16 @@
     width: 100%; margin: 6px 0 0; accent-color: var(--ink);
     /* 44px of touch target without 44px of drawn control. */
     height: 28px;
+  }
+  /* A str knob is a field and an enum knob a select: the same row, the same
+     label and hint, a control that fits the type. */
+  .knob input[type="text"], .knob select {
+    width: 100%; margin: 6px 0 0;
+    background: none; border: 1px solid var(--line); border-radius: 2px;
+    padding: 6px; font-size: 15px;
+  }
+  .knob input[type="text"]:focus-visible, .knob select:focus-visible {
+    border-color: var(--sel); outline: none;
   }
 
   .sfoot { display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
@@ -360,6 +392,16 @@
   /* The server's own rule for preset names, applied here so a bad one never
      costs a round trip. */
   const PRESET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,47}$/;
+  /* The server's rule for a live script id, applied here so a bad one never
+     costs an upload. */
+  const LIVE_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
+  /* A live script preview starts a worker process and renders a few seconds
+     of it; that is a different order of cost from an fx render, so typing in
+     its sheet waits longer before asking for a new one. */
+  const LIVE_PREVIEW_DEBOUNCE_MS = 600;
+  /* The knobs every stream has, whoever renders it: they belong to the
+     streamer, not to the effect or the script, and no preview takes them. */
+  const STREAM_BASE_KNOBS = ["fps", "cap"];
 
   /* One short phrase per generator. The server has no description for these
      (they are functions in bridge.py), and a bare "sweep" tells a visitor
@@ -386,6 +428,11 @@
     armed: "",           // preset name armed for deletion
     armedAt: 0,
     sheet: null,
+    /* The last PUT /live failure for a panel: {error, traceback}, kept so a
+       re-render of the tab does not lose the author's stack. */
+    liveTrace: {},
+    pickLive: "",        // a just-uploaded script id, to focus once listed
+    pickLiveAt: 0,
     /* What the server calls `source: "pattern"` has no pattern name in it.
        When this page is the one that asked for a bake, it knows the name, so
        it remembers it against the now-key that bake produced — and forgets it
@@ -466,11 +513,19 @@
     /* The fps number is the live one from /status.stream on this poll, not
        the one the show response carried, so the caption stays honest while
        the stream runs. */
-    if (now.kind === "stream") {
-      const live = st.stream;
-      const fps = live && typeof live.fps === "number" ? live.fps : now.fps;
-      return now.name + " \u2014 live from the server"
-        + (typeof fps === "number" ? " \u00b7 " + fmtSeconds(fps) + " fps" : "");
+    if (now.kind === "stream" || now.kind === "live") {
+      const run = st.stream;
+      const fps = run && typeof run.fps === "number" ? run.fps : now.fps;
+      const tail = typeof fps === "number"
+        ? " \u00b7 " + fmtSeconds(fps) + " fps" : "";
+      if (now.kind === "live") return now.name + " \u2014 live script" + tail;
+      /* `fx:aurora` streamed is the simulator's effect pushed frame by
+         frame, which is a different thing from the board running aurora. */
+      if (isFxStream(now.name)) {
+        return now.name.slice(3)
+          + " \u2014 effect, rendered on the server" + tail;
+      }
+      return now.name + " \u2014 live from the server" + tail;
     }
     if (now.kind === "black") return "off";
     if (now.kind === "server") {
@@ -531,13 +586,16 @@
       const what = el("div", "what", "\u2026");
       const where = el("div", "where", "");
       const say = el("div", "say", "");
-      cap.append(who, what, where, say);
+      /* A live script that died says so here, under its panel, with the
+         author's traceback: nothing else on the page can carry it. */
+      const trace = el("pre", "trace");
+      cap.append(who, what, where, say, trace);
       card.append(view, cap);
       /* The whole card is the selector: on a phone the picture is the
          biggest thing on screen and the obvious thing to tap. */
       card.addEventListener("click", () => selectPanel(p.id));
       host.appendChild(card);
-      state.views.set(p.id, { card, img, what, where, say, key: "" });
+      state.views.set(p.id, { card, img, what, where, say, trace, key: "" });
     });
   }
 
@@ -576,9 +634,19 @@
       }
       v.what.textContent = describeNow(p.id);
       v.where.textContent = describeLink(p.id);
-      const said = state.say[p.id];
-      v.say.textContent = said ? said.text : "";
-      v.say.className = said && said.bad ? "say bad" : "say";
+      const say = state.say[p.id];
+      const run = st.stream;
+      if (run && run.error) {
+        /* The stream's own failure outranks whatever this page last said:
+           it is why the panel is dark. It clears when the stream does. */
+        v.say.textContent = String(run.error);
+        v.say.className = "say bad";
+        v.trace.textContent = run.traceback || "";
+      } else {
+        v.say.textContent = say ? say.text : "";
+        v.say.className = say && say.bad ? "say bad" : "say";
+        v.trace.textContent = "";
+      }
     });
   }
 
@@ -678,6 +746,11 @@
         ? " \u00b7 confirmed by the board in " + fmtSeconds(ev.waited_s) + " s" : "";
       said(id, landed ? landed(r.body) : human + " is up" + secs);
       if (spec.kind === "pattern") rememberPattern(id, spec.name);
+    } else if (r.ok && r.body.updated) {
+      /* Same kind and name again: the server changed the knobs on the
+         running stream instead of restarting it, so there is no landing
+         evidence to report. */
+      said(id, human + " updated \u2014 knobs applied to the running stream");
     } else if (r.status === 202) {
       /* Not an error: the command is out, the board has not reported back
          inside the wait. The server's own sentence is better than a
@@ -846,7 +919,7 @@
         under = el("div", "under");
         const t = el("button", "link", "tune");
         t.type = "button";
-        t.addEventListener("click", () => openSheet(id, s.name));
+        t.addEventListener("click", () => openSheet(id, { kind: "fx", name: s.name }));
         under.appendChild(t);
       }
       g.appendChild(tile({
@@ -989,66 +1062,283 @@
     });
   }
 
-  /* Live: the same five patterns, rendered by the server and pushed to the
-     board's frame port as they are generated. The thumbnails are the
-     Patterns ones — the same generator, so the same picture. */
+  /* Live: everything the server renders and pushes to the board's frame
+     port as it goes — the bake patterns, the effects run under the
+     simulator, and the live scripts in their own worker process. Every
+     tile here tunes: a knob change lands on the running stream without a
+     restart, which is the whole point of this tab. */
   function renderLive(pane, id) {
     const ar = panelAr(id);
-    const st = state.status[id] || {};
-    const running = st.stream || null;
+    const shows = showsOf(id);
+    const run = runningStream(id);
 
     /* Stop is one command, not a thing to show, so it is a text button at
-       the top rather than a sixth tile. */
+       the top rather than another tile. */
     const row = el("div", "under");
     const stop = el("button", "link", "stop");
     stop.type = "button";
-    stop.disabled = !running || !!state.busy[id];
+    stop.disabled = !run || !!state.busy[id];
     stop.addEventListener("click", () => stopStream(id));
     row.appendChild(stop);
     pane.appendChild(row);
 
-    const g = grid(pane);
-    showsOf(id).filter((s) => s.kind === "stream" && s.name !== "stop")
-      .forEach((s) => {
+    const group = (title) => {
+      const sec = el("div", "group");
+      sec.appendChild(el("h2", null, title));
+      pane.appendChild(sec);
+      return grid(sec);
+    };
+
+    /* The tune link sits outside the tile's button, so tuning is never an
+       accidental "put this on". */
+    const tuneRow = (subject, extra) => {
+      const under = el("div", "under");
+      const t = el("button", "link", "tune");
+      t.type = "button";
+      t.addEventListener("click", () => openSheet(id, subject));
+      under.appendChild(t);
+      if (extra) under.appendChild(extra);
+      return under;
+    };
+
+    const patterns = shows.filter(
+      (s) => s.kind === "stream" && s.name !== "stop" && !isFxStream(s.name));
+    if (patterns.length) {
+      const g = group("patterns");
+      patterns.forEach((s) => {
         /* Every stream pattern carries the same knob schema, so `text` in it
            proves nothing: only the text pattern itself needs words. */
         const needsText = s.name === "text";
-        let under = null;
-        if (needsText) {
-          /* Streaming text with no text is a 400, same as baking it. */
-          under = el("div", "textrow");
-          const input = el("input");
-          input.type = "text";
-          input.maxLength = 200;
-          input.placeholder = "LAST CALL";
-          input.setAttribute("aria-label", "text to stream");
-          const go = el("button", "btn", "show");
-          go.type = "button";
-          const fire = () => {
-            const text = input.value.trim();
-            if (!text) { input.focus(); said(id, "type something to show first", true); return; }
-            streamShow(id, "text", { text: text });
-          };
-          go.addEventListener("click", fire);
-          input.addEventListener("keydown", (ev) => {
-            if (ev.key === "Enter") { ev.preventDefault(); fire(); }
-          });
-          under.append(input, go);
-        }
+        const box = el("div");
+        if (needsText) box.appendChild(streamTextRow(id));
+        box.appendChild(tuneRow({ kind: "stream", name: s.name }));
         g.appendChild(tile({
           src: patternUrl(s.name, id),
           ar: ar,
           title: s.name,
           meta: PATTERN_WORDS[s.name] || "",
           current: s.current,
-          under: under,
-          onShow: needsText ? null : () => streamShow(id, s.name, null),
+          under: box,
+          onShow: needsText ? null
+            : () => runStream(id, "stream", s.name, null),
         }));
       });
+    }
+
+    const fxs = shows.filter((s) => s.kind === "stream" && isFxStream(s.name));
+    if (fxs.length) {
+      const g = group("effects on the server");
+      fxs.forEach((s) => {
+        const bare = s.name.slice(3);
+        g.appendChild(tile({
+          /* The simulator is what the stream pushes, so its own preview at
+             the values this entry runs with IS the thumbnail. */
+          src: fxPreviewUrl(bare, streamFxValues(id, s)),
+          ar: "1",
+          title: bare,
+          meta: s.doc || "",
+          current: s.current,
+          under: tuneRow({ kind: "stream", name: s.name }),
+          onShow: () => runStream(id, "stream", s.name, null),
+        }));
+      });
+    }
+
+    const scripts = shows.filter((s) => s.kind === "live");
+    if (scripts.length) {
+      const g = group("scripts");
+      scripts.forEach((s) => {
+        let kill = null;
+        if (s.origin === "user") {
+          const armKey = "live:" + s.name;
+          kill = el("button", "link",
+            state.armed === armKey ? "delete again to confirm" : "delete");
+          kill.type = "button";
+          kill.addEventListener("click", () => deleteLiveScript(id, s.name));
+        }
+        const node = tile({
+          src: "/live/" + encodeURIComponent(s.name) + "/preview.gif?panel="
+            + encodeURIComponent(id),
+          ar: ar,
+          title: s.name,
+          meta: s.doc || "",
+          current: s.current,
+          under: tuneRow({ kind: "live", name: s.name }, kill),
+          onShow: () => runStream(id, "live", s.name, null),
+        });
+        g.appendChild(node);
+        /* A script that was just uploaded is the one the author wants to
+           look at, so the page puts the caret on its tile — and puts it
+           back if a status poll repaints the tab from under it, for as long
+           as the author has not touched anything else. */
+        if (state.pickLive === s.name) {
+          if (Date.now() - state.pickLiveAt > ARM_MS * 4) {
+            state.pickLive = "";
+          } else if (document.activeElement === document.body) {
+            const btn = node.querySelector(".tile");
+            if (btn) setTimeout(() => btn.focus(), 0);
+          }
+        }
+      });
+    }
+
+    pane.appendChild(buildLiveAdd(id));
   }
 
-  function streamShow(id, name, knobs) {
-    const spec = { kind: "stream", name: name };
+  /* Streaming text with no text is a 400, so the tile asks for it in
+     place instead of landing on an error. */
+  function streamTextRow(id) {
+    const under = el("div", "textrow");
+    const input = el("input");
+    input.type = "text";
+    input.maxLength = 200;
+    input.placeholder = "LAST CALL";
+    input.setAttribute("aria-label", "text to stream");
+    const go = el("button", "btn", "show");
+    go.type = "button";
+    const fire = () => {
+      const text = input.value.trim();
+      if (!text) { input.focus(); said(id, "type something to show first", true); return; }
+      runStream(id, "stream", "text", { text: text });
+    };
+    go.addEventListener("click", fire);
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); fire(); }
+    });
+    under.append(input, go);
+    return under;
+  }
+
+  /* An fx stream's thumbnail values: what it runs with when it is the
+     running one, the schema's defaults otherwise. fps and cap are the
+     streamer's, not the effect's, and the simulator has no use for them. */
+  function streamFxValues(id, s) {
+    const schema = s.knobs || {};
+    const run = s.current ? runningStream(id) : null;
+    const live = (run && run.kind === "stream" && run.name === s.name
+                  && run.knobs) || {};
+    const out = {};
+    Object.keys(schema).forEach((k) => {
+      if (STREAM_BASE_KNOBS.indexOf(k) !== -1) return;
+      const v = live[k] !== undefined ? live[k] : (schema[k] || {}).default;
+      if (v !== undefined && v !== null) out[k] = v;
+    });
+    return out;
+  }
+
+  /* A script is a file the author wrote; the server runs it once on PUT and
+     answers 422 with the traceback when it does not render. That traceback
+     is the only useful thing this page can show, so it shows all of it. */
+  function buildLiveAdd(id) {
+    const box = el("div", "upload");
+    const label = el("label", null, "Add a live script (.py)");
+    const file = el("input");
+    file.type = "file";
+    file.accept = ".py,text/x-python";
+    file.setAttribute("aria-label", "live script file");
+    const name = el("input", "named");
+    name.type = "text";
+    name.maxLength = 48;
+    name.placeholder = "id";
+    name.autocomplete = "off";
+    name.spellcheck = false;
+    name.setAttribute("aria-label", "script id");
+    /* The filename is the id nine times out of ten; typing it twice is
+       the kind of chore this page exists to remove. */
+    file.addEventListener("change", () => {
+      const f = file.files && file.files[0];
+      if (f && !name.value.trim()) {
+        name.value = catalogIdFromName(String(f.name).replace(/\.py$/i, ""));
+      }
+    });
+    const go = el("button", "btn", "add");
+    go.type = "button";
+    go.addEventListener("click", () => addLiveScript(id, file, name));
+    name.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); addLiveScript(id, file, name); }
+    });
+    const trace = el("pre", "trace");
+    const bad = state.liveTrace[id];
+    if (bad) {
+      trace.textContent = [bad.error, bad.traceback].filter(Boolean).join("\n");
+    }
+    box.append(label, file, name, go, trace);
+    return box;
+  }
+
+  async function addLiveScript(id, fileInput, nameInput) {
+    const f = fileInput.files && fileInput.files[0];
+    if (!f) { said(id, "choose a .py file first", true); return; }
+    const want = catalogIdFromName(
+      nameInput.value.trim() || String(f.name).replace(/\.py$/i, ""));
+    if (!LIVE_ID_RE.test(want)) {
+      nameInput.focus();
+      said(id, "ids are 1-48 characters of a-z, 0-9 and dash", true);
+      return;
+    }
+    let text = "";
+    try {
+      text = await f.text();
+    } catch (_) {
+      said(id, "could not read " + f.name, true);
+      return;
+    }
+    state.liveTrace[id] = null;
+    said(id, "checking " + want + " \u2026");
+    const r = await api("/live/" + encodeURIComponent(want) + ".py", {
+      method: "PUT",
+      headers: { "Content-Type": "text/x-python" },
+      body: text,
+    }, SHOW_TIMEOUT_MS);
+    if (!r) {
+      said(id, "no reply from the server; " + want + " was not added", true);
+      return;
+    }
+    if (!r.ok) {
+      state.liveTrace[id] = {
+        error: r.body.error || ("HTTP " + r.status),
+        traceback: r.body.traceback || "",
+      };
+      said(id, r.body.error || ("HTTP " + r.status), true);
+      renderLibrary();
+      return;
+    }
+    said(id, want + " added" + (r.body.doc ? " \u00b7 " + r.body.doc : ""));
+    state.pickLive = want;
+    state.pickLiveAt = Date.now();
+    await loadShows(id);
+    renderLibrary();
+  }
+
+  /* Two clicks, as everywhere else here; a seed script answers 409 and the
+     server's own sentence says why. */
+  async function deleteLiveScript(id, scriptId) {
+    const armKey = "live:" + scriptId;
+    if (state.armed !== armKey || Date.now() - state.armedAt > ARM_MS) {
+      state.armed = armKey;
+      state.armedAt = Date.now();
+      said(id, "delete " + scriptId + "? tap delete again to confirm", true);
+      renderLibrary();
+      return;
+    }
+    state.armed = "";
+    const r = await api("/live/" + encodeURIComponent(scriptId),
+      { method: "DELETE" }, LIST_TIMEOUT_MS);
+    if (!r) {
+      said(id, "no reply from the server; " + scriptId + " may still be there", true);
+    } else if (!r.ok) {
+      said(id, r.body.error || ("HTTP " + r.status), true);
+    } else {
+      said(id, scriptId + " deleted");
+    }
+    await loadShows(id);
+    renderLibrary();
+  }
+
+  /* One show for every streamed kind: `stream` (a pattern or `fx:<name>`)
+     and `live` (a script). The same POST, the same fps sentence. */
+  function runStream(id, kind, name, knobs) {
+    const spec = { kind: kind, name: name };
     if (knobs) spec.knobs = knobs;
     return postShow(id, spec, name, (body) => {
       const s = body.stream || {};
@@ -1098,6 +1388,18 @@
     if (spec.kind === "fx") return fxPreviewUrl(spec.name, spec.knobs || {});
     if (spec.kind === "catalog") return catalogUrl(spec.name, id);
     if (spec.kind === "pattern" && spec.name !== "text") return patternUrl(spec.name, id);
+    if (spec.kind === "stream" && isFxStream(spec.name)) {
+      const knobs = Object.assign({}, spec.knobs || {});
+      STREAM_BASE_KNOBS.forEach((k) => delete knobs[k]);
+      return fxPreviewUrl(spec.name.slice(3), knobs);
+    }
+    if (spec.kind === "stream" && spec.name !== "text" && spec.name !== "stop") {
+      return patternUrl(spec.name, id);
+    }
+    if (spec.kind === "live") {
+      return "/live/" + encodeURIComponent(spec.name) + "/preview.gif?panel="
+        + encodeURIComponent(id);
+    }
     return "";
   }
 
@@ -1273,14 +1575,62 @@
 
   /* --------------------------------------------------------------- knobs */
 
-  /* GET /fx is the only source of truth for what a slider is: key order is
-     display order, ranges and steps come from the module's own KNOBS.
-     Nothing below names an effect or a knob. */
-  function knobSpecs(name) {
-    const fx = state.fx[name];
-    const knobs = fx && fx.knobs;
+  /* The sheet tunes one *subject*: {kind, name}. `fx` is the board's own
+     effect — its schema is GET /fx and its values live on the board whether
+     it runs or not. `stream` and `live` are rendered by the server and
+     pushed: the schema rides on the /shows entry, and the values can only be
+     changed while that exact thing is the running stream. Nothing below
+     names an effect, a script or a knob. */
+  function subjectEntry(id, subject) {
+    return showsOf(id).find(
+      (s) => s.kind === subject.kind && s.name === subject.name) || null;
+  }
+
+  function isFxStream(name) {
+    return String(name || "").indexOf("fx:") === 0;
+  }
+
+  /* The running stream, when it is healthy: a script that died is not it. */
+  function runningStream(id) {
+    const st = state.status[id] || {};
+    const run = st.stream;
+    return run && !run.error ? run : null;
+  }
+
+  function knobSpecs(id, subject) {
+    const knobs = subject.kind === "fx"
+      ? (state.fx[subject.name] || {}).knobs
+      : (subjectEntry(id, subject) || {}).knobs;
     if (!knobs || typeof knobs !== "object") return [];
     return Object.keys(knobs).map((k) => [k, knobs[k] || {}]);
+  }
+
+  function subjectDoc(id, subject) {
+    if (subject.kind === "fx") return (state.fx[subject.name] || {}).doc || "";
+    return (subjectEntry(id, subject) || {}).doc || "";
+  }
+
+  /* The heading says which of the three things this is, so a sheet over
+     `fx:aurora` is never read as the on-board effect of the same name. */
+  function subjectTitle(subject) {
+    if (subject.kind === "live") return subject.name + " \u2014 live script";
+    if (subject.kind === "stream" && isFxStream(subject.name)) {
+      return subject.name.slice(3) + " \u2014 effect on the server";
+    }
+    if (subject.kind === "stream") return subject.name + " \u2014 streamed";
+    return subject.name;
+  }
+
+  /* The values in force: the board's overrides for an effect, the running
+     stream's own knobs for a stream or a script, and nothing — so, the
+     schema defaults — when it is not running. */
+  function subjectValues(id, subject) {
+    if (subject.kind === "fx") return boardKnobs(id, subject.name);
+    const run = runningStream(id);
+    if (run && run.kind === subject.kind && run.name === subject.name) {
+      return run.knobs || {};
+    }
+    return {};
   }
 
   /* The step carries the precision: a 0.001 knob printed to one decimal is
@@ -1293,14 +1643,29 @@
     return dot === -1 ? 0 : s.length - dot - 1;
   }
 
+  /* Three control shapes, taken from the schema's own type: a number is a
+     slider, a string a field, an enum a select. */
+  function rowType(spec) {
+    if (spec.type === "str") return "str";
+    if (spec.type === "enum") return "enum";
+    return "num";
+  }
+
   function knobText(row, v) {
+    if (row.type !== "num") return String(v);
     const n = Number(v);
     return isFinite(n) ? n.toFixed(row.dec) : String(v);
   }
 
+  function rowValue(row) {
+    return row.type === "num" ? Number(row.input.value) : String(row.input.value);
+  }
+
   function setKnobValue(row, v) {
     row.input.value = String(v);
-    row.out.textContent = knobText(row, row.input.value);
+    /* Only a slider needs its number printed; a field and a select show
+       their own value. */
+    row.out.textContent = row.type === "num" ? knobText(row, row.input.value) : "";
   }
 
   function sheetSaid(text, bad) {
@@ -1318,32 +1683,50 @@
   }
 
   function buildKnobRow(key, spec) {
+    const type = rowType(spec);
     const wrap = el("div", "knob");
     const top = el("div", "top");
     const label = el("label", "key", key);
     const out = el("span", "val");
     top.append(label, out);
-    const input = el("input");
-    input.type = "range";
+    const input = type === "enum" ? el("select") : el("input");
     const step = Number(spec.step);
+    const def = spec.default === undefined || spec.default === null
+      ? (type === "num" ? 0 : "") : spec.default;
     const row = {
-      key: key, input: input, out: out,
-      def: Number(spec.default),
+      key: key, input: input, out: out, type: type,
+      def: type === "num" ? Number(def) : String(def),
       dec: stepDecimals(step),
-      good: Number(spec.default),  // the last value the server confirmed
+      good: null,                  // the last value the server confirmed
       held: false, focused: false,
       timer: 0, posting: false, queued: false,
     };
+    row.good = row.def;
     const domId = "k-" + key;
     input.id = domId;
     label.htmlFor = domId;
-    input.min = String(spec.min);
-    input.max = String(spec.max);
-    /* An absent or nonsense step becomes the HTML default of 1, which
-       quantises a 0.95..0.999 float knob down to one position. */
-    input.step = isFinite(step) && step > 0 ? String(step) : "any";
-    input.title = spec.min + " to " + spec.max
-      + (spec.scope ? " (" + spec.scope + " scope)" : "");
+    if (type === "num") {
+      input.type = "range";
+      input.min = String(spec.min);
+      input.max = String(spec.max);
+      /* An absent or nonsense step becomes the HTML default of 1, which
+         quantises a 0.95..0.999 float knob down to one position. */
+      input.step = isFinite(step) && step > 0 ? String(step) : "any";
+      input.title = spec.min + " to " + spec.max
+        + (spec.scope ? " (" + spec.scope + " scope)" : "");
+    } else if (type === "str") {
+      input.type = "text";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      if (Number(spec.max) > 0) input.maxLength = Number(spec.max);
+      input.title = "up to " + (spec.max || 200) + " characters";
+    } else {
+      (spec.options || []).forEach((opt) => {
+        const o = el("option", null, String(opt));
+        o.value = String(opt);
+        input.appendChild(o);
+      });
+    }
     wrap.append(top, input);
     if (spec.help) {
       const hint = el("span", "hint", spec.help);
@@ -1351,43 +1734,61 @@
       input.setAttribute("aria-describedby", hint.id);
       wrap.appendChild(hint);
     }
-    /* The poll may repaint a slider, but never one the operator has a thumb
+    /* The poll may repaint a control, but never one the operator has a thumb
        or the caret on, and never one with a post still settling. */
-    input.addEventListener("pointerdown", () => { row.held = true; });
-    input.addEventListener("pointerup", () => { row.held = false; });
-    input.addEventListener("pointercancel", () => { row.held = false; });
     input.addEventListener("focus", () => { row.focused = true; });
-    input.addEventListener("blur", () => { row.focused = false; });
-    input.addEventListener("input", () => {
-      row.out.textContent = knobText(row, input.value);
-      clearTimeout(row.timer);
-      row.timer = setTimeout(() => { row.timer = 0; sendKnob(row); },
-        KNOB_DEBOUNCE_MS);
-      schedulePreview();
-    });
+    if (type === "num") {
+      input.addEventListener("pointerdown", () => { row.held = true; });
+      input.addEventListener("pointerup", () => { row.held = false; });
+      input.addEventListener("pointercancel", () => { row.held = false; });
+      input.addEventListener("blur", () => { row.focused = false; });
+      input.addEventListener("input", () => {
+        row.out.textContent = knobText(row, input.value);
+        clearTimeout(row.timer);
+        row.timer = setTimeout(() => { row.timer = 0; sendKnob(row); },
+          KNOB_DEBOUNCE_MS);
+        schedulePreview();
+      });
+    } else if (type === "str") {
+      /* Text is committed, not dragged: a post per keystroke would push a
+         half-typed message onto the panel. Enter, or leaving the field. */
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") { ev.preventDefault(); input.blur(); }
+      });
+      input.addEventListener("blur", () => {
+        row.focused = false;
+        if (rowValue(row) === row.good) return;
+        sendKnob(row);
+        schedulePreview();
+      });
+    } else {
+      input.addEventListener("blur", () => { row.focused = false; });
+      input.addEventListener("change", () => { sendKnob(row); schedulePreview(); });
+    }
     row.el = wrap;
     return row;
   }
 
-  function openSheet(id, name) {
-    const specs = knobSpecs(name);
+  function openSheet(id, subject) {
+    const specs = knobSpecs(id, subject);
     if (!specs.length) return;
     closeSheet();
-    const fx = state.fx[name] || {};
     const s = {
-      panel: id, fx: name, rows: new Map(), previewTimer: 0, onKey: null,
+      panel: id,
+      subject: { kind: subject.kind, name: subject.name },
+      rows: new Map(), previewTimer: 0, onKey: null,
       origin: document.activeElement,
     };
-    $("sheet-title").textContent = name;
-    $("sheet-doc").textContent = fx.doc || "";
+    $("sheet-title").textContent = subjectTitle(s.subject);
+    $("sheet-doc").textContent = subjectDoc(id, s.subject);
     const host = $("sheet-rows");
     host.textContent = "";
-    const board = boardKnobs(id, name);
+    const now = subjectValues(id, s.subject);
     specs.forEach(([key, spec]) => {
       const row = buildKnobRow(key, spec);
-      const v = typeof board[key] === "number" ? board[key] : row.def;
-      setKnobValue(row, v);
-      row.good = Number(row.input.value);
+      setKnobValue(row,
+        now[key] === undefined || now[key] === null ? row.def : now[key]);
+      row.good = rowValue(row);
       s.rows.set(key, row);
       host.appendChild(row.el);
     });
@@ -1402,7 +1803,7 @@
     };
     /* Capture: a range input eats Escape on some engines before it bubbles. */
     document.addEventListener("keydown", s.onKey, true);
-    /* Focus the dialog, not its first slider: a slider ring on open reads
+    /* Focus the dialog, not its first control: a focus ring on open reads
        as "this one is selected" when nothing has been touched. */
     $("sheet").querySelector(".body").focus();
   }
@@ -1417,24 +1818,25 @@
     $("sheet").hidden = true;
     $("sheet-rows").textContent = "";
     closeSaveAs();
-    /* Drop the src so a reopen cannot flash the previous effect's loop, and
+    /* Drop the src so a reopen cannot flash the previous subject's loop, and
        a still-downloading GIF stops costing the phone anything. */
     $("sheet-img").removeAttribute("src");
     $("sheet-view").dataset.busy = "0";
     if (s.origin && s.origin.isConnected) s.origin.focus();
   }
 
-  /* Called from the status poll: the board is the authority, but it must not
-     yank a control out from under the hand that is moving it. */
+  /* Called from the status poll: the server is the authority, but it must
+     not yank a control out from under the hand that is moving it. */
   function syncSheet() {
     const s = state.sheet;
     if (!s) return;
-    const board = boardKnobs(s.panel, s.fx);
+    const now = subjectValues(s.panel, s.subject);
     let moved = false;
     s.rows.forEach((row, key) => {
       if (row.held || row.focused || row.timer || row.posting) return;
-      const v = typeof board[key] === "number" ? board[key] : row.def;
-      if (Number(row.input.value) === v) return;
+      const raw = now[key] === undefined || now[key] === null ? row.def : now[key];
+      const v = row.type === "num" ? Number(raw) : String(raw);
+      if (rowValue(row) === v) return;
       setKnobValue(row, v);
       row.good = v;
       moved = true;
@@ -1448,12 +1850,20 @@
     return p ? p.label : id;
   }
 
-  /* Is the sheet's effect what the board reports it is on right now? */
+  /* Is the sheet's subject what is on the panel right now? For an effect
+     that is the board's current slot; for a stream or a script it is the
+     running stream — which is also the only state in which its knobs can
+     be changed at all. */
   function sheetIsCurrent() {
     const s = state.sheet;
     const st = s && state.status[s.panel];
-    const cur = st && st.current;
-    return !!(cur && cur.kind === "fx" && cur.name === s.fx);
+    if (!st) return false;
+    if (s.subject.kind === "fx") {
+      const cur = st.current;
+      return !!(cur && cur.kind === "fx" && cur.name === s.subject.name);
+    }
+    const run = runningStream(s.panel);
+    return !!(run && run.kind === s.subject.kind && run.name === s.subject.name);
   }
 
   function paintSheetWhere() {
@@ -1463,27 +1873,37 @@
     const btn = $("sheet-show");
     if (sheetIsCurrent()) {
       $("sheet-where").textContent = "showing on the " + label
-        + " \u2014 the sliders change it live.";
+        + " \u2014 the controls change it live.";
       btn.textContent = "showing";
       btn.disabled = true;
     } else {
+      /* An effect keeps its tuning on the board whether it runs or not; a
+         stream's knobs exist only while it streams, so until then this
+         sheet is a preview and the one useful action is to start it. */
       $("sheet-where").textContent = "not on the " + label
-        + " \u2014 this is the simulator; the sliders are kept for when it runs.";
+        + (s.subject.kind === "fx"
+          ? " \u2014 this is the simulator; the sliders are kept for when it runs."
+          : " \u2014 this is a preview; show it to run it with these values.");
       btn.textContent = "show on the " + label;
       btn.disabled = !!state.busy[s.panel];
     }
   }
 
-  /* The sheet's one way to touch the panel: an fx show carrying every
-     slider's value, so what lands is exactly what the preview showed. */
+  /* The sheet's one way to touch the panel: a show carrying every control's
+     value, so what lands is exactly what the preview showed. */
   async function showFromSheet() {
     const s = state.sheet;
     if (!s || sheetIsCurrent()) return;
-    const knobs = {};
-    s.rows.forEach((row, key) => { knobs[key] = Number(row.input.value); });
+    const knobs = sheetKnobs(s);
+    const kind = s.subject.kind;
+    const name = s.subject.name;
     $("sheet-show").disabled = true;
-    sheetSaid("sending " + s.fx + " \u2026");
-    await postShow(s.panel, { kind: "fx", name: s.fx, knobs: knobs }, s.fx);
+    sheetSaid("sending " + name + " \u2026");
+    if (kind === "fx") {
+      await postShow(s.panel, { kind: "fx", name: name, knobs: knobs }, name);
+    } else {
+      await runStream(s.panel, kind, name, knobs);
+    }
     if (state.sheet === s) {
       const say = state.say[s.panel];
       sheetSaid(say ? say.text : "", say && say.bad);
@@ -1494,6 +1914,13 @@
   async function sendKnob(row) {
     const s = state.sheet;
     if (!s) return;
+    /* A stream that is not running has nowhere to put a knob: the sheet is
+       a preview then, and the value rides along with the show. */
+    if (s.subject.kind !== "fx" && !sheetIsCurrent()) {
+      row.good = rowValue(row);
+      schedulePreview();
+      return;
+    }
     if (row.posting) {
       /* One slot, no queue: a drag outruns the network by dozens of values
          and only the last one is worth sending. */
@@ -1502,31 +1929,37 @@
     }
     row.posting = true;
     row.queued = false;
-    const value = Number(row.input.value);
+    const value = rowValue(row);
+    const body = { knob: row.key, value: value };
+    /* {"fx": …} is the board's effect; {"stream": …} and {"live": …} are the
+       running stream, changed in place. */
+    if (s.subject.kind === "fx") body.fx = s.subject.name;
+    else body[s.subject.kind] = s.subject.name;
     const r = await api("/p/" + encodeURIComponent(s.panel) + "/knob", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fx: s.fx, knob: row.key, value: value }),
+      body: JSON.stringify(body),
     }, 10000);
     row.posting = false;
     if (state.sheet !== s) return;   // closed mid-flight; nothing to paint
     if (!r) {
       sheetSaid("no reply from the server; " + row.key + " may not be set", true);
     } else if (r.ok) {
-      /* The server clamps and snaps to the KNOBS grid, so its echo is the
-         value the board got — but the thumb only follows it when the hand
-         has let go. */
-      const got = typeof r.body.value === "number" ? r.body.value : value;
+      /* The server clamps, snaps to the grid and truncates, so its echo is
+         the value that is running — but the control only follows it when
+         the hand has let go. */
+      const echoed = r.body.value;
+      const got = echoed === undefined || echoed === null ? value
+        : (row.type === "num" ? Number(echoed) : String(echoed));
       row.good = got;
       if (!row.held && !row.focused && !row.queued && !row.timer) {
         setKnobValue(row, got);
       }
       sheetSaid(row.key + " = " + knobText(row, got));
     } else if (r.status === 409) {
-      /* No board holds the stream. The value is still what the operator
-         wants, so the slider stays put; /status has no override to fight it
-         with either. */
-      sheetSaid(r.body.error || "no board is connected", true);
+      /* Nothing is holding this. The value is still what the operator
+         wants, so the control stays put. */
+      sheetSaid(r.body.error || "that is not running now", true);
     } else {
       setKnobValue(row, row.good);
       sheetSaid(r.body.error || ("HTTP " + r.status), true);
@@ -1538,19 +1971,26 @@
   async function resetKnobs() {
     const s = state.sheet;
     if (!s) return;
-    const r = await api("/p/" + encodeURIComponent(s.panel) + "/knob", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fx: s.fx, reset: true }),
-    }, 10000);
-    if (state.sheet !== s) return;
-    if (!r) { sheetSaid("no reply from the server; defaults not restored", true); return; }
-    if (!r.ok) { sheetSaid(r.body.error || ("HTTP " + r.status), true); return; }
+    if (s.subject.kind === "fx") {
+      const r = await api("/p/" + encodeURIComponent(s.panel) + "/knob", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fx: s.subject.name, reset: true }),
+      }, 10000);
+      if (state.sheet !== s) return;
+      if (!r) { sheetSaid("no reply from the server; defaults not restored", true); return; }
+      if (!r.ok) { sheetSaid(r.body.error || ("HTTP " + r.status), true); return; }
+    }
+    /* A stream keeps no overrides anywhere, so resetting it is putting every
+       control back — and telling the running one, knob by knob. */
+    const running = s.subject.kind !== "fx" && sheetIsCurrent();
     s.rows.forEach((row) => {
       clearTimeout(row.timer);
       row.timer = 0;
+      const changed = rowValue(row) !== row.def;
       setKnobValue(row, row.def);
-      row.good = row.def;
+      if (running && changed) sendKnob(row);
+      else row.good = row.def;
     });
     sheetSaid("defaults restored");
     clearTimeout(s.previewTimer);
@@ -1558,16 +1998,34 @@
     loadPreview();
   }
 
-  /* Every slider, not just the one that moved: the GIF is one render of the
-     whole effect and an omitted knob would silently fall back to its
-     default. */
-  function previewUrl(s) {
-    const q = [];
+  /* Every control, not just the one that moved: the GIF is one render of
+     the whole thing and an omitted knob would silently fall back to its
+     default. fps and cap are the streamer's; no renderer takes them. */
+  function sheetQuery(s, dropBase) {
+    const out = {};
     s.rows.forEach((row, key) => {
-      q.push(encodeURIComponent(key) + "=" + encodeURIComponent(row.input.value));
+      if (dropBase && STREAM_BASE_KNOBS.indexOf(key) !== -1) return;
+      out[key] = row.input.value;
     });
-    return "/fx/" + encodeURIComponent(s.fx) + "/preview.gif"
-      + (q.length ? "?" + q.join("&") : "");
+    return out;
+  }
+
+  function previewUrl(s) {
+    const kind = s.subject.kind;
+    const name = s.subject.name;
+    if (kind === "fx") return fxPreviewUrl(name, sheetQuery(s, false));
+    if (kind === "live") {
+      const vals = sheetQuery(s, true);
+      const q = ["panel=" + encodeURIComponent(s.panel)];
+      Object.keys(vals).forEach((k) => {
+        q.push(encodeURIComponent(k) + "=" + encodeURIComponent(vals[k]));
+      });
+      return "/live/" + encodeURIComponent(name) + "/preview.gif?" + q.join("&");
+    }
+    if (isFxStream(name)) return fxPreviewUrl(name.slice(3), sheetQuery(s, true));
+    /* A streamed pattern's picture is the same 2 s bake the Patterns tab
+       shows: that endpoint takes the panel, not these knobs. */
+    return patternUrl(name, s.panel);
   }
 
   function schedulePreview() {
@@ -1577,7 +2035,7 @@
     s.previewTimer = setTimeout(() => {
       s.previewTimer = 0;
       if (state.sheet === s) loadPreview();
-    }, PREVIEW_DEBOUNCE_MS);
+    }, s.subject.kind === "live" ? LIVE_PREVIEW_DEBOUNCE_MS : PREVIEW_DEBOUNCE_MS);
   }
 
   function loadPreview() {
@@ -1589,13 +2047,15 @@
        right frames and refetching it would only cost a render. */
     if (img.getAttribute("src") === want) return;
     $("sheet-view").dataset.busy = "1";
-    img.alt = s.fx + " at the current knob values";
+    img.alt = s.subject.name + " at the current knob values";
     img.src = want;
   }
 
+  /* Typed: a number knob goes on the wire as a number, a str or enum knob
+     as the string the server coerces. */
   function sheetKnobs(s) {
     const knobs = {};
-    s.rows.forEach((row, key) => { knobs[key] = Number(row.input.value); });
+    s.rows.forEach((row, key) => { knobs[key] = rowValue(row); });
     return knobs;
   }
 
@@ -1606,7 +2066,8 @@
     const field = $("sheet-name");
     box.hidden = false;
     const first = s.rows.values().next().value;
-    field.value = (s.fx + (first ? " " + first.key + "=" + knobText(first, first.input.value) : ""))
+    field.value = (s.subject.name
+      + (first ? " " + first.key + "=" + knobText(first, first.input.value) : ""))
       .slice(0, 48).trim();
     sheetSaid("name it, then save");
     field.focus();
@@ -1635,11 +2096,12 @@
     const r = await api("/presets/" + encodeURIComponent(name), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      /* No panel pin: these values are an effect's tuning, and the same
-         effect runs on any board that carries it. Every knob is written,
-         because an omitted one would apply the module default the day the
-         preset is applied. */
-      body: JSON.stringify({ kind: "fx", name: s.fx, knobs: sheetKnobs(s) }),
+      /* No panel pin: these values are a tuning, and the same effect,
+         pattern or script runs on any board that can take it. Every knob is
+         written, because an omitted one would apply the default the day the
+         preset is used. */
+      body: JSON.stringify({ kind: s.subject.kind, name: s.subject.name,
+                             knobs: sheetKnobs(s) }),
     }, 10000);
     if (state.sheet !== s) return;
     if (!r) { sheetSaid("no reply from the server; " + name + " not saved", true); return; }

@@ -42,6 +42,7 @@ RUN apt-get update \
 COPY ledwall /app/ledwall
 COPY fx /app/fx
 COPY catalog /app/catalog
+COPY live /app/live
 COPY visualsgen/server.py /app/visualsgen/server.py
 COPY visualsgen/ui.html /app/visualsgen/ui.html
 

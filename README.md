@@ -182,6 +182,8 @@ function, not a closure.
 | `boards/matrixportal-m4/code.py` | MatrixPortal **M4** | Tri-mode 64×32 build: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power holds `led-visualsgen`'s `GET /stream` open and installs a fresh bake the second the server announces it (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
 | `boards/matrixportal-s3/boot.py` | MatrixPortal **S3** | Same data channel, but the S3's USB endpoint budget forces `console=False` plus HID/MIDI off — see [the S3 section](#matrixportal-s3--6464-alongside-the-m4). |
 | `boards/matrixportal-s3/code.py` | MatrixPortal **S3** | The 64×64 twin of `boards/matrixportal-m4/code.py`: native `wifi.radio`/`socketpool` instead of ESP32SPI, 8,192-byte frames, five HUB75 address lines, 3MB GIF cap, a fresh board that boots to a picture rather than black, and live frames over **either** USB CDC or its TCP frame port (`src_read` picks the source). |
+| `live/README.md`, `live/clock.py`, `live/ticker.py` | k8s | **The contract for writing a live script** and the seed set: a module with `KNOBS` (int/float/str/enum), `FPS`, `start(geo)` → `.frame(t)` returning (H, W, 3) uint8, run in a worker process by `ledwall/live.py` and streamed to the S3. Clocks, tickers and anything that changes go here — no flash write. See [Live content](#live-content-streams-effects-on-the-server-live-scripts). |
+| `ledwall/live.py` | k8s + Mac | The three frame sources behind the Streamer (pattern, effect-under-simulator, script-in-worker), the worker itself (`python -m ledwall.live --worker`), and the authoring CLI (`python -m ledwall.live live/x.py --gif …`). |
 | `fx/README.md` | — | **The contract for writing an effect** — what `code.py` calls, dark-by-construction, the allocation rules with numbers, the `KNOBS` schema and its three scopes, the control grammar, the simulate → test → push loop. Read it before generating a new `fx/*.py`; `tests/test_fx.py` enforces the checkable parts on every file. |
 | `fx/gray_scott.py` | MatrixPortal **S3** | First on-board generative effect and the reference for the `/fx` module contract (`SIZE`, `FPS`, `palette()`, `start().frame()`): Gray-Scott reaction-diffusion in ulab, 32×32 scaled ×2 in C, allocation-free hot loop. See [On-board effects](#on-board-generative-effects-fx). |
 | `fx/ripples.py` | MatrixPortal **S3** | Dark water at native 64×64: wave equation over three rotated buffers, raindrop rings and a relocating wave maker, slope-lit so only crests carry light. Its docstring holds the allocation rules every effect must follow (the `x[:] = ndarray` copy and `np.clip` each cost 300 ms at this size). |
@@ -1083,6 +1085,72 @@ command was sent, the proof hasn't arrived, poll `/status` (`current`,
 them. Step 6 adds the catalog's GIFs as a `catalog` kind, step 7 live
 streaming as `stream` — the verb stays the same.
 
+### Live content: streams, effects on the server, live scripts
+
+Everything above either lives on the board (effects, flash GIFs) or is a
+**baked GIF** the board downloads and writes to flash — which is why the
+HARD RULE says never rebake changing content. Live content is the third
+way and the answer to "I want a clock / a ticker / something that follows
+the real world": the **server renders frames and streams them** to the
+S3's TCP frame port (`:5001`, the same port Chromatik uses from the Mac).
+Nothing is written to flash, ever; the board shows what arrives and hands
+the panel back 3 s after the last frame.
+
+```
+/show {kind: stream|live, name, knobs}
+        │
+        ▼
+  Streamer (one thread per panel, visualsgen/server.py)
+        │   paces at knobs.fps, dims by knobs.cap, packs RGB565 + header, TcpSink → board :5001
+        │
+        ├─ PatternSource   ledwall.gen renderers    stream  plasma|sweep|fire|particles|text
+        ├─ FxSource        fx/*.py under fxsim      stream  fx:aurora|fx:ripples|fx:gray_scott   (every KNOB live)
+        └─ ScriptSource    live/*.py in a worker    live    clock|ticker|<anything hermes writes>
+                            ↑ ledwall/live.py, pipes: {"set": …} / {"frame": t} in, raw RGB out
+```
+
+Three sources, one surface (`ledwall/live.py`): a knob schema, `set()`
+applied while running, `frame(t)`, `close()`. The Streamer owns pacing and
+brightness; **posting the same show again applies knobs in place**, and
+`POST /knob {"live": "ticker", "knob": "MESSAGE", "value": "DINNER"}` changes
+one knob without a restart — so a message, a speed, a colour move under
+the hand (UI sliders, hermes, curl) with no black gap.
+
+| source | what it is for | where the code lives | adding one |
+|---|---|---|---|
+| `stream` *pattern* | the five generators, live instead of baked; `text`/`bg` are knobs | `ledwall/gen/patterns.py` | a new generator = `PATTERNS` + `make_test_renderer` |
+| `stream fx:<name>` | an on-board effect rendered on the server: no allocation budget, full rate, a place to try an effect before it goes to the board | `fx/*.py` via `ledwall/fxsim.py` | drop a file in `fx/` (contract: `fx/README.md`); it appears in both places |
+| `live <id>` | **anything else** — clocks, countdowns, tickers, "what's playing", data pushed in through `str` knobs | `live/*.py` (seed) and `$DATA_DIR/live/` (user) via `ledwall/live.py` | `PUT /live/<id>.py` (hermes does this) or a file in `live/` (contract: `live/README.md`) |
+
+Why a worker process for scripts: a live script is arbitrary Python
+someone just wrote, possibly an agent. It gets its own interpreter, 8 s to
+start and 2 s per frame; past that it is killed and the stream ends with
+the traceback in `status.stream.traceback`. `PUT` runs the script once
+(import, `start`, frame 0) and answers `422` with the traceback instead of
+listing something that cannot render — that is the author's fix loop.
+
+What the UI shows: the **Live** tab — patterns, effects on the server,
+scripts — each with **tune** (text fields for `str` knobs, selects for
+`enum`, sliders for numbers), "show on the S3" when it isn't running,
+live updates when it is, and "Add a live script (.py)" with the traceback
+shown on a 422. The panel caption reads "ticker — live script · 8 fps".
+
+Limits to know: S3 only (the M4 has no frame port); the pod needs its
+Multus leg onto the boards' WiFi (homelab `values/microk8s.yaml`,
+`STREAM_HOST_S3`); the board takes ~8 fps on today's WiFi path (§0b in
+`TODO.md`), so design for ambient motion, not video; the pod has no
+internet — data reaches a script only through knobs, which is deliberate
+(hermes is the thing with the internet, and it pushes).
+
+```sh
+uv run python -m ledwall.live live/clock.py --gif /tmp/c.gif      # run a script the way the server does
+curl -T my.py -H 'Content-Type: text/x-python' $S/live/my.py       # 200 {knobs,…} or 422 {traceback}
+curl -X POST $S/p/s3/show -d '{"kind":"live","name":"my","knobs":{"fps":10}}'
+curl -X POST $S/p/s3/knob -d '{"live":"my","knob":"MESSAGE","value":"hi"}'
+curl -X POST $S/p/s3/show -d '{"kind":"stream","name":"fx:aurora","knobs":{"PEAK":255,"SPEED":2}}'
+curl -X POST $S/p/s3/show -d '{"kind":"stream","name":"stop"}'
+```
+
 ### Module contract
 
 `fx/gray_scott.py` is the reference. `code.py`'s `open_fx` imports
@@ -1673,7 +1741,10 @@ uv run visualsgen/server.py --port 8080 --data-dir ./data
 | `GET` | `/p/<panel>/now.gif` | **What the panel is showing right now**, as a picture (0.6.0): the simulator's render of the running effect with the board's live knob values, the board's own playlist file for a `gif` slot (the catalog holds the flash sets too), the served loop for `server`, a black frame for `black`. `X-Now: <kind> <name>`; `404` when nothing is known. `status.now.key` changes exactly when this picture would — the UI refetches on that, not on a timer. |
 | `GET`/`PUT`/`DELETE` | `/catalog`, `/catalog/<id>`, `/catalog/<id>.gif?panel=`, `/catalog/<id>.py` | **The library every visual lives in** (0.6.0). Two roots, one list: the seed set baked into the image (`catalog/` here — the old led-picker PVC, mirrored once; `origin: seed`, cannot be deleted) and the writable set on the pod's PVC (`$DATA_DIR/catalog/`, `origin: user`), same layout (`registry.json`, `gifs/` 64×32, `gifs-s3/` 64×64, `src/`), a user entry shadowing a seed one by id. `PUT /catalog/<id>.gif` (image/gif, 64×32 → the S3 version is derived by row-doubling, `catalog/make_s3.py`'s method; or 64×64 for an S3-only asset), `PUT /catalog/<id>` `{name, description, tags}`, `PUT /catalog/<id>.py` the generator source. This is how hermes' "generate me a …" ends up in the UI: render, three PUTs, then `POST /p/<panel>/show {"kind":"catalog","name":<id>}` — one flash write, landing on the device fetch. Entries list per-panel `assets` (no asset = not for that panel); `/shows` carries them with `current` when the served bytes match and the board sits on `server`. |
 | `GET` | `/pattern/<name>/preview.gif?panel=` | A 2 s / 12 fps bake of a generator at that panel's geometry — the library thumbnail for patterns. First call renders (1–3 s), then cached. |
-| `POST` | `/p/<panel>/show {"kind":"stream"}` | **Live frames from the pod** (0.7.0): `name` is a pattern (`knobs`: `fps` 5–30, `cap` brightness 0.1–1, `text`, `bg`) or `stop`. One thread renders with `ledwall.gen` at the panel's geometry and writes RGB565 frames to the board's TCP frame port (`STREAM_HOST_<ID>:5001`, env; S3 only — the M4 has no frame port, and the pod needs the Multus leg onto the boards' WiFi, see homelab `values/microk8s.yaml`). Landed = the board's socket took 10 frames; `409` when nothing listens (board off, on USB); any other show stops a running stream first because frames on `:5001` preempt every slot. `status.stream` carries `{name, knobs, sent, dropped, fps, connected}`; `now` becomes `stream:<name>`. The board hands the panel back 3 s after the last frame. |
+| `POST` | `/p/<panel>/show {"kind":"stream"}` | **Live frames from the pod** (0.7.0; 0.8.0 adds sources and in-place knobs). `name` is a pattern (`knobs`: `text`, `bg`), **`fx:<effect>`** (the effect run on the server under the simulator — no board budget, all its `KNOBS` live), or `stop`; every stream also has `fps` (1–30) and `cap` (brightness 0.1–1). One thread pulls frames from the source (`ledwall/live.py`) at the panel's geometry and writes RGB565 to the board's TCP frame port (`STREAM_HOST_<ID>:5001`, env; S3 only — the M4 has no frame port; the pod reaches the boards' WiFi through its Multus leg, see homelab `values/microk8s.yaml`). Landed = the board's socket took 10 frames; `409` when nothing listens (board off, on USB). **Posting the same `kind`+`name` again applies the knobs in place** (`updated: true`, no restart); any *other* show stops the stream first because frames on `:5001` preempt every slot. `status.stream` carries `{kind, name, knobs, sent, dropped, fps, connected, error?, traceback?}`; `now` becomes `stream:<name>`. The board hands the panel back 3 s after the last frame. **Nothing here touches the board's flash** — this is where changing content belongs. |
+| `POST` | `/p/<panel>/show {"kind":"live"}` | **A live script** (0.8.0): `name` is a script id from `/live`; `knobs` its `KNOBS` plus `fps`/`cap`. The script runs in its own worker process (`python -m ledwall.live --worker`), 8 s to start and 2 s per frame or it is killed; a script that fails answers `422 {error, traceback}` so its author (hermes) can fix it. Same evidence, same in-place knob updates, same `stop` as `stream`. Contract: [`live/README.md`](live/README.md). |
+| `POST` | `/p/<panel>/knob {"stream"\|"live": NAME}` | Change one knob on the **running** stream in place — `{"live":"ticker","knob":"MESSAGE","value":"DINNER"}`, `{"stream":"fx:aurora","knob":"PEAK","value":120}`, `fps`/`cap` on any. `202 {value}` coerced; `409` when that is not what is running; `400` unknown knob / bad value. (The `{"fx": …}` form still tunes an effect running *on the board*.) |
+| `GET`/`PUT`/`DELETE` | `/live`, `/live/<id>`, `/live/<id>.py`, `/live/<id>/preview.gif?panel=&KNOB=` | The live-script library (0.8.0): seed set baked into the image (`live/` here: `clock`, `ticker`; `origin: seed`, undeletable) plus the writable set on the PVC (`$DATA_DIR/live/`, `origin: user`). `PUT` body = the script (text/x-python, ≤ 256 KB); it is **run once** (import, `start`, frame 0) before it is accepted — `200 {id, doc, knobs, fps, origin}` or `422 {error, traceback}`. `GET /live` lists `{id, origin, doc, knobs, fps}`, each derived from a real run. The preview runs the script for a few seconds with the given knob values. |
 | `GET` | `/p/<panel>/current.gif` | The data plane: what that board fetches when its stream says `NEW`. Strong `ETag`, `304` on `If-None-Match`, `404` before that panel's first bake. |
 | `GET` | `/status` | `{"panels":{"m4":{…},"s3":{…}}}`. Each entry carries `etag, bytes, seconds, updated_at, source, width, height, geometry, cap_bytes, device, slots, slots_at, streams`; `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar; `device` is `{flash_free, last_seen}` from that board's `X-Flash-Free` header, or `null` if it has never checked in; `slots` is `[{kind, index, name, current}]` from its last `X-Slots` (null for the M4, which does not send one); `streams` is the number of `/stream` holds right now; `fetched` is `{etag, at}` of the device's last `200` on `current.gif` and `current` the slot its last report marked `*` — the two facts `/show` waits on. |
 | `GET` | `/p/<panel>/status` | Just that panel's entry. |
