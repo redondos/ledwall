@@ -770,7 +770,7 @@ def stream_line(line):
     server (same grammar as :5002, resolved by ctl_apply, so the UI can pick
     an on-board effect or a gif from anywhere). Unknown lines are logged and
     ignored (forward compat)."""
-    global srv_got_new, srv_got_bye, srv_got_ctl
+    global srv_got_new, srv_got_bye, srv_got_ctl, ctl_target
     if line == b"PING":
         return
     if line.startswith(b"NEW "):
@@ -779,6 +779,12 @@ def stream_line(line):
     elif line == b"BYE":
         srv_got_bye = True
     elif line.startswith(b"CTL "):
+        # Clear the previous command's target first, as ctl_poll does: a
+        # knob `set` must not re-fire the last slot switch (seen 2026-10-24:
+        # every slider move dropped the stream and re-entered the old slot).
+        # Unless a switch from this same burst is still waiting to be taken.
+        if not srv_got_ctl:
+            ctl_target = None
         reply = ctl_apply(line[4:].decode())
         print("srv: stream %s -> %s" % (line.decode(), reply))
         if reply.startswith("ok") and ctl_target is not None:
