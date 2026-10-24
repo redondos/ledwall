@@ -116,7 +116,10 @@ CF_ACCESS_SECRET = os.getenv("CF_ACCESS_CLIENT_SECRET")
 # Server push: the panel holds GET /stream open and the server writes one
 # line the moment a bake lands. Native ESP32-S3 Wi-Fi keeps the socket local
 # to the main processor; one non-blocking read runs per STREAM_CHECK_S.
-STREAM_CHECK_S = 1.0  # between read probes; one frame absorbs the cost
+STREAM_CHECK_S = 0.3  # between read probes; one frame absorbs the cost.
+#   Was 1.0: a knob slider in the UI then lagged up to a second behind the
+#   hand moving it (2026-10-24). A non-blocking recv on the native socket is
+#   microseconds, so three probes a second cost nothing visible.
 STREAM_RETRY_S = 10.0  # first reconnect delay; doubles per consecutive
 #   failure (10 -> 20 -> 40 -> 60), because a black-holed server costs
 #   HTTP_TIMEOUT_S of frozen panel per attempt. Any success resets it.
