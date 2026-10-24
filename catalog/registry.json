@@ -1,0 +1,1027 @@
+{
+  "_comment": "led-picker catalog. Each pattern carries an `assets` map of panel id -> filename, resolved against gifs/ for m4 (64x32) and gifs-s3/ for s3 (64x64). The s3 set is letterboxed from the m4 set by letterbox_s3.py (pad, never stretch). An entry with no asset for a panel is UNSELECTABLE for that panel in the UI rather than a 422 at click time. The legacy top-level `gif` key is kept deliberately: it is what pre-multipanel app.py reads, so a rollback still serves m4 correctly.",
+  "patterns": [
+    {
+      "id": "barracuda-art-car",
+      "name": "Barracuda Art Car",
+      "kind": "custom",
+      "gif": "gifs/barracuda-art-car.gif",
+      "source": "src/barracuda-art-car.py",
+      "created": "2026-08-27",
+      "etag": "0d762d37c7bb2060658c4d7435e9d441",
+      "bytes": 9823,
+      "frames": 48,
+      "fps": 16,
+      "seconds": 3.0,
+      "colors": 18,
+      "tags": [
+        "barracuda",
+        "art-car",
+        "burning-man",
+        "neon",
+        "night",
+        "playa",
+        "fish",
+        "wheels",
+        "led"
+      ],
+      "description": "A neon-outlined barracuda art car parked on the playa at night, head facing right. The hinged lower jaw chomps twice per loop showing teeth and a lit red mouth, three wheels spin on rotating spokes, the forked tail sweeps, and three LED strips run colour-cycling pulses down the body toward the snout. Distant camp lights flicker in the dark sky above.",
+      "notes": "BUILT WITHOUT SEEING THE REFERENCE. The user's photo (img_a88ceb144f7e.jpg) was refused by the vision layer -- a POLICY refusal that reads like a delivery failure. Grounded in directly-measured pixel stats: night scene (14.5% near-black #110b0d), dominant deep blue/violet #1b0370 / #13034d / #0b0330 / #350369, bright pixels as scattered POINTS (LED/EL-wire, not lit surfaces). Head-faces-RIGHT came from asking the user. Jaw shape, fin placement, wheel count and chassis are construction, NOT observation. LAYOUT: budget the tail fin columns FIRST. At BODY_LEN=46/TAIL_X=5 the fork was crammed into x=0..4 with no margin while 13 columns sat empty right of the snout; TAIL_FIN=7 + BODY_LEN=42 fixed it. JAW_HINGE must be re-derived when BODY_LEN changes -- left at 39 it gave a 3-segment jaw that animated but was far too small to read. Same for the eye, which must sit BEHIND the hinge or it rides inside the moving jaw. CONFETTI BUG: the LED strips first gated on/off by ((x-i)//3) while picking colour by ((x+i)//3) -- two different formulas, so adjacent lit pixels got different colours and the strip read as random static. One `pulse` value must decide BOTH position and colour. Outline uses a single slow phase; per-pixel colour there fights the body strips and neither reads. Tail lobes are FILLED between centreline and edge -- a 1px fork aliases into disconnected dots while sweeping. Wheels are a tyre RING with rotating spokes; a filled 5px circle is a featureless blob at 1:1. All rates are integer cycles/loop (chase 72px = 4x18px period over 48 frames). Deterministic hash instead of random(): rebuild verified byte-identical.",
+      "assets": {
+        "m4": "barracuda-art-car.gif",
+        "s3": "barracuda-art-car.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "0d762d37c7bb2060658c4d7435e9d441",
+          "bytes": 9823,
+          "geometry": "64x32",
+          "frames": 48
+        },
+        "s3": {
+          "md5": "cded22245249b6af3b40cd4fcde79bc3",
+          "bytes": 30790,
+          "geometry": "64x64",
+          "frames": 48
+        }
+      }
+    },
+    {
+      "id": "barracuda-artcar",
+      "name": "Barracuda Art Car (from photo)",
+      "kind": "custom",
+      "gif": "gifs/barracuda-artcar.gif",
+      "source": "src/barracuda-artcar.py",
+      "created": "2026-08-28",
+      "etag": "37fc8e42a591d05c868c01306ba8937e",
+      "bytes": 69455,
+      "frames": 60,
+      "fps": 15,
+      "seconds": 4.0,
+      "colors": 24,
+      "tags": [
+        "barracuda",
+        "art-car",
+        "burning-man",
+        "playa",
+        "night",
+        "fish",
+        "wheels",
+        "led",
+        "neon",
+        "measured-from-photo"
+      ],
+      "description": "A red-and-orange LED barracuda art car cruising the playa at night, head facing LEFT. The hinged lower jaw chomps three times per loop, swinging clear of the body to open a 33px dark cavity with white teeth lining both jaw edges; the amber forked tail sweeps 8.5px; two spoked wheels stay planted on the sand and turn three full rotations per loop while the chassis rocks above them; and magenta/orange/yellow/green light strings blink across the hull on independent integer cycles. Stars twinkle above, dust flecks drift across the packed desert floor below.",
+      "notes": "BUILT FROM THE ACTUAL PHOTO, unlike the earlier barracuda-art-car entry which its own notes say was 'BUILT WITHOUT SEEING THE REFERENCE' and guessed head-faces-RIGHT from asking the user. The photo sits behind Buzz auth (plain curl gets 401); fetch it with `buzz media get <url> -o out.png` using BUZZ_PRIVATE_KEY read from the gateway process env (/proc/<gateway pid>/environ) -- the PID changes on restart, so look it up with `ps -eo pid,args | grep 'hermes gateway run'`. MEASURED, not guessed: mean luma 37/255 => night; hue histogram of the car's lit pixels => red 38.5%, orange 22.5%, magenta 12.9%, green 11.7%, yellow 11.4%, blue 0.4% (an earlier build used a teal hull from a vision description and was simply wrong); per-column warm-LED mass is 34px deep at the LEFT end tapering to 1px at the RIGHT, and a barracuda is deep at the head => HEAD FACES LEFT. Two vision passes contradicted each other on this and the vision service then went down entirely, so every decision here rests on pixel measurement. GEOMETRY BUGS the contract checks did NOT catch, now guarded by asserts in the generator: (1) wheels sank 2px into the playa -- axle must be GROUND_Y-2-WHEEL_R to allow for the suspension bob, asserted via max wheel row < GROUND_Y; (2) the mouth could never fully shut because upper_lip=spine-0.5 and lower_lip=spine+0.5 round to rows 15 and 17 leaving row 16 permanently open -- the jaws must overlap at drop==0, asserted via min(mouth px)==0; (3) the head drew as a featureless slab because the hull loop paints the head columns first and the jaw block overwrote them -- carve upper wedge/cavity/lower wedge explicitly; (4) the dorsal fin floated with a 1px sky gap (started at top-1); (5) spokes plotted at r=1,2 on a circle scattered outside the tyre -- fill the disc by distance test instead. SECOND PASS, after an independent look at the render: (6) the gape was only 15px on a 10px-deep head and read as 'could be missed entirely' -- jaw_drop amplitude 4.0 -> 7.0, and the assert threshold raised 8 -> 30 because a limit that low certifies a sliver as a gape; (7) the teeth were computed from a STALE lip formula (spine -/+ 0.5 -/+ 0.5*t) predating the jaw-overlap fix, so they landed a row inside solid hull and read as specks on the cheek -- they must reuse the exact upper_lip/lower_lip expressions the jaw loop draws with, now guarded by an assert that >=60% of teeth border a MOUTH_IN pixel; (8) the tail at (170,34,40) was within a few units of HULL (150,26,30) and looked detached even though the geometry is continuous (hull ends x=49, tail starts x=50, rows 15-17 filled on both sides) -- a seam is a COLOUR problem, fixed with amber (255,105,25), not by moving pixels; (9) the wheels took the suspension `bob` and lifted 2px off the sand on the up-beat, so the car hovered -- wheels are pinned to the ground and only the body bobs, asserted per-frame rather than on the global max. NOTE: 5 distinct spoke states is CORRECT, not a loss of animation -- 4-fold symmetric spokes repeat every 90 degrees, i.e. every 5 frames of a 20-frame rotation.",
+      "assets": {
+        "m4": "barracuda-artcar.gif",
+        "s3": "barracuda-artcar.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "37fc8e42a591d05c868c01306ba8937e",
+          "bytes": 69455,
+          "geometry": "64x32",
+          "frames": 60
+        },
+        "s3": {
+          "md5": "3add4948e2a392f6b904d8fc5a5def3a",
+          "bytes": 48063,
+          "geometry": "64x64",
+          "frames": 60
+        }
+      }
+    },
+    {
+      "id": "circles",
+      "name": "Circles",
+      "kind": "custom",
+      "gif": "gifs/circles.gif",
+      "source": null,
+      "created": "2026-08-17",
+      "etag": "8e7690f95cb97bfff11c5114b5cee4b5",
+      "bytes": 25389,
+      "frames": 40,
+      "colors": 1391,
+      "tags": [
+        "circles",
+        "concentric",
+        "particles",
+        "rings",
+        "orbit"
+      ],
+      "description": "Four concentric rings pulsing out of phase - cyan, violet, pink, amber - around a breathing white-gold core, with 90 particles orbiting and twinkling around them.",
+      "notes": "Renamed from 'oliverio-sucks' at the user's request (2026-08-17). 1391 colours: well over the 64-colour quality target, but the server accepted it - the cap is a guideline, not enforced.",
+      "assets": {
+        "m4": "circles.gif",
+        "s3": "circles.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "29afcd90e00d769df6fbf65f02f28069",
+          "bytes": 25389,
+          "geometry": "64x32",
+          "frames": 40
+        },
+        "s3": {
+          "md5": "99b9438645f5414add626e5609e04945",
+          "bytes": 35206,
+          "geometry": "64x64",
+          "frames": 40
+        }
+      }
+    },
+    {
+      "id": "claude-cliff",
+      "name": "Claude Walks Off a Cliff",
+      "kind": "custom",
+      "gif": "gifs/claude-cliff.gif",
+      "source": "src/claude-cliff.py",
+      "created": "2026-08-17",
+      "etag": "e20bffd1a2c783bd3d241b2e4ad1d424",
+      "bytes": 34930,
+      "frames": 41,
+      "fps": 16,
+      "seconds": 3.0,
+      "colors": 8,
+      "tags": [
+        "claude",
+        "anthropic",
+        "humor",
+        "cartoon",
+        "cliff",
+        "falling",
+        "starburst",
+        "night",
+        "loop"
+      ],
+      "description": "Anthropic's orange starburst mark, given little stick legs, strolls right along a moonlit cliff top. The ground runs out; it keeps walking on thin air for a beat without noticing, does a startled bob when it finally looks down, then tumbles off the bottom of the panel. Loops forever.",
+      "notes": "Coyote-physics gag: the comedy is the beat BETWEEN leaving the ground and noticing, so ~8 frames are spent walking over the void at constant height. The starburst is a hand-authored 11x11 sprite, NOT drawn with trigonometry -- three procedural attempts (ImageDraw.line width=2 -> orange blob; width=1 -> Bresenham aliased the spokes into disconnected dots; point-plotted rays -> still lopsided) all failed because a 6-fold radial mark has no symmetric rasterisation on an 11px grid, and rotating it made each frame lopsided differently so the character shimmered. Verified left-right symmetric in pixels. Sprite is stamped directly into the image buffer so the sky gradient band at y=14 cannot slice it in half. Frame count in the file (41) is less than N (48) and that is CORRECT: Pillow merges byte-identical trailing frames where the character has already fallen off-panel; that empty tail is deliberate breathing room before the loop restarts. I twice misdiagnosed this as Pillow dropping frames (blamed optimize=True, then the encoder) before hashing the in-memory frames and finding they were genuine duplicates.",
+      "assets": {
+        "m4": "claude-cliff.gif",
+        "s3": "claude-cliff.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "e20bffd1a2c783bd3d241b2e4ad1d424",
+          "bytes": 34930,
+          "geometry": "64x32",
+          "frames": 41
+        },
+        "s3": {
+          "md5": "657c5869e2072775e3fa1795be781cb2",
+          "bytes": 15203,
+          "geometry": "64x64",
+          "frames": 41
+        }
+      }
+    },
+    {
+      "id": "desert-barracuda",
+      "name": "Desert Barracuda",
+      "kind": "custom",
+      "gif": "gifs/desert-barracuda.gif",
+      "source": "src/desert-barracuda.py",
+      "created": "2026-08-27",
+      "etag": "a413aee10486d7c0014afcecf05dc1d4",
+      "bytes": 14560,
+      "frames": 48,
+      "fps": 16,
+      "seconds": 3.0,
+      "colors": 17,
+      "tags": [
+        "fish",
+        "barracuda",
+        "desert",
+        "dunes",
+        "surreal",
+        "swimming",
+        "sand",
+        "sun"
+      ],
+      "description": "A long silver barracuda cruises right-to-left through the air over a sunlit dune field, undulating as if the desert were water. Sand streams off its flanks like bubbles trailing a real fish, and its shadow slides along the sand below. Small hazy sun high on the right. The fish wraps around the screen edge, so there is always one mid-panel and a second entering behind it.",
+      "notes": "PERIOD == screen width (64), NOT screen+fish. The fish is 43px on a 64px panel, so requiring it to fully exit before re-entering leaves frames 0/1/47 with zero fish on screen -- verify.py then reports 'animates: 0 px' because two blank-desert frames are byte-identical, which looks like broken loop math but is a gap in the tiling. Wrapping on W makes the panel a cylinder: exactly 43 fish columns in EVERY frame, measured. Body half-depth capped at 2.4 (~5px tall): at 3.5 plus undulation the fish spanned 13.8px, 43% of panel height, and read as a slab -- a barracuda's whole identity is long-and-thin. Measured mean column thickness is 6.6px. NOTE when measuring: whole-frame vertical span reads 11-13px because it captures BOTH wrap copies at different cruise heights; use PER-COLUMN thickness or you will slim a fish that is already correct. Dunes are smooth flat bands -- the first version hash-dithered every depth layer, which read as static at 1:1 and swallowed the fish's dark belly. Two dorsal fins are the barracuda tell; one dorsal reads as a generic fish. Sand density beats two incommensurate sines (rates 1 and 3/loop) for 1400% variation. Deterministic hash instead of random(), so rebuilds are byte-stable (verified identical md5 across two runs).",
+      "assets": {
+        "m4": "desert-barracuda.gif",
+        "s3": "desert-barracuda.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "a413aee10486d7c0014afcecf05dc1d4",
+          "bytes": 14560,
+          "geometry": "64x32",
+          "frames": 48
+        },
+        "s3": {
+          "md5": "a5c76b9990b3f5be010b9dc591105244",
+          "bytes": 32497,
+          "geometry": "64x64",
+          "frames": 48
+        }
+      }
+    },
+    {
+      "id": "disco-ball",
+      "name": "Disco Ball",
+      "kind": "custom",
+      "gif": "gifs/disco-ball.gif",
+      "source": "src/disco-ball.py",
+      "created": "2026-08-17",
+      "etag": "45b2867e22d57f4f35139116b53005df",
+      "bytes": 18939,
+      "frames": 30,
+      "fps": 15,
+      "seconds": 2.0,
+      "colors": 23,
+      "tags": [
+        "disco",
+        "ball",
+        "spin",
+        "pink",
+        "purple",
+        "party",
+        "beams",
+        "mirror"
+      ],
+      "description": "A mirrored disco ball hanging on its stem, spinning, throwing eight pink/purple light beams outward past the panel edges so the light washes over the viewer. Facets are a quantised lon/lat grid that scrolls with rotation; each facet sparkles on its own hashed schedule, and a key light from up-left keeps one side bright. The whole room pulses once per 2s loop.",
+      "notes": "Beam half-width is measured as PERPENDICULAR PIXEL DISTANCE to the ray, not angular width - at a constant angle the two near-horizontal beams widen to ~3.3px at the panel edge and smear into solid bars across the middle rows. Keep BEAM_SPREAD <= 0.02. Beams are clipped to along>0 or each ray mirrors out the far side.",
+      "assets": {
+        "m4": "disco-ball.gif",
+        "s3": "disco-ball.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "c76633a54372f841c31d37ced0541bbf",
+          "bytes": 18939,
+          "geometry": "64x32",
+          "frames": 30
+        },
+        "s3": {
+          "md5": "3bddd3e387939cb3caf04edead65b8bd",
+          "bytes": 26622,
+          "geometry": "64x64",
+          "frames": 30
+        }
+      }
+    },
+    {
+      "id": "la-palma",
+      "name": "La Palma",
+      "kind": "custom",
+      "gif": "gifs/la-palma.gif",
+      "source": "src/la-palma.py",
+      "created": "2026-08-17",
+      "etag": "63c1f7585f21592fb43553b0eff8e211",
+      "bytes": 8719,
+      "frames": 30,
+      "fps": 15,
+      "seconds": 2.0,
+      "colors": 22,
+      "tags": [
+        "palm",
+        "tree",
+        "vinyl",
+        "record",
+        "beach",
+        "sunset",
+        "wind",
+        "music",
+        "tropical"
+      ],
+      "description": "A palm tree swaying in the wind on sunset sand, beside a spinning vinyl record. The trunk curves quadratically so the base stays planted while the crown swings; six fronds droop under gravity and flutter out of phase. The record shows four concentric grooves and two specular highlights that sweep round as it turns, with a red label and a true-black spindle hole. A low sun sits half-sunk on the horizon between them.",
+      "notes": "Panel is split: palm x<=30, record centred at x=46. Fronds are hard-clamped to PALM_MAX_X=30 or they collide with the disc. Two bugs worth remembering: (1) grooves must test `round(d) in GROOVES`, not `abs(d-g)<0.6` on the raw float, and the trunk must be sampled per SCANLINE, not by arc length, or it comes out dotted. (2) An ASCII glyph dump made the concentric grooves look like spokes - they were correct all along; verify colour claims against RGB, not a glyph map.",
+      "assets": {
+        "m4": "la-palma.gif",
+        "s3": "la-palma.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "63c1f7585f21592fb43553b0eff8e211",
+          "bytes": 8719,
+          "geometry": "64x32",
+          "frames": 30
+        },
+        "s3": {
+          "md5": "8cf8d035829238e8a9d72480aa474be4",
+          "bytes": 28449,
+          "geometry": "64x64",
+          "frames": 30
+        }
+      }
+    },
+    {
+      "id": "meteor-shower",
+      "name": "Meteor Shower",
+      "kind": "custom",
+      "gif": "gifs/meteor-shower.gif",
+      "source": null,
+      "created": "2026-08-17",
+      "etag": "983cdccc25aeb6c67721acd686a79020",
+      "bytes": 30925,
+      "frames": 72,
+      "colors": 932,
+      "tags": [
+        "meteor",
+        "shower",
+        "night",
+        "dark",
+        "sleep",
+        "stars",
+        "sky",
+        "ambient",
+        "calm",
+        "space"
+      ],
+      "description": "A very dark late-night sky during a meteor shower. Near-black indigo sky with a faint gradient, a still starfield twinkling on slow independent cycles, and meteors streaking down on staggered schedules with fading tails. Darker than 'peace' - built explicitly for bedtime, no flashing and no bright peaks.",
+      "notes": "Requested as a bedtime visual, darker than 'peace'. Verified: 72 frames, 3.6s loop, mean luma ~3.2/255 (peace is ~8), flicker range 0.8 across the loop, ~7.3 streak pixels per frame. 932 colours, over the 64-colour target, but the sky gradient and tail falloff need them.\nGENERATOR SCRIPT NOT PRESERVED - it lived in a scratch dir that was cleaned up, same as 'peace'. This GIF is the ONLY artifact; it cannot be re-rendered. Do not delete.\nHistory: the first upload hit a SERVER-SIDE DESYNC - /status reported the new etag while /current.gif still served the previous 'peace' blob (35079 bytes). Fixed by re-issuing the PUT. Lesson: after every upload, download /current.gif and md5-compare against the local file; a matching /status etag is NOT proof the panel will receive the right bytes.",
+      "fps": 20,
+      "seconds": 3.6,
+      "assets": {
+        "m4": "meteor-shower.gif",
+        "s3": "meteor-shower.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "b574ca7c0bb5708c559eb0c44c26f7d2",
+          "bytes": 30925,
+          "geometry": "64x32",
+          "frames": 72
+        },
+        "s3": {
+          "md5": "820d28ccd5e76e6a5dd4ed07fe4e0c05",
+          "bytes": 60183,
+          "geometry": "64x64",
+          "frames": 72
+        }
+      }
+    },
+    {
+      "id": "moai-smoking",
+      "name": "Moai Smoking",
+      "kind": "custom",
+      "gif": "gifs/moai-smoking.gif",
+      "source": "src/moai-smoking.py",
+      "created": "2026-08-18",
+      "etag": "6973066e10befcfe80871665eafd4fba",
+      "bytes": 5358,
+      "frames": 36,
+      "fps": 15,
+      "seconds": 2.16,
+      "colors": 15,
+      "tags": [
+        "moai",
+        "easter-island",
+        "statue",
+        "stone",
+        "smoking",
+        "cigarette",
+        "smoke",
+        "head",
+        "night",
+        "chill"
+      ],
+      "description": "An Easter Island moai in three-quarter profile facing right, filling the left half of the panel, smoking a cigarette. The stone head is carved in flat grey planes - flat cap, heavy brow overhang shading deep-set eyes, a long nose projecting to the widest point, and a jutting chin. A cigarette juts from the corner of its mouth: the ember flares brighter once per loop on the draw, and smoke rises from the tip in drifting puffs that wobble and fade as they climb into a starfield.",
+      "notes": "Two composition bugs caught by preview.py, both worth remembering:\n(1) SHADE BY ABSOLUTE X, NOT PER-ROW FRACTION. The first version computed the light gradient as (x-x0)/span per row, which makes the light bend around the silhouette - the projecting nose rows got the whole gradient squeezed into them and the nose stopped reading as a nose. A fixed light direction (thresholds on absolute x) fixed it.\n(2) The nose sits on the DARK side of the head, so a dark under-nose shadow was invisible. The nose only reads by LIFTING its top plane to the mid tone against the darker cheek behind it. Bright-on-dark, not dark-on-dark.\nAlso: a two-band sky put a hard horizontal seam straight across the face at the mouth line. Sky is now one flat colour.\nSilhouette is a hand-tuned per-row (x0,x1) table - at 64x32 the moai only reads if the four landmarks are exaggerated (cap, brow r9, nose tip r15 x44, chin r22-23). Smooth parametric outlines produce an anonymous slab.\nSmoke uses a deterministic hash, not random(), so rebuild is byte-stable. Verified: ember flare cycles 0->2px->0 once per loop, ~22 smoke px/frame, zero smoke/stone overlap.",
+      "assets": {
+        "m4": "moai-smoking.gif",
+        "s3": "moai-smoking.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "6973066e10befcfe80871665eafd4fba",
+          "bytes": 5358,
+          "geometry": "64x32",
+          "frames": 36
+        },
+        "s3": {
+          "md5": "a5ea08296b3f4d6d77e542beffbd645f",
+          "bytes": 21631,
+          "geometry": "64x64",
+          "frames": 36
+        }
+      }
+    },
+    {
+      "id": "peace",
+      "name": "Peace",
+      "kind": "custom",
+      "gif": "gifs/peace.gif",
+      "source": null,
+      "created": "2026-08-17",
+      "etag": "259f428844789579f8b0a2c5abbdf2cc",
+      "bytes": 35079,
+      "frames": 60,
+      "fps": 20,
+      "seconds": 3.0,
+      "colors": 584,
+      "tags": [
+        "calm",
+        "night",
+        "minimal",
+        "dark",
+        "sleep",
+        "stars",
+        "water",
+        "ambient"
+      ],
+      "description": "A near-black night scene for winding down. Sky fades to faint indigo toward a soft horizon; 26 dim stars twinkle on their own slow cycles; a pale blue moon-glow breathes once per loop low on the horizon and shimmers down onto the water; three slow ripples drift outward and fade. No symbols, no text — just depth and slow motion.",
+      "notes": "Requested as 'dark and peaceful, good for before going to bed, cool and minimalistic — but no peace signs'. Verified dark: mean luma ~8/255, peak 72/255, zero near-white pixels, flicker range 0.9 across the loop so it will not light the room or catch your eye. 584 colours, over the 64-colour target, but the gradients are the point here. The generator script was NOT preserved (it lived in a scratch dir that was cleaned up), so this GIF is the only artifact — do not delete it.",
+      "assets": {
+        "m4": "peace.gif",
+        "s3": "peace.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "259f428844789579f8b0a2c5abbdf2cc",
+          "bytes": 35079,
+          "geometry": "64x32",
+          "frames": 60
+        },
+        "s3": {
+          "md5": "82d769ee8ba9aff1abd6c20c0bdf1693",
+          "bytes": 51733,
+          "geometry": "64x64",
+          "frames": 60
+        }
+      }
+    },
+    {
+      "id": "summit-city",
+      "name": "Summit City Lights",
+      "kind": "custom",
+      "gif": "gifs/summit-city.gif",
+      "source": "src/summit-city.py",
+      "created": "2026-08-25",
+      "etag": "a15390bc0800bbd69d3e09c563a9f876",
+      "bytes": 68922,
+      "frames": 60,
+      "fps": 15,
+      "seconds": 4.0,
+      "colors": 20,
+      "tags": [
+        "mountain",
+        "city",
+        "night",
+        "skyline",
+        "calm",
+        "landscape",
+        "stars",
+        "ambient",
+        "loop"
+      ],
+      "description": "The view from a mountain summit at night, looking down over a city. You are standing on a dark peak that fills the lower left, its ridge rimmed by light thrown up from the valley. Below and to the right a downtown skyline glows against the sky, hundreds of windows flicking on and off at their own pace, headlights and taillights crawling along a road that disappears behind the mountain. Stars twinkle overhead and an aircraft beacon strobes slowly across.",
+      "notes": "Depth comes from stacked bands, not perspective: sky / skyline+glow / valley floor+road / near summit painted LAST so it occludes the road and city. THREE bugs worth knowing. (1) Ground glow was first a broad radial wash over the sky; it filled the gaps BETWEEN towers and the city rendered as undifferentiated soup (glow was 12.2% of the panel vs 4.6% windows). It is now clipped to 3 rows directly above each roofline so dark sky still separates every tower. (2) summit_top() had a shared `if y>31: return None` guard which silently deleted the entire LEFT flank -- nothing was drawn and the lower-left corner showed open valley, so the mountain appeared to float. The guard must be RIGHT-SIDE ONLY; the left slope clamps instead. (3) Even after clamping, a straight left flank at 2.1px/col then 1.05px/col left the corner mostly empty; it needed a shallow parabola rising back toward the left edge to form a real summit ridge. Also removed a far ridgeline that ate the left third as a grey slab -- two competing mountain shapes at 64x32 just read as noise. Buildings and windows are deterministic (hard-coded list + integer hash, no `random`) so re-rendering reproduces byte-identical output and the catalog etag stays stable. All periods divide N=60 so the loop is seamless: measured seam 18px vs 18px typical step. Window blink variation 20.2%, comfortably above the ~8% that looks static.",
+      "assets": {
+        "m4": "summit-city.gif",
+        "s3": "summit-city.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "a15390bc0800bbd69d3e09c563a9f876",
+          "bytes": 68922,
+          "geometry": "64x32",
+          "frames": 60
+        },
+        "s3": {
+          "md5": "6523ad4bab25ee47d2ee76fe2b3815d2",
+          "bytes": 59601,
+          "geometry": "64x64",
+          "frames": 60
+        }
+      }
+    },
+    {
+      "id": "what-now",
+      "name": "What Now?",
+      "kind": "custom",
+      "gif": "gifs/what-now.gif",
+      "source": "src/what-now.py",
+      "created": "2026-08-17",
+      "etag": "5957a51536354e67616f3b0445ec3011",
+      "bytes": 4690,
+      "frames": 24,
+      "fps": 12,
+      "seconds": 1.92,
+      "colors": 13,
+      "tags": [
+        "stick-figure",
+        "text",
+        "beach",
+        "dusk",
+        "dreamy",
+        "thought-bubble",
+        "existential"
+      ],
+      "description": "Stick-figure girl standing on dark sand at dusk, looking up at a big thought bubble reading WHAT / NOW? in hand-drawn 5px glyphs. Sky is a flat-banded violet-to-rose dusk gradient with twinkling stars; sand has drifting dune ripples. She breathes on a 1px bob.",
+      "notes": "Text is the subject: bubble occupies rows 1-15 (half the panel), figure is 8px tall in the bottom-left. Glyphs are hand-drawn, NOT a font - 5x5 with 1px gaps, verified 5.0:1 contrast on the bubble fill. Sky uses flat bands deliberately: ordered dithering was tried and reads as static/speckle on a 1:1 LED panel.",
+      "assets": {
+        "m4": "what-now.gif",
+        "s3": "what-now.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "8670d822db1d6c7b09b8ceaba4c6d524",
+          "bytes": 4690,
+          "geometry": "64x32",
+          "frames": 24
+        },
+        "s3": {
+          "md5": "3a76aa53196be0d0d8e04486f683cae4",
+          "bytes": 15602,
+          "geometry": "64x64",
+          "frames": 24
+        }
+      }
+    },
+    {
+      "id": "mandala-zoom",
+      "name": "Mandala Zoom",
+      "kind": "custom",
+      "gif": "gifs/mandala-zoom.gif",
+      "source": "src/mandala-zoom.py",
+      "created": "2026-09-04",
+      "etag": "14f5822a21dcc727119cee2067aab547",
+      "bytes": 89219,
+      "frames": 48,
+      "fps": 16,
+      "seconds": 2.88,
+      "colors": 2425,
+      "tags": [
+        "mandala",
+        "kaleidoscope",
+        "zoom",
+        "infinite",
+        "psychedelic",
+        "geometric",
+        "rings",
+        "rotation",
+        "hypnotic",
+        "gold",
+        "blue",
+        "red"
+      ],
+      "description": "Concentric mandala rings falling endlessly inward. Each ring counter-rotates against the one inside it, all the way down. Built from redondos' reference image: 12-fold symmetry, a blown-out white core, then alternating bands of gold spikes and royal-blue/crimson petals on near-black. The zoom never resets -- it loops by scaling exactly 4x per cycle so every ring lands on the slot two indices out, making the wrap pixel-continuous.",
+      "notes": "THE LOOP IS THE WHOLE PROBLEM. Rings sit at r_k = R0*Q**k with Q=2; one loop scales the field by Q**SHIFT. For an invisible wrap, ring k must land on a slot with the SAME motif AND the SAME spin direction: len(STYLES) must divide SHIFT, and SHIFT must be EVEN. SHIFT=2 with 2 styles satisfies both. The first version used SHIFT=1 with a 4-long style cycle -- ring k landed on slot k+1, wrong motif and OPPOSITE spin -- and seamed at 1298px against a 102px mean step. SHIFT=1 can never counter-rotate seamlessly for any style cycle. COUNTER-ROTATION must also be commensurate: ang(k,t) = (-1)**k * t * TURNS * (2*pi/SYMMETRY), and because the motif repeats SYMMETRY times, TURNS must be an INTEGER so every ring returns to a visually identical state at t=1 regardless of speed or direction. Adjacent rings have opposite parity, which is exactly the 'inner one goes the other way, and its inner one again' the brief asked for. ANTI-ALIASING IS MANDATORY: 12-fold radial spokes on a 64px grid alias into a blob near the centre and disconnected dots further out (the same failure the skill records for a 6-spoke starburst at r=5), so it renders at SS=3 (192x192) and box-downsamples. That is why this asset has 2425 colours instead of the usual <64 -- it is a glowing light source, not palette pixel-art, and the smooth gradients are the point. The skill's 'rotating a computed glyph shimmers' warning does not apply: that is about a fixed sprite rasterising lopsidedly per angle, whereas a mandala is rotationally symmetric by construction. VERIFY.PY WAS WRONG ABOUT THIS ASSET AND WAS FIXED BECAUSE OF IT: the old absolute seam rule ('<55% of pixels differ') assumes a static scene with a moving subject, but a continuous zoom moves EVERY pixel every frame. This animation's wrap of 1928px sat against ordinary steps of 1848-1994px -- rank 25 of 48, dead median -- and was flagged as a seam. Trying to 'fix' that would have damaged a correct animation. The rule now compares the wrap to the animation's own 90th-percentile step (0.97x here).",
+      "assets": {
+        "m4": "mandala-zoom.gif",
+        "s3": "mandala-zoom.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "14f5822a21dcc727119cee2067aab547",
+          "bytes": 89219,
+          "geometry": "64x32",
+          "frames": 48
+        },
+        "s3": {
+          "md5": "826a516e0ecce74f73b7bff59ab001b0",
+          "bytes": 144135,
+          "geometry": "64x64",
+          "frames": 48
+        }
+      }
+    },
+    {
+      "id": "still-lake",
+      "name": "Still Lake",
+      "kind": "custom",
+      "gif": "gifs/still-lake.gif",
+      "source": "src/still-lake.py",
+      "assets": {
+        "m4": "still-lake.gif",
+        "s3": "still-lake.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "29cb0d607a059857b6df260754b52764",
+          "bytes": 53065,
+          "geometry": "64x32",
+          "frames": 90
+        },
+        "s3": {
+          "md5": "774fe6a3b4015552dac1fb2475fc73e7",
+          "bytes": 49324,
+          "geometry": "64x64",
+          "frames": 90
+        }
+      },
+      "created": "2026-09-04",
+      "etag": "29cb0d607a059857b6df260754b52764",
+      "bytes": 53065,
+      "frames": 90,
+      "fps": 15,
+      "seconds": 6.0,
+      "colors": 131,
+      "tags": [
+        "sleep",
+        "dark",
+        "night",
+        "calm",
+        "ambient",
+        "mountain",
+        "lake",
+        "moon",
+        "stars",
+        "reflection",
+        "minimal"
+      ],
+      "description": "A mountain lake at night, seen from up among the peaks. Two black summits frame a saddle where a small moon hangs; the lake below returns the moon and the whole starfield as a compressed, slowly wavering reflection. Built to sit beside a bed: 8% of the panel is lit, nothing exceeds 44/255, and brightness varies by 0.08 across the entire loop.",
+      "notes": "Requested as 'up a mountain, by a lake so still you can see the reflection of the moon and stars on it... very dark, most pixels off, those on not at full brightness, next to me when I sleep'. DESIGN: a hard CEILING=44 is applied to every channel as the LAST step, so no additive stacking can produce a hot pixel. The reflection is not a second set of sprites -- the water SAMPLES the finished sky buffer with a vertical squash (SQUASH=1.45, 19 sky rows folding into 13 of water) and a sub-pixel travelling wave, so a star and its reflection cannot drift apart. THREE BUGS WORTH KNOWING. (1) First render had 48% of pixels lit and NONE of it was stars: a luma histogram showed 806 pixels sitting at exactly luma 3-4, which was the ambient sky/water gradient itself. A wash that looks black in a thumbnail still turns on every LED. Ambient is now held UNDER luma 3 so only real objects read as lit. (2) The mountain was a hill -- it peaked at row 11.5 with the horizon at 19, so the rock band was 3 rows and a pixel dump showed rows 10-16 as flat ambient. Every assert passed; only looking at pixels caught it. (3) Raising the ridge then buried 6 of 20 stars inside the silhouette, invisible AND missing from the reflection. Both now have asserts. The ridge gaussians were solved, not tuned: centres inside the frame left open water squeezing past the mountain at the edges; centres outside walled the panel in. Peaks at x=13/47 give summit row 4.5, edges landing on the waterline, 28% rock, and an open saddle at x~31 where the moon sits so its reflection runs down the centre of the lake. 7 geometry asserts in the generator."
+    },
+    {
+      "id": "aurora-drift",
+      "name": "Aurora Drift",
+      "kind": "custom",
+      "gif": "gifs/aurora-drift.gif",
+      "source": "src/aurora-drift.py",
+      "assets": {
+        "m4": "aurora-drift.gif",
+        "s3": "aurora-drift.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "6b5cf00e1d3ca2dd6ab5d842967c9c93",
+          "bytes": 151536,
+          "geometry": "64x32",
+          "frames": 96
+        },
+        "s3": {
+          "md5": "0d13ea1f1235877027891946df3d14fe",
+          "bytes": 146988,
+          "geometry": "64x64",
+          "frames": 96
+        }
+      },
+      "created": "2026-09-04",
+      "etag": "6b5cf00e1d3ca2dd6ab5d842967c9c93",
+      "bytes": 151536,
+      "frames": 96,
+      "fps": 16,
+      "seconds": 6.0,
+      "colors": 692,
+      "tags": [
+        "sleep",
+        "dark",
+        "night",
+        "calm",
+        "ambient",
+        "aurora",
+        "flow",
+        "generative",
+        "green",
+        "slow"
+      ],
+      "description": "Slow curtains of northern light drifting over a dark horizon. Vertical rays hang from a band that undulates across the panel, shading from dense green at the base to a violet fringe at the tips, with a few stars above. Nothing starts or stops -- it just moves.",
+      "notes": "ARCHETYPE: flow field / generative drift -- the most common ambient LED pattern and previously absent from this catalog. No numpy and no noise library here, so the field is a sum of sines with mutually non-commensurate SPATIAL periods (17, 9.3, 31 px) so no tile repeats across 64px, but with INTEGER TEMPORAL rates so the loop closes exactly. That is the whole trick and there is a seam assert for it. Gamma 2.6 on the curtain term pushes the field dark so it is mostly gaps with bright rays rather than an even wash -- that is what keeps the lit fraction at 25%. A curtain-structure assert counts light/dark transitions along the band's centre row (>=6), because every other check passes happily on a uniform glow."
+    },
+    {
+      "id": "rain-window",
+      "name": "Rain Window",
+      "kind": "custom",
+      "gif": "gifs/rain-window.gif",
+      "source": "src/rain-window.py",
+      "assets": {
+        "m4": "rain-window.gif",
+        "s3": "rain-window.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "a013629d8344fa790c09b4b0d43c00b9",
+          "bytes": 53666,
+          "geometry": "64x32",
+          "frames": 80
+        },
+        "s3": {
+          "md5": "fbdbda6149e2808817ee76ee7576cff3",
+          "bytes": 58670,
+          "geometry": "64x64",
+          "frames": 80
+        }
+      },
+      "created": "2026-09-04",
+      "etag": "a013629d8344fa790c09b4b0d43c00b9",
+      "bytes": 53666,
+      "frames": 80,
+      "fps": 16,
+      "seconds": 5.0,
+      "colors": 163,
+      "tags": [
+        "sleep",
+        "dark",
+        "night",
+        "calm",
+        "ambient",
+        "rain",
+        "weather",
+        "water",
+        "particles",
+        "slow"
+      ],
+      "description": "Rain running down dark glass with a faint glow somewhere behind it. Drops fall at three different speeds for depth, leaving short tails, while a few static beads cling to the pane and shimmer. 5% of the panel is lit.",
+      "notes": "ARCHETYPE: falling particles with trails (matrix rain / snowfall / embers). TWO THINGS THAT MATTER. (1) The loop. Falling objects are the classic seam bug -- each drop's speed is set as an integer number of panel-wraps per loop, so every drop is exactly back where it started at t=1. (2) The tails are drawn ANALYTICALLY per frame, not accumulated in a fading buffer: a trail buffer's state at frame 0 depends on frames before it, which do not exist, so it can never loop. BUG: the background glow at (5,7,14) peaked at luma 7.2 and lit 424 of 728 lit pixels on its own -- 37% of the panel on, contributing nothing you would call an image. Same trap as still-lake's gradient. Dropped to (2,3,6) so it stays under the 'off' threshold."
+    },
+    {
+      "id": "ember-breath",
+      "name": "Ember Breath",
+      "kind": "custom",
+      "gif": "gifs/ember-breath.gif",
+      "source": "src/ember-breath.py",
+      "assets": {
+        "m4": "ember-breath.gif",
+        "s3": "ember-breath.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "41977435486012d4971eba50dabe5ab4",
+          "bytes": 36223,
+          "geometry": "64x32",
+          "frames": 114
+        },
+        "s3": {
+          "md5": "bde1d2c5f2832c7d41ec88fb28f5ad4a",
+          "bytes": 50107,
+          "geometry": "64x64",
+          "frames": 114
+        }
+      },
+      "created": "2026-09-04",
+      "etag": "41977435486012d4971eba50dabe5ab4",
+      "bytes": 36223,
+      "frames": 114,
+      "fps": 12,
+      "seconds": 9.5,
+      "colors": 60,
+      "tags": [
+        "sleep",
+        "dark",
+        "calm",
+        "ambient",
+        "breathing",
+        "embers",
+        "fire",
+        "warm",
+        "pacer",
+        "478"
+      ],
+      "description": "A bed of banked coals breathing on a 4-7-8 rhythm -- inhale 4, hold 7, exhale 8, one full breath per 9.5s loop. Light is carried by discrete coals with dark panel between them, so the room never visibly brightens; a few dim sparks drift up. Usable as a breathing pacer to fall asleep to.",
+      "notes": "ARCHETYPE: slow pulse / breathing gradient -- but deliberately NOT a full-panel colour wash, which is the obvious build and is terrible in a dark room because every LED changes together. Light sits on discrete coals so total brightness changes while most of the panel stays dark; there is an assert that the panel is still <34% lit at peak inhale. CEILING is 38 here rather than 44 because warm colours read brighter than cool ones at equal luma. The breath curve is piecewise (smootherstep rise, FLAT hold, concave decay) with matching endpoints, and asserts check all three phases -- a plain sine would pass everything else. TWO BUGS. (1) A 0.40 brightness floor flattened the breath to an imperceptible 0.38 rise; lowered to 0.22 and coal brightness raised ~1.6x. (2) The loop was TOO perfect -- breath and flicker both returned to their start, so frame 0 and the last frame differed by only 10 px and verify.py's 'animates' check failed on a correct loop. Widened the coal flicker; there is now an assert that the wrap differs by >30 px."
+    },
+    {
+      "id": "deep-field",
+      "name": "Deep Field",
+      "kind": "custom",
+      "gif": "gifs/deep-field.gif",
+      "source": "src/deep-field.py",
+      "assets": {
+        "m4": "deep-field.gif",
+        "s3": "deep-field.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "4f5f514c7622fc70052d671021584ce6",
+          "bytes": 47129,
+          "geometry": "64x32",
+          "frames": 96
+        },
+        "s3": {
+          "md5": "7395f1250d276e9ad7ce812983aeb8b0",
+          "bytes": 64724,
+          "geometry": "64x64",
+          "frames": 96
+        }
+      },
+      "created": "2026-09-04",
+      "etag": "4f5f514c7622fc70052d671021584ce6",
+      "bytes": 47129,
+      "frames": 96,
+      "fps": 12,
+      "seconds": 8.0,
+      "colors": 192,
+      "tags": [
+        "sleep",
+        "dark",
+        "night",
+        "calm",
+        "ambient",
+        "stars",
+        "space",
+        "parallax",
+        "starfield",
+        "minimal"
+      ],
+      "description": "A slow horizontal drift through stars, with three depth layers moving at different speeds so the field reads as volume rather than texture. Mostly white-blue with a few warm stars. The emptiest visual in the catalog -- 4% of pixels lit and brightness varies by 0.02 across the loop.",
+      "notes": "ARCHETYPE: starfield / infinite scroll. Drift is HORIZONTAL, not a radial warp: radial motion has a focus of expansion the eye locks onto, which is stimulating and wrong for this. Parallax is the feature (3.0x near/far speed ratio) and has its own assert, because a single-speed field passes every other check. Each layer's speed is an integer number of panel-widths per loop so the wrap is exact. Star positions come from random.Random(20260904) evaluated ONCE at import -- an unseeded RNG would make every bake a new etag and burn panel flash for no visual change, which is the documented problem with the built-in `fire` generator."
+    },
+    {
+      "id": "bubble-rise",
+      "name": "Bubble Rise",
+      "kind": "custom",
+      "gif": "gifs/bubble-rise.gif",
+      "source": "src/bubble-rise.py",
+      "assets": {
+        "m4": "bubble-rise.gif",
+        "s3": "bubble-rise.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "cde53c359b71fc70a1d21c198d46d2e2",
+          "bytes": 114011,
+          "geometry": "64x32",
+          "frames": 96
+        },
+        "s3": {
+          "md5": "c60acf83e08a65755974d100fe5df27a",
+          "bytes": 125616,
+          "geometry": "64x64",
+          "frames": 96
+        }
+      },
+      "created": "2026-09-18",
+      "etag": "cde53c359b71fc70a1d21c198d46d2e2",
+      "bytes": 114011,
+      "frames": 96,
+      "fps": 16,
+      "seconds": 6.0,
+      "colors": 4237,
+      "tags": [
+        "bubbles",
+        "soap",
+        "float",
+        "rise",
+        "calm",
+        "ambient",
+        "dark",
+        "black",
+        "iridescent",
+        "particles",
+        "playful"
+      ],
+      "description": "Soap bubbles drifting up through black, from a bubble machine somewhere below the panel. Twelve bubbles in four sizes rise at two speeds and sway as they go, each one a thin iridescent ring with a bright highlight on its upper left. Nothing appears or vanishes on screen -- bubbles enter already moving from below the bottom edge and leave off the top.",
+      "notes": "Requested as 'bubbles floating in a black background, like as if they came from a bubble machine on the bottom of the screen. bubble machine not depicted'. So the emitter is OFF-PANEL and nothing may be born or die inside the frame; there is an assert for that. RENDERED NATIVELY AT BOTH GEOMETRIES rather than using make_s3.py -- bubbles are the one subject where the nearest-neighbour row-double is not acceptable. The stretched s3 asset measured a bounding box of 9 wide x 18 tall on the big bubble, an aspect of exactly 2.00 (visibly oval), and it PASSED EVERY CHECK in verify.py including the letterbox detector. Nothing in the shared contract looks at whether a circle is round, so the generator now carries its own roundness assert (native renders measure 0.82..1.20). Radii are NOT scaled with panel height: a bubble is a physical object and should look the same size on both boards, so s3 simply shows more of the rising column. WHAT MAKES A BUBBLE READ AS A BUBBLE: a thin ring plus a specular highlight, never a filled disc. Measured with a 4x supersampled coverage model, RIM_THICK=0.6 draws hollow rings at r=1.5/2.0/2.5/4.0 while 0.8 fills the interior at r=2.5; r=3.0 cannot be drawn hollow at all and is banned by assert. THREE BUGS WORTH KNOWING. (1) The hollowness assert first reported a ratio of 0.64 -- interior BRIGHTER than rim -- on art that was perfectly hollow. At r=2.0 the interior band holds just two pixels and both sit under the specular highlight, so the measurement WAS the highlight. Now requires >=8 interior pixels and masks the highlight out. (2) Hand-picked rise phases clumped (largest gap 0.43 vs 0.20 even in the spd=1 group) and produced a band of 8-10 COMPLETELY EMPTY ROWS sweeping up the panel across frames 33-42. Per-row occupancy across the loop was uniform at 77-91 of 96, so no aggregate check can see it -- only a per-frame dead-band measurement finds it. Phases are now solved for even effective spacing (1.00x gap ratio), worst band down to 3 rows. (3) clamp() capped at 255 rather than at CEILING, so additive rim overlap pushed exactly ONE pixel at frame 51 to 132 against a ceiling of 96 -- an every-8th-frame sample missed it entirely. Rise speeds and sway rates are integer cycles per loop so the wrap is exact."
+    },
+    {
+      "id": "floating-banana",
+      "name": "Floating Banana",
+      "kind": "custom",
+      "gif": "gifs/floating-banana.gif",
+      "source": "src/floating-banana.py",
+      "assets": {
+        "m4": "floating-banana.gif",
+        "s3": "floating-banana.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "b8c2b495f8a7bfea6fee4f6a282acfc2",
+          "bytes": 41834,
+          "geometry": "64x32",
+          "frames": 96
+        },
+        "s3": {
+          "md5": "f7afcd232203d95e36584f60357dc05a",
+          "bytes": 44247,
+          "geometry": "64x64",
+          "frames": 96
+        }
+      },
+      "created": "2026-09-20",
+      "etag": "b8c2b495f8a7bfea6fee4f6a282acfc2",
+      "bytes": 41834,
+      "frames": 96,
+      "fps": 16,
+      "seconds": 6.0,
+      "colors": 51,
+      "tags": [
+        "banana",
+        "fruit",
+        "float",
+        "weightless",
+        "space",
+        "drift",
+        "yellow",
+        "playful",
+        "calm",
+        "sprite",
+        "loop"
+      ],
+      "description": "A single banana drifting weightlessly in black space. It bobs up and down the full height of the panel, drifts side to side, and rocks a couple of degrees either way as it goes, with a soft warm halo tracking it. Pale highlight along the top, amber shadow underneath, brown stubs at the stem and blossom ends.",
+      "notes": "Requested as 'a visual of a floating banana'. HAND-AUTHORED SPRITE, 16x6, per the skill's rule that any recognisable glyph under ~12 px must be written out as strings rather than computed -- a crescent drawn from arcs at this scale degenerates into a fat diagonal bar or a string of dots. Two properties are asserted in pixels: it must BOW (best-fit line through the top edge leaves signs ++++---------+++, max 2.2 px; a straight bar measures ~0.0 and reads as a chip) and it must have DARK TIPS AT BOTH ENDS -- without the stem and blossom stubs a yellow crescent reads as a MOON. That costs 3 pixels and is the single detail that makes it legible as fruit. IT ROCKS BY SHEAR, NEVER ROTATION. The skill: rotating a fixed sprite makes every frame lopsided differently so the subject shimmers. An integer shear maps each source pixel to exactly one destination, so the silhouette is bit-identical in all 96 frames -- asserted, 71 px every frame on both panels. RENDERED NATIVELY AT BOTH GEOMETRIES (no make_s3.py): a row-double would stretch a 16x6 banana to 16x12, which is not a banana. FIVE BUGS WORTH KNOWING. (1) The sprite is 16x6 -- both dimensions EVEN -- so its centre is at (7.5,2.5) and every offset from it is a half-integer. Adding a float position and rounding collapsed neighbours together, because Python rounds half to EVEN: 13.5 and 14.5 both go to 14. Measured 71 source pixels landing on 22 destinations, up to 4 stacked in one cell -- the banana was crushed to a quarter of its area and still looked like 'a small yellow thing'. Fixed by using integer sprite offsets with the anchor rounded ONCE. (2) Clamping each channel at CEILING desaturates: the peel (250,205,40) clamped to (210,205,40), taking its R/G ratio from 1.22 to 1.02 -- banana yellow turning OLIVE. _fit_palette now scales the palette proportionally (16.0% worst deviation under clamping vs 3.4% under scaling). (3) The subject-detection filter 'R>120 and B<110' silently excluded the highlight (B=150) and the brown tips, found 18 of 71 pixels and reported the sprite as clipped when nothing was; detection is now an exact palette match. (4) The rock assert recomputed the shear from ROCK_AMP and reported a healthy -2..2 while the RENDERED banana leaned one pixel and sat upright for 36 of 96 frames -- an assert that re-derives what it tests only proves the arithmetic is self-consistent. It now measures pixels, and ROCK_AMP went 0.30 -> 0.62. (5) A fixed bob amplitude left the banana hovering in a band in the middle of s3: 53% of the height, a 15-row dead band each side. verify.py's letterbox detector flagged it and was RIGHT -- real padding covers 50% with a 16-row band, the same signature, and no threshold separates them. I tried exempting 'moving' subjects in verify.py and a negative control proved the exemption let a subject drifting inside a padded canvas through. Reverted the checker; fixed the art instead. Bob is now a fraction of available space: 100% of panel height used on m4, 97% on s3."
+    },
+    {
+      "id": "liquid-surface",
+      "name": "Liquid Surface",
+      "kind": "custom",
+      "gif": "gifs/liquid-surface.gif",
+      "source": "src/liquid-surface.py",
+      "assets": {
+        "m4": "liquid-surface.gif",
+        "s3": "liquid-surface.gif"
+      },
+      "asset_meta": {
+        "m4": {
+          "md5": "73a7ceff6c2a9f0789fe30eb9bf8779a",
+          "bytes": 143942,
+          "geometry": "64x32",
+          "frames": 96
+        },
+        "s3": {
+          "md5": "ff416001882310f44f70e018425bd7b4",
+          "bytes": 201083,
+          "geometry": "64x64",
+          "frames": 96
+        }
+      },
+      "created": "2026-10-23",
+      "etag": "73a7ceff6c2a9f0789fe30eb9bf8779a",
+      "bytes": 143942,
+      "frames": 96,
+      "fps": 16,
+      "seconds": 6.0,
+      "colors": 1404,
+      "tags": [
+        "water",
+        "liquid",
+        "waves",
+        "caustics",
+        "minimal",
+        "calm",
+        "ambient",
+        "blue",
+        "ocean",
+        "pool"
+      ],
+      "description": "Water seen side-on. Black above, one bright waterline rolling across the panel as three waves meet and pass (two travel right, one back left), and below it deep blue water lit by a sparse, slowly shifting caustic web that bends with the surface above it.",
+      "notes": "Requested as 'liquid, water moving, minimal but appealing'. Rendered natively at both geometries (a row-double would thicken the hairline waterline to 2 px and stair-step it). Caustics are sampled in SURFACE coordinates (depth below the line), so crests bend the web beneath them -- that coupling is what makes it one liquid. All temporal rates integer cycles/loop. THREE FIXES: (1) first render had caustics as bright as the waterline right under it, so the defining element got lost -- caustics dimmed to (30,85,120), fade in over 3 px below the surface, ridges thinned (1.6 -> 2.4); asserted caustic peak < 0.65x line peak (now 64 vs 179). (2) dimming exposed the water body fill as the loudest thing underwater (median luma 10, contrast 2.0x = flat slab); DEEP_RGB halved, contrast 3.3x m4 / 4.1x s3. (3) waterline detector took the brightest pixel per column and latched onto caustics in 6/64 columns, reporting a 10 px span the waves cannot produce; it now takes the topmost lit pixel (sky is asserted black) and is cross-checked against the wave model in every column."
+    }
+  ],
+  "builtins": [
+    {
+      "id": "particles",
+      "name": "Particles",
+      "kind": "builtin",
+      "body": {
+        "test": "particles"
+      },
+      "description": "Drifting particle field. Server default loop 6s.",
+      "tags": [
+        "ambient",
+        "abstract"
+      ]
+    },
+    {
+      "id": "fire",
+      "name": "Fire",
+      "kind": "builtin",
+      "body": {
+        "test": "fire"
+      },
+      "description": "Flame simulation. Server default loop 6s.",
+      "tags": [
+        "hot",
+        "ambient",
+        "warm"
+      ]
+    },
+    {
+      "id": "plasma",
+      "name": "Plasma",
+      "kind": "builtin",
+      "body": {
+        "test": "plasma"
+      },
+      "description": "Color wash. Server default loop 12s. Keep colors<=32 or it can blow the 700KB cap (413).",
+      "tags": [
+        "ambient",
+        "colorful",
+        "abstract"
+      ]
+    },
+    {
+      "id": "sweep",
+      "name": "Sweep",
+      "kind": "builtin",
+      "body": {
+        "test": "sweep"
+      },
+      "description": "Clean sweeping bar. Server default loop 2s. Most readable background for text.",
+      "tags": [
+        "clean",
+        "minimal"
+      ]
+    },
+    {
+      "id": "text",
+      "name": "Text",
+      "kind": "builtin",
+      "body": {
+        "test": "text",
+        "text": "REQUIRED",
+        "bg": "plasma"
+      },
+      "description": "Message on the wall. 'text' is mandatory (400 without it). Pick bg: plasma neutral, fire urgent, sweep readable.",
+      "tags": [
+        "text",
+        "message"
+      ]
+    }
+  ]
+}

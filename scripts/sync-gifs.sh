@@ -1,8 +1,8 @@
 #!/bin/sh
 # Copy the matching playlist onto either MatrixPortal's flash.
 #
-#   scripts/sync-gifs.sh            # M4 -> catalog/gifs-m4/, S3 -> catalog/gifs-s3/
-#   scripts/sync-gifs.sh catalog/gifs-m4/fire.gif …  # sync an explicit set
+#   scripts/sync-gifs.sh            # the numbered playlist: M4 <- catalog/gifs/, S3 <- catalog/gifs-s3/
+#   scripts/sync-gifs.sh catalog/gifs/fire.gif …  # sync an explicit set
 #
 # The device plays /gifs/*.gif in alphabetical order and switches with the
 # side buttons (UP = next, DOWN = previous). Copying files does not disturb
@@ -22,8 +22,8 @@ VOL=${CIRCUITPY:-/Volumes/CIRCUITPY}
 }
 BOOT_OUT=$(cat "$VOL/boot_out.txt")
 case "$BOOT_OUT" in
-    *"Board ID:matrixportal_m4"*) DEFAULT_GIFS='catalog/gifs-m4/*.gif' ;;
-    *"Board ID:adafruit_matrixportal_s3"*) DEFAULT_GIFS='catalog/gifs-s3/*.gif' ;;
+    *"Board ID:matrixportal_m4"*) DEFAULT_GIFS='catalog/gifs/[0-9]-*.gif' ;;
+    *"Board ID:adafruit_matrixportal_s3"*) DEFAULT_GIFS='catalog/gifs-s3/[0-9]-*.gif' ;;
     *)
         echo "error: $VOL is not a supported MatrixPortal; refusing to replace files" >&2
         exit 1

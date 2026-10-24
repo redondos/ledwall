@@ -1,0 +1,264 @@
+#!/opt/hermes/.venv/bin/python
+"""ledp - LED pattern catalog for the 64x32 MatrixPortal.
+
+Usage:
+  ledp list                     Show all catalogued patterns
+  ledp show <id>                Full detail for one pattern
+  ledp restore <id>             Push a pattern back to the display
+  ledp status                   What is live right now (+ which pattern it matches)
+  ledp save <id> --name "..."   Archive the currently-live GIF as a new pattern
+  ledp rebuild <id>             Re-run a custom pattern's source script
+"""
+import json
+import os
+import subprocess
+import sys
+import hashlib
+import datetime
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+REG = os.path.join(ROOT, "registry.json")
+# $VISUALS_API is the source of truth. Fall back to the known in-cluster service
+# address only when the var is absent (e.g. non-login shells, subprocess envs).
+_FALLBACK_API = "http://led-visualsgen.visuals.svc.cluster.local:8080"
+API = (os.environ.get("VISUALS_API") or _FALLBACK_API).rstrip("/")
+
+
+def load():
+    with open(REG) as f:
+        return json.load(f)
+
+
+def save(reg):
+    with open(REG, "w") as f:
+        json.dump(reg, f, indent=2)
+        f.write("\n")
+
+
+def curl(*args):
+    r = subprocess.run(["curl", "-sS", *args], capture_output=True, text=True)
+    return r.stdout.strip(), r.returncode
+
+
+def api_status():
+    if not API:
+        return None
+    out, rc = curl(f"{API}/status")
+    if rc != 0:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return None
+
+
+def clean_etag(e):
+    return (e or "").strip('"')
+
+
+def cmd_list():
+    reg = load()
+    st = api_status()
+    live = clean_etag(st.get("etag")) if st else None
+
+    print("\n\033[1mCUSTOM PATTERNS\033[0m  (rendered art, stored as GIFs)")
+    if not reg["patterns"]:
+        print("  (none yet)")
+    for p in reg["patterns"]:
+        mark = " \033[92m<- LIVE\033[0m" if live and clean_etag(p.get("etag")) == live else ""
+        size = ""
+        gif = os.path.join(ROOT, p["gif"])
+        if os.path.exists(gif):
+            size = f"{os.path.getsize(gif) // 1024} KB"
+        else:
+            size = "\033[91mFILE MISSING\033[0m"
+        print(f"  \033[1m{p['id']:<18}\033[0m {p['name']}{mark}")
+        print(f"  {'':<18} {p.get('seconds', '?')}s loop · {p.get('frames', '?')} frames · "
+              f"{p.get('colors', '?')} colors · {size} · {p.get('created', '?')}")
+        print(f"  {'':<18} \033[2m{', '.join(p.get('tags', []))}\033[0m")
+
+    print("\n\033[1mBUILT-IN GENERATORS\033[0m  (baked server-side, always available)")
+    for b in reg["builtins"]:
+        print(f"  \033[1m{b['id']:<18}\033[0m {b['description']}")
+
+    if st:
+        src = st.get("source", "?")
+        match = next((p["id"] for p in reg["patterns"]
+                      if clean_etag(p.get("etag")) == live), None)
+        label = match or ("uncatalogued - run 'ledp save <id>' to archive it"
+                          if src == "upload" else f"builtin/{src}")
+        print(f"\n\033[1mLIVE NOW\033[0m  etag {live[:8]} · {st.get('bytes')} bytes · "
+              f"source {src}\n          -> {label}")
+    else:
+        print("\n\033[2m(server unreachable - $VISUALS_API unset or down)\033[0m")
+    print()
+    return 0
+
+
+def cmd_show(pid):
+    reg = load()
+    p = next((x for x in reg["patterns"] if x["id"] == pid), None)
+    if p:
+        print(json.dumps(p, indent=2))
+        gif = os.path.join(ROOT, p["gif"])
+        print(f"\ngif:    {gif}  ({'present' if os.path.exists(gif) else 'MISSING'})")
+        if p.get("source"):
+            print(f"source: {os.path.join(ROOT, p['source'])}")
+        return 0
+    b = next((x for x in reg["builtins"] if x["id"] == pid), None)
+    if b:
+        print(json.dumps(b, indent=2))
+        return 0
+    print(f"no such pattern: {pid}", file=sys.stderr)
+    return 1
+
+
+def cmd_restore(pid):
+    if not API:
+        print("VISUALS_API not set", file=sys.stderr)
+        return 1
+    reg = load()
+    p = next((x for x in reg["patterns"] if x["id"] == pid), None)
+    if p:
+        gif = os.path.join(ROOT, p["gif"])
+        if not os.path.exists(gif):
+            print(f"GIF missing: {gif}", file=sys.stderr)
+            return 1
+        out, rc = curl("-X", "PUT", f"{API}/current.gif",
+                       "-H", "Content-Type: image/gif", "--data-binary", f"@{gif}")
+        print(out)
+        if rc == 0:
+            try:
+                new = clean_etag(json.loads(out).get("etag"))
+                if new and new != clean_etag(p.get("etag")):
+                    p["etag"] = new
+                    save(reg)
+            except json.JSONDecodeError:
+                pass
+        print("\nDevice polls every ~4-10 min (measured 2026-08-17); allow up to 10 min.")
+        return rc
+    b = next((x for x in reg["builtins"] if x["id"] == pid), None)
+    if b:
+        body = dict(b["body"])
+        if body.get("text") == "REQUIRED":
+            print("'text' pattern needs a message: use the API directly with your text.",
+                  file=sys.stderr)
+            return 1
+        out, rc = curl("-X", "POST", f"{API}/pattern",
+                       "-H", "Content-Type: application/json", "-d", json.dumps(body))
+        print(out)
+        print("\nDevice polls every ~4-10 min (measured 2026-08-17).")
+        return rc
+    print(f"no such pattern: {pid}", file=sys.stderr)
+    return 1
+
+
+def cmd_status():
+    st = api_status()
+    if not st:
+        print("server unreachable", file=sys.stderr)
+        return 1
+    reg = load()
+    live = clean_etag(st.get("etag"))
+    match = next((p for p in reg["patterns"] if clean_etag(p.get("etag")) == live), None)
+    print(json.dumps(st, indent=2))
+    print(f"\nmatches catalog: {match['id'] + ' (' + match['name'] + ')' if match else 'NO - uncatalogued'}")
+    return 0
+
+
+def cmd_save(pid, name):
+    """Download whatever is live and archive it as a new catalog entry."""
+    if not API:
+        print("VISUALS_API not set", file=sys.stderr)
+        return 1
+    reg = load()
+    if any(p["id"] == pid for p in reg["patterns"]):
+        print(f"id already exists: {pid}", file=sys.stderr)
+        return 1
+    dest = os.path.join(ROOT, "gifs", f"{pid}.gif")
+    out, rc = curl("-o", dest, f"{API}/current.gif")
+    if rc != 0 or not os.path.exists(dest):
+        print("download failed", file=sys.stderr)
+        return 1
+    st = api_status() or {}
+    try:
+        from PIL import Image
+        im = Image.open(dest)
+        frames, size = im.n_frames, im.size
+        colors = set()
+        for i in range(im.n_frames):
+            im.seek(i)
+            colors |= set(im.convert("RGB").get_flattened_data())
+        ncolors = len(colors)
+    except Exception:
+        frames, size, ncolors = None, None, None
+    entry = {
+        "id": pid,
+        "name": name or pid,
+        "kind": "custom",
+        "gif": f"gifs/{pid}.gif",
+        "source": None,
+        # container clock is UTC; the user is in America/New_York (UTC-6)
+        "created": (datetime.datetime.now(datetime.timezone.utc)
+                    - datetime.timedelta(hours=6)).date().isoformat(),
+        "etag": clean_etag(st.get("etag")),
+        "bytes": os.path.getsize(dest),
+        "frames": frames,
+        "colors": ncolors,
+        "tags": [],
+        "description": "",
+        "notes": f"Archived from live display. Logical size {size}.",
+    }
+    reg["patterns"].append(entry)
+    save(reg)
+    print(json.dumps(entry, indent=2))
+    # Archiving is only half the job. The GIF must survive AND be selectable.
+    print("\n\033[1mNOT DONE YET:\033[0m")
+    print("  1. Fill in tags/description/fps/seconds in registry.json - "
+          "'save' leaves them blank and the picker shows a bare card.")
+    print("  2. Run /opt/data/led-webapp/deploy.sh - the web UI reads GIFs and "
+          "registry.json from ConfigMaps, so a catalog entry alone is INVISIBLE there.")
+    print("  3. Verify: curl $VISUALS_API/current.gif and md5sum against the "
+          "archived gif. A matching /status etag is NOT proof (server desync, 2026-08-17).")
+    return 0
+
+
+def cmd_rebuild(pid):
+    reg = load()
+    p = next((x for x in reg["patterns"] if x["id"] == pid), None)
+    if not p or not p.get("source"):
+        print(f"no source script for: {pid}", file=sys.stderr)
+        return 1
+    src = os.path.join(ROOT, p["source"])
+    r = subprocess.run(["/opt/hermes/.venv/bin/python", src],
+                       capture_output=True, text=True)
+    print(r.stdout or r.stderr[-2000:])
+    return r.returncode
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 0
+    cmd, args = sys.argv[1], sys.argv[2:]
+    if cmd == "list":
+        return cmd_list()
+    if cmd == "show" and args:
+        return cmd_show(args[0])
+    if cmd == "restore" and args:
+        return cmd_restore(args[0])
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "rebuild" and args:
+        return cmd_rebuild(args[0])
+    if cmd == "save" and args:
+        name = None
+        if "--name" in args:
+            name = args[args.index("--name") + 1]
+        return cmd_save(args[0], name)
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -146,7 +146,7 @@ function, not a closure.
 - `bridge.py` is the single source of pattern truth: the server imports its
   generators and renders each panel at its own geometry, so there is exactly
   one copy of the exact-loop math — a `particles` bake reproduces
-  `catalog/gifs-m4/0-particles.gif` exactly when it runs on the architecture that baked
+  `catalog/gifs/0-particles.gif` exactly when it runs on the architecture that baked
   it (see [Server](#server-led-visualsgen) for the 2-byte cross-arch caveat).
 - Reader and writer are decoupled everywhere frames flow: the bridge keeps
   only the newest frame (senders are never back-pressured, the board can
@@ -180,10 +180,10 @@ function, not a closure.
 | `integrations/chromatik/fixtures/MatrixPortalS3.lxf` | Chromatik | The square 64×64 fixture, defaulting to 16×16 to fit Chromatik Free, on OPC port 7891. |
 | `integrations/chromatik/MatrixPortal.lxp` | Chromatik | Ready-to-open M4 project: fixture added, output pre-enabled (copy in `~/Chromatik/Projects/`). |
 | `integrations/chromatik/MatrixPortalS3.lxp` | Chromatik | The S3 twin of that project, wired to the S3 fixture and script. |
-| `catalog/gifs-m4/` | — | The 5-entry M4 playlist (`0-particles`, then `1-`…`4-lastcall-*`), built by `bridge.py --gif`; `scripts/sync-gifs.sh` puts them on the device. |
-| `catalog/gifs-s3/` | — | The same five loops rendered at 64×64 for the S3; `scripts/sync-gifs.sh` picks the right set from the board's `boot_out.txt`. |
-| `integrations/chromatik/sync-chromatik.sh` | Mac | Symlinks the repo's Chromatik assets (`scripts/`, `images/banana.png`) into `~/Chromatik/`, and pulls/pushes the project file. Touches only what this project created. |
-| `scripts/` | Chromatik | JavaScript patterns for `ScriptPattern`, linked in as `~/Chromatik/Scripts/matrix-stream`. `warm-particles.js` is the live-show twin of the GIF playlist's particle look; `warm-particles-s3.js` is its square 16×16 variant. |
+| `catalog/gifs/`, `catalog/gifs-s3/` | — | Every GIF that has played on the wall, 64×32 and 64×64 respectively. The numbered five (`0-particles` … `4-lastcall-fire`) are the bridge-baked playlist `scripts/sync-gifs.sh` puts on the device; the other 25 are the hermes agent's hand-rendered patterns, indexed by `catalog/registry.json`. |
+| `catalog/registry.json`, `catalog/src/`, `catalog/{ledp,verify.py,make_s3.py,preview.py}` | hermes | The agent's pattern catalog, mirrored verbatim from its PVC by `scripts/sync-catalog.sh` (TODO §0 step 1): metadata with etags and descriptions, the generator script per pattern (`rebuild` is byte-for-byte deterministic), and the CLI/checks it uses. Its README is written for the agent, hence the `/opt/data/led-patterns` paths. The PVC is still the write side; re-sync before anything here starts serving it. |
+| `integrations/chromatik/sync-chromatik.sh` | Mac | Symlinks the repo's Chromatik assets (`integrations/chromatik/scripts/`, `images/banana.png`) into `~/Chromatik/`, and pulls/pushes the project file. Touches only what this project created. |
+| `integrations/chromatik/scripts/` | Chromatik | JavaScript patterns for `ScriptPattern`, linked in as `~/Chromatik/Scripts/matrix-stream`. `warm-particles.js` is the live-show twin of the GIF playlist's particle look; `warm-particles-s3.js` is its square 16×16 variant. |
 | `images/` | Chromatik | Art authored at the model's native 32×16 (`banana.png`), linked in as `~/Chromatik/Images/banana.png`. |
 | `integrations/touchdesigner/Example.toe` | TouchDesigner | The TD project, build 2025.33230: one COMP `/project1/banana64` renders a 64x64 LED-matrix loop of a banana sprite adrift in a starfield (boxPOP birth slab → sprinklePOP `vol` → particlePOP with zero drag → pointspriteMAT, flown +Z past a perspective camera), additively trailed, bloomed, over a crushed simplex3d nebula, graded. Deliverable TOPs: `matrix_out` and `out1` (both 64x64, opaque alpha = 4096 px for `bridge.py`); `preview_up` is 8x blow-up for humans. Custom pars on `banana64` (shortcut B64) tune Res/Brightness/Gamma and Bananascale/Spin/Trail/Bloom/Sparkcolor/Count/Speed/Sparksize; in-COMP docs in `agents_md` textDAT. Costs 0.8% of 60fps budget, duty 0.13. The camera projection is load-bearing, not decoration: screen speed goes as 1/depth (measured 9x near-vs-far spread), and switching to ortho cuts frame-to-frame motion energy 22x to a nearly frozen field. Wire `integrations/td/opc_out.py`'s SOURCE to `matrix_out`; note OPC port takes one sender (stop Chromatik first). |
 | `integrations/touchdesigner/assets/banana.svg` | -- | The banana art, authored (not fetched) because every candidate found on Wikimedia Commons / Twemoji / Noto Emoji lacked a dark outline and dissolved against the particles at 64 px. SVG is source, 256x256 PNG is what TD loads (path relative to `project.folder`). Load-bearing design rules at this size: ~3px dark outline, flat fills, no drop shadow, face features >= 3px, geometry as a thick circular arc. Same yellow-crescent family as the existing 32x16 `images/banana.png` used by Chromatik. |
@@ -246,7 +246,7 @@ Chromatik project are unchanged. The S3 has parallel assets:
 | M4 / 64×32 | S3 / 64×64 |
 |---|---|
 | `boards/matrixportal-m4/` | `boards/matrixportal-s3/` |
-| `catalog/gifs-m4/` | `catalog/gifs-s3/` |
+| `catalog/gifs/` | `catalog/gifs-s3/` |
 | `integrations/chromatik/fixtures/MatrixPortal.lxf` | `integrations/chromatik/fixtures/MatrixPortalS3.lxf` |
 | `integrations/chromatik/MatrixPortal.lxp` | `integrations/chromatik/MatrixPortalS3.lxp` |
 | OPC port 7890 | OPC port 7891 |
@@ -607,8 +607,8 @@ the drive is duty-cycled per bit plane. Measured over this repo's own content:
 
 | Content | mean duty | relative draw |
 |---|---|---|
-| `catalog/gifs-m4/0-particles.gif` | 0.058 | 0.26× |
-| `catalog/gifs-m4/3-lastcall-plasma.gif`, `4-…-fire.gif` | 0.219 | 1.0× |
+| `catalog/gifs/0-particles.gif` | 0.058 | 0.26× |
+| `catalog/gifs/3-lastcall-plasma.gif`, `4-…-fire.gif` | 0.219 | 1.0× |
 | YouTube clip, dim scene | 0.577 | 2.6× |
 | YouTube clip, daylight scene | 0.845 | 3.9× |
 
@@ -781,7 +781,7 @@ had one [flash-corruption incident](HANDOFF.md). Prefer `--video`.
 
 ```sh
 uv run bridge/bridge.py --video clip.mp4 --video-fit cover --video-punch \
-    --gif catalog/gifs-m4/5-clip.gif --gif-fps 20 --seconds 4 --gif-colors 64
+    --gif catalog/gifs/5-clip.gif --gif-fps 20 --seconds 4 --gif-colors 64
 scripts/sync-gifs.sh
 ```
 
@@ -802,16 +802,16 @@ bridge streams over USB.
 
 The board has 2 MB of flash (~1.34 MB usable for GIFs alongside the
 weather-display leftovers). Every test pattern exports as a seamless loop; the
-playlist in `catalog/gifs-m4/` is what lives on the device (1.02 MB of the budget). The
+playlist in `catalog/gifs/` is what lives on the device (1.02 MB of the budget). The
 numeric filename prefixes fix the button order:
 
 | Button order | File | Pattern | Loop | Size |
 |---|---|---|---|---|
-| 0 | `catalog/gifs-m4/0-particles.gif` | `particles` (no caption) | 6 s exact | 168 KB |
-| 1 | `catalog/gifs-m4/1-lastcall-particles.gif` | `text --bg particles` | 6 s exact | 168 KB |
-| 2 | `catalog/gifs-m4/2-lastcall-sweep.gif` | `text --bg sweep` | 6 s exact (three 2 s bar sweeps per text cycle) | 106 KB |
-| 3 | `catalog/gifs-m4/3-lastcall-plasma.gif` | `text --bg plasma` | 12 s exact (2 text cycles per plasma period) | 392 KB |
-| 4 | `catalog/gifs-m4/4-lastcall-fire.gif` | `text --bg fire` | 6 s, 0.5 s crossfade wrap | 208 KB |
+| 0 | `catalog/gifs/0-particles.gif` | `particles` (no caption) | 6 s exact | 168 KB |
+| 1 | `catalog/gifs/1-lastcall-particles.gif` | `text --bg particles` | 6 s exact | 168 KB |
+| 2 | `catalog/gifs/2-lastcall-sweep.gif` | `text --bg sweep` | 6 s exact (three 2 s bar sweeps per text cycle) | 106 KB |
+| 3 | `catalog/gifs/3-lastcall-plasma.gif` | `text --bg plasma` | 12 s exact (2 text cycles per plasma period) | 392 KB |
+| 4 | `catalog/gifs/4-lastcall-fire.gif` | `text --bg fire` | 6 s, 0.5 s crossfade wrap | 208 KB |
 
 `particles` is a drifting swarm on black, in the spirit of the Sparkles channel
 in `integrations/chromatik/MatrixPortal.lxp`: warm sparks travel in straight lines with a
@@ -847,7 +847,7 @@ Then, with no Mac attached (or attached but not streaming), **UP** = next and
   pre-carousel firmware.)
 - Buttons do nothing while the bridge is streaming — the host owns the picture
   then. The remembered position returns 3 s after the stream stops.
-- `scripts/sync-gifs.sh catalog/gifs-m4/0-particles.gif catalog/gifs-m4/2-lastcall-sweep.gif` syncs a
+- `scripts/sync-gifs.sh catalog/gifs/0-particles.gif catalog/gifs/2-lastcall-sweep.gif` syncs a
   subset. The script refuses to copy more than fits and replaces the previous
   playlist wholesale.
 - Single-GIF layout still works: with no `/gifs/` directory the carousel is
@@ -856,15 +856,15 @@ Then, with no Mac attached (or attached but not streaming), **UP** = next and
 Re-export or roll your own (no device needed):
 
 ```sh
-uv run bridge/bridge.py --test particles --gif catalog/gifs-m4/0-particles.gif --gif-colors 32
+uv run bridge/bridge.py --test particles --gif catalog/gifs/0-particles.gif --gif-colors 32
 uv run bridge/bridge.py --test text --text "LAST CALL" --bg particles \
-    --gif catalog/gifs-m4/1-lastcall-particles.gif --gif-colors 32
+    --gif catalog/gifs/1-lastcall-particles.gif --gif-colors 32
 uv run bridge/bridge.py --test text --text "LAST CALL" --bg sweep \
-    --gif catalog/gifs-m4/2-lastcall-sweep.gif
+    --gif catalog/gifs/2-lastcall-sweep.gif
 uv run bridge/bridge.py --test text --text "LAST CALL" --bg plasma \
-    --gif catalog/gifs-m4/3-lastcall-plasma.gif --gif-colors 32
+    --gif catalog/gifs/3-lastcall-plasma.gif --gif-colors 32
 uv run bridge/bridge.py --test text --text "LAST CALL" --bg fire \
-    --gif catalog/gifs-m4/4-lastcall-fire.gif --gif-colors 32
+    --gif catalog/gifs/4-lastcall-fire.gif --gif-colors 32
 ```
 
 `code.py` auto-reloads and loops the GIF from flash — after that the board
@@ -1062,7 +1062,7 @@ Installed state on this machine (2026-08-16):
 | Client entry | `~/.claude.json` → `mcpServers.chromatik` = `http://127.0.0.1:3232/mcp` |
 | Agent plugin | `~/src/chromatik-mcp` cloned; local marketplace manifest at `~/src/chromatik-mcp/.claude-plugin/marketplace.json` (see below) |
 | Project profile | `~/.chromatik-mcp/profiles/matrixportal.md` — full survey of `MatrixPortal.lxp` |
-| Repo-owned assets in Chromatik | `Scripts/matrix-stream` → `scripts/`, `Images/banana.png` → `images/banana.png`, both symlinks made by `integrations/chromatik/sync-chromatik.sh link` |
+| Repo-owned assets in Chromatik | `Scripts/matrix-stream` → `integrations/chromatik/scripts/`, `Images/banana.png` → `images/banana.png`, both symlinks made by `integrations/chromatik/sync-chromatik.sh link` |
 
 Four things cost real debugging time here; they are worth knowing:
 
@@ -1194,12 +1194,12 @@ operation.
 ### Writing patterns in JavaScript (`ScriptPattern`)
 
 `heronarts.lx.script.ScriptPattern` runs a JS file as a pattern — arbitrary
-per-pixel code with no Java, no build and no restart. `scripts/` here is
+per-pixel code with no Java, no build and no restart. `integrations/chromatik/scripts/` here is
 symlinked into Chromatik's script directory, so an edit in this repo is one
 `reload` trigger away from the panel:
 
 ```sh
-ln -sfn "$PWD/scripts" ~/Chromatik/Scripts/matrix-stream
+ln -sfn "$PWD/integrations/chromatik/scripts" ~/Chromatik/Scripts/matrix-stream
 ```
 
 ```jsonc
@@ -1209,7 +1209,7 @@ ln -sfn "$PWD/scripts" ~/Chromatik/Scripts/matrix-stream
 // get_frame     {"bus":"cue","grid":8,"litThreshold":60}
 ```
 
-`scripts/warm-particles.js` is the worked example: the JS port of `bridge.py`'s
+`integrations/chromatik/scripts/warm-particles.js` is the worked example: the JS port of `bridge.py`'s
 `_make_particles`, so the live show and the flash playlist share one look.
 
 What the environment actually provides (probed, because the shipped examples in
@@ -1432,7 +1432,7 @@ The cheap proof of that, and its one honest caveat — a `particles` bake for
 |---|---|---|
 | `bridge.py` direct, this Mac (arm64 darwin) | 172 372 | `0d02e4db…` |
 | `server.py`, this Mac (arm64 darwin) | 172 372 | `0d02e4db…` |
-| shipped `catalog/gifs-m4/0-particles.gif` | 172 372 | `0d02e4db…` |
+| shipped `catalog/gifs/0-particles.gif` | 172 372 | `0d02e4db…` |
 | **the cluster image (amd64 linux)** | **172 374** | `e760d817…` |
 
 So on one architecture the server's bake is byte-identical to the shipped GIF

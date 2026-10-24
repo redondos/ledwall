@@ -16,7 +16,7 @@
 # `reload` trigger with no copy step to forget.
 #
 # SCOPE — this script only ever touches assets created by this project:
-#     Scripts/matrix-stream       -> scripts/
+#     Scripts/matrix-stream       -> integrations/chromatik/scripts/
 #     Images/banana.png           -> images/banana.png
 #     Fixtures/MatrixPortalS3.lxf <- integrations/chromatik/fixtures/MatrixPortalS3.lxf
 # The existing M4 fixture and everything else in ~/Chromatik stay untouched.
@@ -38,10 +38,10 @@ LX=${CHROMATIK_HOME:-$HOME/Chromatik}
 
 link() {
     mkdir -p "$LX/Images" "$LX/Scripts" "$LX/Fixtures"
-    ln -sfn "$REPO/scripts"           "$LX/Scripts/matrix-stream"
+    ln -sfn "$REPO/integrations/chromatik/scripts" "$LX/Scripts/matrix-stream"
     ln -sfn "$REPO/images/banana.png" "$LX/Images/banana.png"
     cp "$REPO/integrations/chromatik/fixtures/MatrixPortalS3.lxf" "$LX/Fixtures/MatrixPortalS3.lxf"
-    echo "[sync] Scripts/matrix-stream -> scripts/    (scriptName: matrix-stream/<name>.js)"
+    echo "[sync] Scripts/matrix-stream -> integrations/chromatik/scripts/ (scriptName: matrix-stream/<name>.js)"
     echo "[sync] Images/banana.png     -> images/banana.png    (fileName: Images/banana.png)"
     echo "[sync] installed Fixtures/MatrixPortalS3.lxf"
 }
