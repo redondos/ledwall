@@ -974,6 +974,62 @@ def test_live_script_library_and_show(server, frame_port):
     assert jcall(server, "GET", "/live/dot")[0] == 404
 
 
+NOTED_SCRIPT = b'''"""Noted: a flat field, for the notes.
+
+    How it works
+
+    The field is one `np.full` per frame, which is the cheapest thing that
+    can still be called a visual.
+
+    - `LEVEL` is the value every channel gets
+    - nothing else moves
+    """
+import numpy as np
+LEVEL = 20
+KNOBS = {"LEVEL": (0, 60, 1, "frame", "the flat value")}
+class S:
+    def __init__(self, geo): self.geo = geo
+    def frame(self, t):
+        return np.full((self.geo.height, self.geo.width, 3), LEVEL, dtype=np.uint8)
+def start(geo): return S(geo)
+'''
+
+
+def test_notes_come_from_the_docstring_under_its_first_line(server, frame_port):
+    """A visual's long-form explanation ships inside the module: first line is
+    the caption, the dedented rest is the notes the tune sheet shows."""
+    status, _, body = call(server, "PUT", "/live/noted.py", NOTED_SCRIPT,
+                           {"Content-Type": "text/x-python"})
+    body = json.loads(body)
+    assert status == 200, body
+    assert body["doc"] == "Noted: a flat field, for the notes."
+    # dedented, markdown intact, caption not repeated
+    assert body["notes"].startswith("How it works")
+    assert "- `LEVEL` is the value every channel gets" in body["notes"]
+    assert "Noted:" not in body["notes"]
+    assert "\n    The field" not in body["notes"]
+    # and it reaches both places the UI reads
+    listed = {s["id"]: s for s in jcall(server, "GET", "/live")[2]["scripts"]}
+    assert listed["noted"]["notes"] == body["notes"]
+    shown = next(s for s in jcall(server, "GET", "/p/s3/shows")[2]["shows"]
+                 if s["kind"] == "live" and s["name"] == "noted")
+    assert shown["notes"] == body["notes"]
+    # effects carry theirs too, from fx/*.py
+    fx = jcall(server, "GET", "/fx")[2]["fx"]
+    assert "separable" in fx["aurora"]["notes"]
+    assert jcall(server, "DELETE", "/live/noted")[0] == 200
+
+
+def test_a_one_line_docstring_has_no_notes(server):
+    """No notes is empty, never the caption again — the UI hides the
+    disclosure on "" and would otherwise show a heading over nothing."""
+    status, _, body = call(server, "PUT", "/live/bare.py", GOOD_SCRIPT,
+                           {"Content-Type": "text/x-python"})
+    assert status == 200
+    assert json.loads(body)["notes"] == ""
+    assert jcall(server, "DELETE", "/live/bare")[0] == 200
+
+
 def test_live_script_validation_rejects_broken_scripts_with_traceback(server):
     bad = b"def start(geo):\n    return 1 / 0\n"
     status, _, body = call(server, "PUT", "/live/broken.py", bad, {"Content-Type": "text/x-python"})

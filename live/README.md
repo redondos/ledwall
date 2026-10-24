@@ -15,7 +15,15 @@ for something live. `ledwall/live.py` runs them; this page is the contract.
 ## The contract
 
 ```python
-"""One line saying what it shows. Shown in the UI as the description."""
+"""One line saying what it shows. Shown in the UI as the description.
+
+Everything after that first line is **your notes**, in markdown, and the UI
+shows them in the tune sheet under "how it works". Write them: what the
+maths or the idea is, what each knob does to the picture, what is worth
+trying, what you tried that did not work. They travel inside this file, so
+whoever opens it in a year — a person, or you again — gets your reasoning
+along with your code.
+"""
 import numpy as np
 
 FPS = 10          # frames per second you want; the streamer paces to it (≤ 30)
@@ -49,6 +57,12 @@ class State:
   (`str` knobs hold up to 200 characters) — hermes or curl sets them.
 - Dark by construction, as everywhere on this wall: mean level in the low
   tens out of 255. The panel is in a bedroom.
+- The docstring is two things at once: **first line = the caption**, the rest
+  = **the notes** the tune sheet shows under "how it works". Headings,
+  bullets, fenced code and inline `code`/`**bold**` render; the rest reads as
+  plain text. One line and nothing else is a visual nobody can maintain —
+  `GET /live/<id>` returns `{doc, notes, knobs, fps}`, and a missing `notes`
+  is visible to everyone.
 
 ## What the runner guarantees, and demands
 

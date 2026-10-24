@@ -1602,7 +1602,8 @@ def shows_for(store: Store, fx_catalog: dict, catalog: Catalog,
         elif s["kind"] == "fx":
             info = fx_catalog.get(s["name"])
             if info:
-                out.append(entry("fx", s["name"], doc=info["doc"], knobs=info["knobs"],
+                out.append(entry("fx", s["name"], doc=info["doc"], notes=info["notes"],
+                                 knobs=info["knobs"],
                                  values=store.knobs.get(s["name"], {})))
             else:
                 out.append(entry("fx", s["name"], doc="", knobs={}, values={}))
@@ -1638,10 +1639,12 @@ def shows_for(store: Store, fx_catalog: dict, catalog: Catalog,
                              current=is_running("stream", name)))
         for name, info in fx_catalog.items():
             out.append(entry("stream", "fx:" + name, doc=info["doc"],
+                             notes=info["notes"],
                              knobs={**STREAM_BASE_KNOBS, **info["knobs"]},
                              current=is_running("stream", "fx:" + name)))
         for it in scripts.public():
             out.append(entry("live", it["id"], doc=it["doc"], origin=it["origin"],
+                             notes=it.get("notes", ""),
                              knobs={**STREAM_BASE_KNOBS, **it["knobs"]},
                              fps=it["fps"], current=is_running("live", it["id"])))
         out.append(entry("stream", "stop", knobs={}, current=False))

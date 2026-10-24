@@ -145,14 +145,14 @@ def _worker(path: str, width: int, height: int) -> int:
         state = mod.start(geo)
         if not callable(getattr(state, "frame", None)):
             raise ValueError("start(geo) must return an object with .frame(t)")
-        doc = (mod.__doc__ or "").strip().splitlines()
+        doc, notes = fxsim.split_doc(mod.__doc__)
         fps = float(getattr(mod, "FPS", SCRIPT_FPS_DEFAULT) or SCRIPT_FPS_DEFAULT)
     except Exception:
         err_out.write(json.dumps({"error": traceback.format_exc()}) + "\n")
         err_out.flush()
         return 1
-    err_out.write(json.dumps({"ok": True, "doc": doc[0] if doc else "", "knobs": schema,
-                              "fps": fps}) + "\n")
+    err_out.write(json.dumps({"ok": True, "doc": doc, "notes": notes,
+                              "knobs": schema, "fps": fps}) + "\n")
     err_out.flush()
     for line in sys.stdin:
         try:
@@ -224,6 +224,7 @@ class ScriptSource:
             self.close()
             raise ScriptError("live script failed to start", detail)
         self.doc = self._hello["doc"]
+        self.notes = self._hello.get("notes", "")
         self.knobs = self._hello["knobs"]
         self.fps = float(self._hello["fps"])
         self.values: dict = {}
@@ -308,7 +309,8 @@ def describe_script(path: Path, geo: Geometry) -> dict:
     src = ScriptSource(path, geo)
     try:
         src.frame(0.0)
-        return {"doc": src.doc, "knobs": src.knobs, "fps": src.fps}
+        return {"doc": src.doc, "notes": src.notes, "knobs": src.knobs,
+                "fps": src.fps}
     finally:
         src.close()
 

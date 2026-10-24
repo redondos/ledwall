@@ -20,6 +20,7 @@ Effect contract, as boards/matrixportal-s3/code.py `open_fx` drives it:
 """
 import importlib
 import sys
+import textwrap
 import types
 from pathlib import Path
 
@@ -140,14 +141,32 @@ def knob_coerce(spec: dict, value) -> int | float:
 
 
 def fx_catalog(fx_dir: Path = FX_DIR) -> dict:
-    """Every effect's static description for `GET /fx`."""
+    """Every effect's static description for `GET /fx`.
+
+    The module docstring is two things: its first line is the caption the UI
+    puts under the picture, and everything after it is the effect's own notes
+    — how it works, what the knobs do to it, what to try. They ship with the
+    code they describe, so an effect can never end up with someone else's
+    explanation."""
     cat = {}
     for name in fx_names(fx_dir):
         mod = load(name, fx_dir)
-        doc = (mod.__doc__ or "").strip().splitlines()
+        doc, notes = split_doc(mod.__doc__)
         cat[name] = {"size": int(mod.SIZE), "fps": int(mod.FPS),
-                     "doc": doc[0] if doc else "", "knobs": knob_schema(mod)}
+                     "doc": doc, "notes": notes, "knobs": knob_schema(mod)}
     return cat
+
+
+def split_doc(text: str | None) -> tuple[str, str]:
+    """A module docstring split into (caption, notes): the first line, and the
+    rest dedented by its common indent — not per line, so nested bullets and
+    fenced code in the notes survive as markdown."""
+    lines = (text or "").strip("\n").splitlines()
+    if not lines:
+        return "", ""
+    rest = textwrap.dedent("\n".join(lines[1:])).strip("\n")
+    return lines[0].strip(), rest
+
 
 class Clock:
     """Replaces an effect's `time` module: monotonic() advances by 1/fps per

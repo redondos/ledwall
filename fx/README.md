@@ -10,7 +10,15 @@ enforces the checkable parts of it on every file here.
 ## The contract `code.py` drives
 
 ```python
-"""One line saying what it looks like, then how it is computed."""
+"""One line saying what it looks like.
+
+Then your notes, in markdown: how it is computed, what each knob does to
+the picture, what the measured cost is, what you tried that was too slow.
+The UI shows them in the tune sheet under "how it works" and `GET /fx`
+returns them as `notes`, so the explanation ships with the effect instead
+of living in someone's head. `aurora.py` and `ripples.py` are the pattern
+to follow.
+"""
 from ulab import numpy as np
 
 SIZE = 64        # grid side; must divide 64 (32 → Group(scale=2))

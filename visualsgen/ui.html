@@ -291,6 +291,32 @@
   #sheet-view img { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
   #sheet-view[data-busy="1"] { opacity: .5; }
 
+  /* The author's notes: a disclosure, not a second dialog. A dialog over a
+     bottom sheet stacks two scrims on a phone and buries the knobs you came
+     for; this keeps them one scroll away. */
+  #sheet-notes { margin: 0 0 12px; }
+  #sheet-notes[hidden] { display: none; }
+  #sheet-notes > summary {
+    font-size: 13px; color: var(--mut); cursor: pointer;
+    padding: 4px 0; list-style: none;
+  }
+  #sheet-notes > summary::-webkit-details-marker { display: none; }
+  /* \00a0 and not a plain space: a space directly after a CSS hex escape is
+     eaten as the escape's terminator. */
+  #sheet-notes > summary::before { content: "+\00a0"; }
+  #sheet-notes[open] > summary::before { content: "\2212\00a0"; }
+  #sheet-notes > summary:hover { color: var(--ink); }
+  #sheet-notes .md { font-size: 13px; line-height: 1.5; }
+  #sheet-notes .md-p, #sheet-notes .md-list { margin: 8px 0; }
+  #sheet-notes .md-h { margin: 12px 0 4px; color: var(--ink); font-weight: 600; }
+  #sheet-notes .md-list { padding-left: 18px; }
+  #sheet-notes .md-list li { margin: 3px 0; }
+  #sheet-notes code { font-size: 12px; }
+  #sheet-notes .md-pre {
+    font-size: 12px; margin: 8px 0; padding: 8px; overflow-x: auto;
+    border-left: 1px solid var(--line); white-space: pre;
+  }
+
   .knob { margin-top: 14px; }
   .knob .top { display: flex; align-items: baseline; gap: 8px; }
   .knob .key { font-size: 13px; flex: 1 1 auto; }
@@ -351,6 +377,13 @@
          runs, and this line plus the show button say which case we are in. -->
     <p class="doc" id="sheet-where"></p>
     <div id="sheet-view"><img id="sheet-img" alt="" decoding="async"></div>
+    <!-- How it works, in the author's own words, carried in the module
+         docstring under its first line. Collapsed: the knobs are what you
+         came for, the explanation is one tap away. -->
+    <details id="sheet-notes" hidden>
+      <summary>how it works</summary>
+      <div class="md" id="sheet-notes-body"></div>
+    </details>
     <div id="sheet-rows"></div>
     <div class="sfoot">
       <button class="btn" id="sheet-show" type="button">show</button>
@@ -505,6 +538,81 @@
     if (cls) n.className = cls;
     if (text !== undefined && text !== null) n.textContent = text;
     return n;
+  }
+
+  /* --------------------------------------------------- the author's notes
+
+     A visual's notes are markdown written by whoever wrote the visual — a
+     person or hermes — and this renders the small subset they actually use:
+     headings, paragraphs, bullets, fenced code, and inline `code`, **bold**,
+     *italic*. Everything becomes DOM nodes through textContent, never HTML,
+     so a script's docstring cannot inject markup into this page. Anything
+     unrecognised falls through as the plain text it is. */
+
+  function inlineMd(host, text) {
+    /* One pass, longest markers first: `code`, then **bold**, then *italic*. */
+    const re = /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*/g;
+    let at = 0, m;
+    while ((m = re.exec(text))) {
+      if (m.index > at) host.appendChild(document.createTextNode(text.slice(at, m.index)));
+      if (m[1] !== undefined) host.appendChild(el("code", null, m[1]));
+      else if (m[2] !== undefined) host.appendChild(el("strong", null, m[2]));
+      else host.appendChild(el("em", null, m[3]));
+      at = m.index + m[0].length;
+    }
+    if (at < text.length) host.appendChild(document.createTextNode(text.slice(at)));
+    return host;
+  }
+
+  function renderMd(host, text) {
+    const lines = String(text || "").split("\n");
+    let i = 0;
+    const para = [];
+    const flush = () => {
+      if (!para.length) return;
+      inlineMd(host.appendChild(el("p", "md-p")), para.join(" "));
+      para.length = 0;
+    };
+    while (i < lines.length) {
+      const line = lines[i];
+      if (/^\s*```/.test(line)) {           // fenced code, verbatim
+        flush();
+        const body = [];
+        for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) body.push(lines[i]);
+        i++;
+        host.appendChild(el("pre", "md-pre", body.join("\n")));
+        continue;
+      }
+      const head = /^(#{1,4})\s+(.*)$/.exec(line);
+      if (head) {
+        flush();
+        inlineMd(host.appendChild(el("p", "md-h")), head[2]);
+        i++;
+        continue;
+      }
+      if (/^\s*([-*]|\d+\.)\s+/.test(line)) {   // a run of list items
+        flush();
+        const ol = /^\s*\d+\./.test(line);
+        const list = el(ol ? "ol" : "ul", "md-list");
+        while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) {
+          const item = el("li");
+          inlineMd(item, lines[i].replace(/^\s*([-*]|\d+\.)\s+/, ""));
+          /* A wrapped item continues on an indented, unmarked line. */
+          for (i++; i < lines.length && /^\s{2,}\S/.test(lines[i])
+                 && !/^\s*([-*]|\d+\.)\s+/.test(lines[i]); i++) {
+            inlineMd(item, " " + lines[i].trim());
+          }
+          list.appendChild(item);
+        }
+        host.appendChild(list);
+        continue;
+      }
+      if (!line.trim()) { flush(); i++; continue; }
+      para.push(line.trim());
+      i++;
+    }
+    flush();
+    return host;
   }
 
   function ago(iso) {
@@ -1648,6 +1756,14 @@
     return (subjectEntry(id, subject) || {}).doc || "";
   }
 
+  /* The long form: whatever the author wrote under the first line of the
+     module docstring. Markdown, and it ships inside the .py, so a visual can
+     never end up with another one's explanation. */
+  function subjectNotes(id, subject) {
+    if (subject.kind === "fx") return (state.fx[subject.name] || {}).notes || "";
+    return (subjectEntry(id, subject) || {}).notes || "";
+  }
+
   /* The heading says which of the three things this is, so a sheet over
      `fx:aurora` is never read as the on-board effect of the same name. */
   function subjectTitle(subject) {
@@ -1819,6 +1935,15 @@
     };
     $("sheet-title").textContent = subjectTitle(s.subject);
     $("sheet-doc").textContent = subjectDoc(id, s.subject);
+    /* Collapsed on every open, and absent entirely when the author wrote
+       nothing — an empty "how it works" is worse than none. */
+    const notes = subjectNotes(id, s.subject);
+    const det = $("sheet-notes");
+    const body = $("sheet-notes-body");
+    body.textContent = "";
+    det.open = false;
+    det.hidden = !notes;
+    if (notes) renderMd(body, notes);
     const host = $("sheet-rows");
     host.textContent = "";
     const now = subjectValues(id, s.subject);

@@ -1135,6 +1135,21 @@ scripts — each with **tune** (text fields for `str` knobs, selects for
 live updates when it is, and "Add a live script (.py)" with the traceback
 shown on a 422. The panel caption reads "ticker — live script · 8 fps".
 
+**Each visual carries its own explanation** (0.8.3). A module docstring is
+read as two things: its **first line** is the caption under the picture, and
+**everything after it** is the author's notes — markdown, returned as `notes`
+by `GET /fx`, `GET /live` and `/p/<panel>/shows`, and shown in the tune sheet
+behind a *how it works* disclosure (a disclosure, not a second dialog: a
+dialog over a bottom sheet stacks two scrims on a phone and buries the knobs
+you opened it for). Headings, bullets, fenced code and inline
+`code`/`**bold**`/`*italic*` render; everything is built as DOM text nodes, so
+a docstring can never inject markup. The point is posterity: whoever writes a
+visual — a person or hermes, which is told to do this by the skill and by
+`/docs/live` — explains the maths, what each knob does to the picture, and
+what was tried, *inside the file*, where it cannot drift from the code or get
+lost. The existing effects already read this way (`aurora.py`'s notes end with
+why v1 came out black).
+
 Limits to know: S3 only (the M4 has no frame port); the pod needs its
 Multus leg onto the boards' WiFi (homelab `values/microk8s.yaml`,
 `STREAM_HOST_S3`); the board takes ~8 fps on today's WiFi path (§0b in
