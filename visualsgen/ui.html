@@ -463,6 +463,15 @@
       const item = state.catalog.get(catalogIdFor(now.name));
       return (item ? item.name : now.name) + " \u2014 GIF on the board";
     }
+    /* The fps number is the live one from /status.stream on this poll, not
+       the one the show response carried, so the caption stays honest while
+       the stream runs. */
+    if (now.kind === "stream") {
+      const live = st.stream;
+      const fps = live && typeof live.fps === "number" ? live.fps : now.fps;
+      return now.name + " \u2014 live from the server"
+        + (typeof fps === "number" ? " \u00b7 " + fmtSeconds(fps) + " fps" : "");
+    }
     if (now.kind === "black") return "off";
     if (now.kind === "server") {
       const entry = (state.shows[id] ? state.shows[id].shows : [])
@@ -646,7 +655,9 @@
   /* Everything that changes a panel goes through here: one POST, one verb,
      and the answer lands in that panel's caption rather than in a toast that
      floats away before it is read. */
-  async function postShow(id, spec, human) {
+  /* `landed` lets a kind phrase its own success line from the response body
+     (the stream kind reports fps); without one the default sentence holds. */
+  async function postShow(id, spec, human, landed) {
     if (state.busy[id]) return;
     state.busy[id] = true;
     renderLibrary();
@@ -665,7 +676,7 @@
       const ev = r.body.evidence || {};
       const secs = typeof ev.waited_s === "number"
         ? " \u00b7 confirmed by the board in " + fmtSeconds(ev.waited_s) + " s" : "";
-      said(id, human + " is up" + secs);
+      said(id, landed ? landed(r.body) : human + " is up" + secs);
       if (spec.kind === "pattern") rememberPattern(id, spec.name);
     } else if (r.status === 202) {
       /* Not an error: the command is out, the board has not reported back
@@ -775,13 +786,21 @@
     return (state.shows[id] && state.shows[id].shows) || [];
   }
 
+  function panelOf(id) {
+    return state.registry.find((x) => x.id === id) || {};
+  }
+
   function tabsFor(id) {
     const shows = showsOf(id);
     const tabs = [];
     /* Effects exist only on a board that reported them: the M4 never does,
        so it never grows an empty tab to tap. */
     if (shows.some((s) => s.kind === "fx")) tabs.push(["effects", "Effects"]);
-    tabs.push(["gifs", "GIFs"], ["patterns", "Patterns"], ["presets", "Presets"]);
+    tabs.push(["gifs", "GIFs"], ["patterns", "Patterns"]);
+    /* Live frames need a frame-port address the server can reach; the M4
+       has none, so the tab is not there at all rather than failing on tap. */
+    if (panelOf(id).stream) tabs.push(["live", "Live"]);
+    tabs.push(["presets", "Presets"]);
     return tabs;
   }
 
@@ -806,6 +825,7 @@
     if (state.tab === "effects") renderEffects(pane, id);
     else if (state.tab === "gifs") renderGifs(pane, id);
     else if (state.tab === "patterns") renderPatterns(pane, id);
+    else if (state.tab === "live") renderLive(pane, id);
     else renderPresets(pane, id);
   }
 
@@ -967,6 +987,108 @@
           : () => postShow(id, { kind: "pattern", name: s.name }, s.name),
       }));
     });
+  }
+
+  /* Live: the same five patterns, rendered by the server and pushed to the
+     board's frame port as they are generated. The thumbnails are the
+     Patterns ones — the same generator, so the same picture. */
+  function renderLive(pane, id) {
+    const ar = panelAr(id);
+    const st = state.status[id] || {};
+    const running = st.stream || null;
+
+    /* Stop is one command, not a thing to show, so it is a text button at
+       the top rather than a sixth tile. */
+    const row = el("div", "under");
+    const stop = el("button", "link", "stop");
+    stop.type = "button";
+    stop.disabled = !running || !!state.busy[id];
+    stop.addEventListener("click", () => stopStream(id));
+    row.appendChild(stop);
+    pane.appendChild(row);
+
+    const g = grid(pane);
+    showsOf(id).filter((s) => s.kind === "stream" && s.name !== "stop")
+      .forEach((s) => {
+        /* Every stream pattern carries the same knob schema, so `text` in it
+           proves nothing: only the text pattern itself needs words. */
+        const needsText = s.name === "text";
+        let under = null;
+        if (needsText) {
+          /* Streaming text with no text is a 400, same as baking it. */
+          under = el("div", "textrow");
+          const input = el("input");
+          input.type = "text";
+          input.maxLength = 200;
+          input.placeholder = "LAST CALL";
+          input.setAttribute("aria-label", "text to stream");
+          const go = el("button", "btn", "show");
+          go.type = "button";
+          const fire = () => {
+            const text = input.value.trim();
+            if (!text) { input.focus(); said(id, "type something to show first", true); return; }
+            streamShow(id, "text", { text: text });
+          };
+          go.addEventListener("click", fire);
+          input.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") { ev.preventDefault(); fire(); }
+          });
+          under.append(input, go);
+        }
+        g.appendChild(tile({
+          src: patternUrl(s.name, id),
+          ar: ar,
+          title: s.name,
+          meta: PATTERN_WORDS[s.name] || "",
+          current: s.current,
+          under: under,
+          onShow: needsText ? null : () => streamShow(id, s.name, null),
+        }));
+      });
+  }
+
+  function streamShow(id, name, knobs) {
+    const spec = { kind: "stream", name: name };
+    if (knobs) spec.knobs = knobs;
+    return postShow(id, spec, name, (body) => {
+      const s = body.stream || {};
+      const ev = body.evidence || {};
+      /* The server measures fps in one-second windows and answers as soon as
+         the first frames land, so `fps` is often still 0 here; the evidence
+         it just counted is the honest number at that moment. */
+      let fps = s.fps;
+      if (!fps && ev.waited_s > 0 && typeof ev.frames_sent === "number") {
+        fps = ev.frames_sent / ev.waited_s;
+      }
+      return name + " streaming live"
+        + (typeof fps === "number" ? " \u00b7 " + fmtSeconds(fps) + " fps" : "");
+    });
+  }
+
+  /* Stop answers `{stopped}`, not `{landed}`, so it does not ride postShow's
+     landing-evidence path. */
+  async function stopStream(id) {
+    if (state.busy[id]) return;
+    state.busy[id] = true;
+    renderLibrary();
+    said(id, "stopping the live stream \u2026");
+    const r = await api("/p/" + encodeURIComponent(id) + "/show", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: "stream", name: "stop" }),
+    }, SHOW_TIMEOUT_MS);
+    state.busy[id] = false;
+    if (!r) {
+      said(id, "no reply from the server; the stream may still be running", true);
+    } else if (!r.ok) {
+      said(id, r.body.error || ("HTTP " + r.status), true);
+    } else {
+      const was = r.body.stopped;
+      said(id, was ? was.name + " stopped" : "nothing was streaming");
+    }
+    setTimeout(refreshStatus, 1000);
+    await loadShows(id);
+    renderLibrary();
   }
 
   /* A preset is a saved show spec; its thumbnail is whatever that kind's own
@@ -1554,6 +1676,9 @@
       width: Number(p.width) || 64, height: Number(p.height) || 32,
       geometry: p.geometry || (p.width + "x" + p.height),
       cap_bytes: p.cap_bytes,
+      /* Whether the server has a frame-port address for this panel: the
+         only thing that decides if a Live tab exists. */
+      stream: !!p.stream,
     }));
     if (!state.registry.length) {
       $("panels").appendChild(el("p", "note",

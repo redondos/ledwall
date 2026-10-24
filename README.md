@@ -465,6 +465,19 @@ in one buffered read would claw some back; not attempted, because 30 fps at
 64×64 already exceeds what Chromatik is asked to produce here and it would
 touch the framing path both transports share.
 
+**2026-10-24: the same path takes ~8 fps.** Measured three ways with
+the board's own `status` line (which now carries the last `rx` split, RSSI
+and the modem power-save state): header 2 / body 110 / blit 7 ms per 8 KB
+frame — the socket intake is the cost, not the loop. 75–85 KB/s from the
+Mac, from the node's `wlp6s0` leg (the pod's path) and with `probe_tcp.py`
+in place of `code.py` (84 KB/s raw, no framing, no display); board → host
+still moves 383 KB/s; -49 dBm; the same with `wifi.PowerManagement.NONE`
+(now set in `wifi_up`) and with the server pod scaled to zero. So the
+AP → board direction is slow for every sender and it is not `code.py`.
+What is left is RF: the mesh backhaul, the AP's rate control for this
+client, 2.4 GHz congestion. Until that is found, live streaming works at
+~8 fps.
+
 **Measure with the console closed.** An open web-workflow console costs a
 large fraction of throughput: the same stream read 13.6 fps device-side with
 the console attached and ~36 fps host-side without it. Any throughput number
@@ -1660,6 +1673,7 @@ uv run visualsgen/server.py --port 8080 --data-dir ./data
 | `GET` | `/p/<panel>/now.gif` | **What the panel is showing right now**, as a picture (0.6.0): the simulator's render of the running effect with the board's live knob values, the board's own playlist file for a `gif` slot (the catalog holds the flash sets too), the served loop for `server`, a black frame for `black`. `X-Now: <kind> <name>`; `404` when nothing is known. `status.now.key` changes exactly when this picture would — the UI refetches on that, not on a timer. |
 | `GET`/`PUT`/`DELETE` | `/catalog`, `/catalog/<id>`, `/catalog/<id>.gif?panel=`, `/catalog/<id>.py` | **The library every visual lives in** (0.6.0). Two roots, one list: the seed set baked into the image (`catalog/` here — the old led-picker PVC, mirrored once; `origin: seed`, cannot be deleted) and the writable set on the pod's PVC (`$DATA_DIR/catalog/`, `origin: user`), same layout (`registry.json`, `gifs/` 64×32, `gifs-s3/` 64×64, `src/`), a user entry shadowing a seed one by id. `PUT /catalog/<id>.gif` (image/gif, 64×32 → the S3 version is derived by row-doubling, `catalog/make_s3.py`'s method; or 64×64 for an S3-only asset), `PUT /catalog/<id>` `{name, description, tags}`, `PUT /catalog/<id>.py` the generator source. This is how hermes' "generate me a …" ends up in the UI: render, three PUTs, then `POST /p/<panel>/show {"kind":"catalog","name":<id>}` — one flash write, landing on the device fetch. Entries list per-panel `assets` (no asset = not for that panel); `/shows` carries them with `current` when the served bytes match and the board sits on `server`. |
 | `GET` | `/pattern/<name>/preview.gif?panel=` | A 2 s / 12 fps bake of a generator at that panel's geometry — the library thumbnail for patterns. First call renders (1–3 s), then cached. |
+| `POST` | `/p/<panel>/show {"kind":"stream"}` | **Live frames from the pod** (0.7.0): `name` is a pattern (`knobs`: `fps` 5–30, `cap` brightness 0.1–1, `text`, `bg`) or `stop`. One thread renders with `ledwall.gen` at the panel's geometry and writes RGB565 frames to the board's TCP frame port (`STREAM_HOST_<ID>:5001`, env; S3 only — the M4 has no frame port, and the pod needs the Multus leg onto the boards' WiFi, see homelab `values/microk8s.yaml`). Landed = the board's socket took 10 frames; `409` when nothing listens (board off, on USB); any other show stops a running stream first because frames on `:5001` preempt every slot. `status.stream` carries `{name, knobs, sent, dropped, fps, connected}`; `now` becomes `stream:<name>`. The board hands the panel back 3 s after the last frame. |
 | `GET` | `/p/<panel>/current.gif` | The data plane: what that board fetches when its stream says `NEW`. Strong `ETag`, `304` on `If-None-Match`, `404` before that panel's first bake. |
 | `GET` | `/status` | `{"panels":{"m4":{…},"s3":{…}}}`. Each entry carries `etag, bytes, seconds, updated_at, source, width, height, geometry, cap_bytes, device, slots, slots_at, streams`; `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar; `device` is `{flash_free, last_seen}` from that board's `X-Flash-Free` header, or `null` if it has never checked in; `slots` is `[{kind, index, name, current}]` from its last `X-Slots` (null for the M4, which does not send one); `streams` is the number of `/stream` holds right now; `fetched` is `{etag, at}` of the device's last `200` on `current.gif` and `current` the slot its last report marked `*` — the two facts `/show` waits on. |
 | `GET` | `/p/<panel>/status` | Just that panel's entry. |
