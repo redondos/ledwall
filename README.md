@@ -624,7 +624,7 @@ both a local file and a YouTube stream, at 123 KB/s over a link measured at
 | `--video-fit cover` | crop to fill 2:1 — what most footage wants |
 | `--video-fit stretch` | distort to 64×32 |
 | `--video-punch` | contrast + saturation boost and a re-sharpen |
-| `--max-duty F` | **read [Power](#power-video-is-4x-brighter-than-anything-else-here) first** — dim frames whose mean level exceeds `F` |
+| `--max-duty F` | **read [Power](#power-video-is-4×-brighter-than-anything-else-here) first** — dim frames whose mean level exceeds `F` |
 | `--video-start S` / `--video-loop` | seek / repeat |
 | `--video-format SEL` | yt-dlp format selector (default: best ≤720p in a codec this ffmpeg decodes) |
 | `--video-ytdlp CMD` | replace the resolver, e.g. to add `--cookies-from-browser chrome` |
