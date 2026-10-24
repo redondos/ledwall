@@ -44,10 +44,10 @@ sections.
 ```
 1 · tethered    Chromatik/any OPC ─TCP :7890─▶ ledwall ─USB CDC, 4 KB RGB565/frame─▶ framebuffer   30-50 fps
                 ffmpeg/yt-dlp ─--video──────▶    (Mac)
-2 · server      led-picker (hermes ns) ──┐
-                hermes led-display skill ─┼─POST /pattern {targets}─▶ led-visualsgen ─held GET /p/<id>/stream: "NEW" | "CTL fx NAME"─▶ code.py
-                visuals.* web UI ─────────┘                             (k8s)       ◀─one GET /p/<id>/current.gif──   ▼
-                                                                               /server.gif ─gifio─▶ panel
+2 · server      visuals.* web UI ──────────┐
+                hermes led-display skill ──┼─POST /p/<id>/show {kind,name,knobs}─▶ led-visualsgen ─held GET /p/<id>/stream: "NEW" | "CTL …"─▶ code.py
+                anything with curl ────────┘   kinds: catalog · pattern · fx · gif · black · server   (k8s)  ◀─one GET /p/<id>/current.gif──   ▼
+                                                                                                 /server.gif ─gifio─▶ panel
 3 · standalone  /gifs/*.gif on flash ─gifio─▶ panel                    (side buttons cycle the carousel)
 4 · on-board fx /fx/*.py on flash ─ulab step ─▶ uint8 indices ─arrayblit─▶ Palette+Group(scale) ─▶ panel   ~20 fps (S3 only)
 ```
@@ -57,6 +57,27 @@ everything, the button carousel walks black → `/server.gif` → `/gifs/` →
 `/fx/`, and the server link runs between frames. Who may write the flash and
 which feed owns the panel is decided only by what is plugged in — the
 arbitration table in [Server mode](#server-mode-k8s) is the authority.
+
+### Where visuals live, and who makes them
+
+**Every visual lives in led-visualsgen** — the library (`GET /catalog`) is
+the one place to pick from, the web UI is its face, and `POST /show` is
+the one verb that puts anything on a panel. Three kinds of visual, three
+makers, none of them the UI:
+
+| kind | made by | runs where | in the library as |
+|---|---|---|---|
+| `catalog` GIFs | **hermes**, on request from buzz/Telegram ("generate me a …"): renders 64×32 with Pillow, `PUT /catalog/<id>.gif` + metadata + source, then `/show`. Also any human with a GIF, through the UI | the board plays the file (`/server.gif`) | an entry with an asset per panel; the S3 version is derived from the M4 original |
+| `pattern` loops | this server, on request (`ledwall.gen`: plasma, sweep, fire, particles, text) | baked here, played by the board | the five generators, parameters as knobs |
+| `fx` effects | this repo, `fx/*.py`, pushed to the S3 over WiFi | computed on the board every frame | whatever the board reports, with its `KNOBS` schema |
+
+hermes is a shortcut, not a store: it generates on the fly and hands the
+result to the library; it keeps nothing of its own. The seed set (`catalog/`
+here) is the old led-picker PVC mirrored once; new pieces go to the pod's
+PVC (`$DATA_DIR/catalog/`) and appear in the UI the moment the `PUT`
+returns. Previews — what a panel shows right now (`/p/<id>/now.gif`), an
+effect at some knob values, a pattern — are rendered on the pod with numpy
+(the `ulab` shim in `ledwall/fxsim.py`, the real generators for patterns).
 
 ### Modality 2 is a control plane and a data plane
 
@@ -1635,6 +1656,9 @@ uv run visualsgen/server.py --port 8080 --data-dir ./data
 | `GET` | `/shows`, `/p/<panel>/shows` | **The one list of what a panel can show** (0.5.0): `{"panel","shows":[{kind,name,current,…}],"presets":{…}}`. Entries come from the board's own `X-Slots` report — `black`, each `gif`, each `fx` (with `doc`, its `KNOBS` schema and the current `values`) — plus `server` (the baked loop: `etag`, `source`) and every bake `pattern` with its parameters as knobs (`text` has `text` (required) and `bg` (enum); all have `seconds`, `fps`, `colors`). A board that has never reported (the M4) lists only `server` and the patterns: those are the only kinds it can be asked for. `/shows` is the two-panel form plus the presets. |
 | `POST` | `/p/<panel>/show` | **One verb for "put this on the panel"** (0.5.0): `{"kind","name","knobs","wait"}` or `{"preset": NAME, "wait"}`. `fx` with `knobs` → `set` lines then `fx NAME` on the stream (sticky on the board); `gif`/`black`/`server` → that command; `pattern` → a bake with `knobs` as the pattern's parameters. Then it waits up to `wait` s (default 8, max 30, 0 = don't) for **landing evidence from the board itself**: for the slot kinds, a fresh `X-Slots` report (the board drops and reconnects after acting) with `*` on the requested slot; for `pattern`, the device's `200` on `current.gif` with the new etag (the request carrying `X-Flash-Free` — browsers don't count). **`200` = landed, with `evidence` `{waited_s, current, fetched, slots_reported_since}`; `202` = sent/baked but no evidence in time, with a `note` saying what to poll.** `400` names the fault (unknown kind, a gif the board didn't report, a bad knob, `text` without text); `409` as `/ctl` when the slot kinds find no stream. Nothing here is ever reported done on a timer. |
 | `GET`/`PUT`/`DELETE` | `/presets`, `/presets/<name>` | Named show requests in `$DATA_DIR/presets.json` (0.5.0). `PUT` body = a show spec without `wait` (validated like one; knobs coerced), optionally `"panel"` to pin it to one display — applying a pinned preset to the other panel is a `400`. Names: 1–48 chars of letters, digits, space, `.`, `_`, `-` (URL-encode the space). `POST /p/<panel>/show {"preset": NAME}` applies one; the response carries `preset` beside the usual `landed` evidence. |
+| `GET` | `/p/<panel>/now.gif` | **What the panel is showing right now**, as a picture (0.6.0): the simulator's render of the running effect with the board's live knob values, the board's own playlist file for a `gif` slot (the catalog holds the flash sets too), the served loop for `server`, a black frame for `black`. `X-Now: <kind> <name>`; `404` when nothing is known. `status.now.key` changes exactly when this picture would — the UI refetches on that, not on a timer. |
+| `GET`/`PUT`/`DELETE` | `/catalog`, `/catalog/<id>`, `/catalog/<id>.gif?panel=`, `/catalog/<id>.py` | **The library every visual lives in** (0.6.0). Two roots, one list: the seed set baked into the image (`catalog/` here — the old led-picker PVC, mirrored once; `origin: seed`, cannot be deleted) and the writable set on the pod's PVC (`$DATA_DIR/catalog/`, `origin: user`), same layout (`registry.json`, `gifs/` 64×32, `gifs-s3/` 64×64, `src/`), a user entry shadowing a seed one by id. `PUT /catalog/<id>.gif` (image/gif, 64×32 → the S3 version is derived by row-doubling, `catalog/make_s3.py`'s method; or 64×64 for an S3-only asset), `PUT /catalog/<id>` `{name, description, tags}`, `PUT /catalog/<id>.py` the generator source. This is how hermes' "generate me a …" ends up in the UI: render, three PUTs, then `POST /p/<panel>/show {"kind":"catalog","name":<id>}` — one flash write, landing on the device fetch. Entries list per-panel `assets` (no asset = not for that panel); `/shows` carries them with `current` when the served bytes match and the board sits on `server`. |
+| `GET` | `/pattern/<name>/preview.gif?panel=` | A 2 s / 12 fps bake of a generator at that panel's geometry — the library thumbnail for patterns. First call renders (1–3 s), then cached. |
 | `GET` | `/p/<panel>/current.gif` | The data plane: what that board fetches when its stream says `NEW`. Strong `ETag`, `304` on `If-None-Match`, `404` before that panel's first bake. |
 | `GET` | `/status` | `{"panels":{"m4":{…},"s3":{…}}}`. Each entry carries `etag, bytes, seconds, updated_at, source, width, height, geometry, cap_bytes, device, slots, slots_at, streams`; `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar; `device` is `{flash_free, last_seen}` from that board's `X-Flash-Free` header, or `null` if it has never checked in; `slots` is `[{kind, index, name, current}]` from its last `X-Slots` (null for the M4, which does not send one); `streams` is the number of `/stream` holds right now; `fetched` is `{etag, at}` of the device's last `200` on `current.gif` and `current` the slot its last report marked `*` — the two facts `/show` waits on. |
 | `GET` | `/p/<panel>/status` | Just that panel's entry. |

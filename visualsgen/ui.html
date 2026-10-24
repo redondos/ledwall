@@ -1,962 +1,391 @@
 <!DOCTYPE html>
 <!--
-  led-visualsgen operator console.
+  led-visualsgen console.
 
-  Served verbatim by server.py at GET / with Content-Type text/html. It is one
-  self-contained file on purpose: the pod's NetworkPolicy allows egress to
-  kube-dns ONLY, so a single <link> to a CDN or a webfont would hang until the
-  browser gave up and the page would render half-styled on the couch. Every URL
-  in this file is a same-origin relative path.
+  Served verbatim by server.py at GET / as text/html. One self-contained file
+  on purpose: the pod's NetworkPolicy allows egress to kube-dns ONLY, so a
+  single <link> to a CDN or a webfont would hang until the browser gave up and
+  the page would render half-styled on the couch. Every URL here is a
+  same-origin relative path.
 
-  Routes used, all from the 0.3.0 contract:
-    GET  /panels                  registry; drives the cards and the selector
-    GET  /status                  {"panels": {"<id>": {...}}}
-    POST /pattern                 multi-target bake, "targets" required
-    GET  /p/<id>/current.gif      preview (query string is ignored by the
-                                  server's router, so ?e=<etag> is a safe
-                                  cache-bust)
-    PUT  /p/<id>/current.gif      upload, single panel by construction
+  The shape of the page follows the one question it answers: *what is on the
+  two panels right now, and what else could be*. So the panels are the top of
+  the page at full width, each showing GET /p/<panel>/now.gif — the server's
+  honest answer, which is the effect simulator when the board runs an effect,
+  the board's own flash file when it plays one, the served loop otherwise.
+  Everything below is the library of things that can replace it, filtered to
+  the selected panel by GET /p/<panel>/shows.
 
-  Deliberately NOT used: GET /p/<id>/stream. That is the device push channel and
-  the server holds it open in a handler thread; a browser tab left on this page
-  would park one of those threads for STREAM_MAX_S (600s) at a time and compete
-  with the boards for them. This page polls /status at human tempo instead.
+  Routes used (0.5.0 contract):
+    GET  /panels                      registry: label, geometry, cap
+    GET  /status                      per panel: now{kind,name,key}, device,
+                                      streams, knobs, source
+    GET  /p/<panel>/now.gif           the picture of what it shows now
+    GET  /p/<panel>/shows             what it can be asked to show + presets
+    GET  /catalog                     archive metadata (titles, tags)
+    GET  /catalog/<id>.gif?panel=     that panel's asset, as a thumbnail
+    GET  /fx                          effect schemas (knob sliders)
+    GET  /fx/<n>/preview.gif?K=V      simulator render, thumbnail and sheet
+    GET  /pattern/<n>/preview.gif     2 s bake of a generator at that geometry
+    POST /p/<panel>/show              the one verb for "put this on"
+    POST /p/<panel>/knob              live tuning of a running effect
+    PUT  /catalog/<id>.gif            add a GIF to the library (both panels)
+    PUT/DELETE /catalog/<id>          its name, tags; remove a user entry
+    GET/PUT/DELETE /presets[/<name>]  saved show requests
+
+  Deliberately NOT used: GET /p/<panel>/stream. That is the device push
+  channel and the server holds it open in a handler thread; a browser tab left
+  on this page would park one for STREAM_MAX_S (600 s) and compete with the
+  boards. This page polls /status at human tempo instead, and only refetches a
+  panel's picture when status.now.key says the picture changed.
 -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#14110e">
+<meta name="theme-color" content="#0c0c0d">
 <title>led-visualsgen</title>
 <style>
-  /* ---------------------------------------------------------------- tokens */
   :root {
-    /* Lets the native <select> popup, the number steppers and the file
-       button render dark instead of shipping a light widget on a dark page. */
+    /* Dark native widgets (file button, range thumb) on a dark page. */
     color-scheme: dark;
-    /* Warm near-black rather than #000: the previews are emissive art and a
-       true-black page makes every GIF look like it is floating in a void. */
-    --bg:        #14110e;
-    --bg-2:      #1c1815;
-    --bg-3:      #262019;
-    --line:      #3a3129;
-    --line-soft: #2b241d;
-    --ink:       #ece4d8;
-    --ink-dim:   #a2968a;
-    --ink-faint: #8a7f71;
-    --amber:     #f2a63b;   /* the one accent: selection and primary action */
-    --amber-dim: #7a5518;
-    --on-amber:  #1a1206;
-    --ok:        #6fc08a;
-    --bad:       #f0655c;
-
-    --r-sm: 3px;
-    --r-md: 6px;
-    /* Exponential-ish ease; nothing in an instrument panel should bounce. */
-    --ease: 120ms cubic-bezier(.2, .8, .2, 1);
-
-    --sans: "Avenir Next Condensed", "Avenir Next", "Helvetica Neue",
-            system-ui, sans-serif;
-    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --bg:   #0c0c0d;
+    --ink:  #e9e7e2;
+    --mut:  #8b8883;
+    --line: #2a2a2c;
+    /* The one accent is the ink itself at 1px: selection and "showing". The
+       GIFs supply all the colour this page is allowed to have. */
+    --sel:  #e9e7e2;
+    --sans: -apple-system, "SF Pro Text", Inter, "Helvetica Neue", Arial, sans-serif;
   }
 
   *, *::before, *::after { box-sizing: border-box; }
-
   html { -webkit-text-size-adjust: 100%; }
 
   body {
     margin: 0;
-    padding: 20px 16px 48px;
+    padding: 16px 12px 40px;
     background: var(--bg);
     color: var(--ink);
-    font: 400 16px/1.45 var(--sans);
-    /* Every number on this page sits in a slot that must not resize when the
-       value changes, or a 5s status poll makes the whole card twitch. */
+    font: 400 15px/1.4 var(--sans);
+    /* Captions carry seconds and byte counts that change on a 5 s poll; a
+       proportional digit makes the whole line twitch when they do. */
     font-variant-numeric: tabular-nums;
     -webkit-font-smoothing: antialiased;
   }
 
-  .wrap { max-width: 940px; margin: 0 auto; }
+  .wrap { max-width: 1100px; margin: 0 auto; }
 
-  h1, h2 { margin: 0; font-weight: 600; }
+  button, input, select { font: inherit; color: inherit; }
 
-  /* Hairline section labels, instrument-panel style. */
-  .eyebrow {
-    font: 600 11px/1 var(--sans);
-    letter-spacing: .14em;
-    text-transform: uppercase;
-    color: var(--ink-faint);
+  /* Two button shapes exist on this page and no others: a text link and a
+     1px bordered rectangle. */
+  .link {
+    background: none; border: 0; padding: 0;
+    color: var(--mut); font-size: 13px; cursor: pointer;
+    text-decoration: underline; text-underline-offset: 2px;
   }
-
-  .mono { font-family: var(--mono); }
-
-  :focus-visible {
-    outline: 2px solid var(--amber);
-    outline-offset: 2px;
+  .link:hover, .link:focus-visible { color: var(--ink); }
+  .btn {
+    background: none; border: 1px solid var(--line); border-radius: 2px;
+    padding: 5px 10px; font-size: 13px; cursor: pointer; color: var(--ink);
   }
+  .btn:hover, .btn:focus-visible { border-color: var(--sel); }
+  .btn[disabled] { opacity: .45; cursor: default; }
 
-  /* ---------------------------------------------------------------- header */
-  header {
-    display: flex;
-    align-items: baseline;
-    gap: 12px 16px;
-    flex-wrap: wrap;
-    padding-bottom: 14px;
-    border-bottom: 1px solid var(--line-soft);
+  :focus-visible { outline: 1px solid var(--sel); outline-offset: 2px; }
+
+  /* ------------------------------------------------------------- panels */
+
+  /* Mobile first: stacked. Side by side only once there is room for two
+     readable pictures (~900px), not at tablet widths where both would be
+     postage stamps. */
+  /* align-items: start — the two geometries are 2:1 and 1:1, so a stretched
+     row would hang the wide panel's caption half a screen below its
+     picture. */
+  #panels { display: grid; gap: 20px; align-items: start; }
+  @media (min-width: 900px) { #panels { grid-template-columns: auto auto; justify-content: start; gap: 32px; } }
+
+  .panel {
+    /* The border is the selection mark; it is always there as a transparent
+       1px so selecting never reflows the picture by a pixel. */
+    border: 1px solid transparent;
+    padding: 7px;
+    display: block; width: 100%; text-align: left;
+    background: none; cursor: pointer;
   }
+  .panel[aria-pressed="true"] { border-color: var(--sel); }
+  .panel:focus-visible { outline-offset: -1px; }
 
-  header h1 {
-    font-size: 21px;
-    letter-spacing: .01em;
-  }
-
-  header .spacer { flex: 1 1 40px; }
-
-  /* Connection lamp. The text carries the state too - colour is never the
-     only channel, and this page is read at a distance in a dim room. */
-  #conn {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 13px;
-    color: var(--ink-dim);
-  }
-  #conn .lamp {
-    width: 8px; height: 8px;
-    border-radius: 50%;
-    background: var(--ink-faint);
-    transition: background var(--ease);
-  }
-  #conn[data-state="up"]   .lamp { background: var(--ok); }
-  #conn[data-state="down"] .lamp { background: var(--bad); }
-  #conn[data-state="down"] { color: var(--bad); }
-
-  /* ---------------------------------------------------------------- button */
-  button {
-    font: 600 14px/1 var(--sans);
-    letter-spacing: .02em;
-    color: var(--ink);
-    background: var(--bg-3);
-    border: 1px solid var(--line);
-    border-radius: var(--r-sm);
-    padding: 10px 14px;
-    cursor: pointer;
-    transition: background var(--ease), border-color var(--ease),
-                color var(--ease);
-  }
-  button:hover:not(:disabled) { border-color: var(--ink-faint); }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-
-  button.primary {
-    background: var(--amber);
-    border-color: var(--amber);
-    color: var(--on-amber);
-    font-size: 15px;
-    padding: 12px 18px;
-  }
-  button.primary:hover:not(:disabled) { background: #ffb84e; }
-  button.primary:disabled {
-    background: var(--amber-dim);
-    border-color: var(--amber-dim);
-    color: var(--ink-dim);
-  }
-
-  button.ghost { font-size: 13px; padding: 7px 11px; }
-
-  /* ------------------------------------------------------- target selector */
-  /* The headline control: it decides which physical screen changes. */
-  section.target { margin: 22px 0 0; }
-
-  .seg {
-    display: grid;
-    grid-template-columns: repeat(var(--cols, 3), 1fr);
-    gap: 6px;
-    margin-top: 8px;
-  }
-
-  .seg label { display: block; }
-
-  .seg input {
-    /* Kept in the layout and focusable (arrow keys walk the radiogroup); the
-       <span> is the visible control. */
-    position: absolute;
-    opacity: 0;
-    width: 1px; height: 1px;
-    margin: 0;
-    pointer-events: none;
-  }
-
-  .seg .face {
+  .view {
+    width: 100%;
+    /* 320 px = exactly 5 source pixels per LED on a 64-wide panel; bigger
+       reads as a wall of blur and pushes the library off a laptop screen. */
+    max-width: 320px;
+    aspect-ratio: var(--ar);
+    background: #000;
     display: block;
-    padding: 13px 12px;
-    border: 1px solid var(--line);
-    border-radius: var(--r-sm);
-    background: var(--bg-2);
-    cursor: pointer;
-    transition: background var(--ease), border-color var(--ease),
-                color var(--ease);
+    /* No border: an unlit panel is a black rectangle, and a frame around it
+       would read as a component instead of as the thing itself. */
   }
-  .seg .face:hover { border-color: var(--ink-faint); }
-  .seg .face b {
-    display: block;
-    font: 600 16px/1.2 var(--sans);
-    letter-spacing: .01em;
-  }
-  .seg .face small {
-    display: block;
-    margin-top: 3px;
-    font: 400 12px/1.2 var(--mono);
-    color: var(--ink-faint);
-  }
-
-  .seg input:checked + .face {
-    background: var(--amber);
-    border-color: var(--amber);
-    color: var(--on-amber);
-  }
-  .seg input:checked + .face small { color: #5c3f10; }
-  .seg input:focus-visible + .face {
-    outline: 2px solid var(--amber);
-    outline-offset: 2px;
-  }
-
-  /* ----------------------------------------------------------------- cards */
-  .cards {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-    gap: 14px;
-    margin: 14px 0 0;
-  }
-
-  /* Cards stretch to a common height: the 64x32 panel's card is 160px shorter
-     than the 64x64 one, and left ragged it opened a hole in the middle of the
-     console. The device strip is pushed to the foot of whatever height wins. */
-  .card {
-    display: flex;
-    flex-direction: column;
-    background: var(--bg-2);
-    border: 1px solid var(--line-soft);
-    border-radius: var(--r-md);
-    padding: 14px;
-    transition: opacity var(--ease), border-color var(--ease);
-  }
-  /* Targeted panels stay lit; the rest recede. Nobody should have to re-read
-     the selector to know what a bake is about to overwrite. */
-  .card.on  { border-color: var(--amber-dim); }
-  .card.off { opacity: .38; }
-
-  .card > .head {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-    margin-bottom: 12px;
-  }
-  .card .label { font-size: 17px; font-weight: 600; }
-  .card .geom {
-    font: 400 12px/1 var(--mono);
-    color: var(--ink-dim);
-    border: 1px solid var(--line);
-    border-radius: var(--r-sm);
-    padding: 4px 6px;
-  }
-
-  /* --------------------------------------------------------------- preview */
-  /* Integer upscale so a 64px canvas is legible from a couch: 5x -> 320px
-     wide, dropping to 4x (256px) on phones narrower than ~420px where 320px
-     plus card padding would overflow. Fractional scales resample even under
-     image-rendering: pixelated and turn single-pixel particles into mush. */
-  .preview {
-    --px: 5;
-    position: relative;
-    width:  calc(var(--pw) * var(--px) * 1px);
-    max-width: 100%;
-    /* aspect-ratio rather than a matching height: max-width can clamp the
-       box on a narrow card (a hypothetical 128-wide panel wants 640px), and a
-       clamped width against a fixed height would stretch the art. */
-    aspect-ratio: var(--pw) / var(--ph);
-    background: #0b0908;
-    border: 1px solid var(--line);
-    border-radius: var(--r-sm);
-    overflow: hidden;
-  }
-  .preview img {
-    display: block;
-    width: 100%; height: 100%;
+  .view img {
+    width: 100%; height: 100%; display: block;
+    object-fit: contain;
     image-rendering: pixelated;
   }
-  /* Mirrors the inter-LED gap on the real panels (P2.5 on the S3, P3 on the
-     M4). Without it a 5x block of solid colour reads as a flat rectangle
-     rather than as lit pixels, and dithered gradients look wrong. */
-  .preview .grid {
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    opacity: .18;
-    background:
-      repeating-linear-gradient(to right, #000 0 1px,
-        transparent 1px calc(var(--px) * 1px)),
-      repeating-linear-gradient(to bottom, #000 0 1px,
-        transparent 1px calc(var(--px) * 1px));
+
+  .cap { margin-top: 8px; max-width: 480px; }
+  .cap .who   { font-size: 13px; color: var(--mut); }
+  .cap .what  { font-size: 15px; margin-top: 2px; }
+  .cap .where { font-size: 13px; color: var(--mut); margin-top: 2px; }
+  .cap .say   { font-size: 13px; margin-top: 4px; }
+  .cap .say:empty { display: none; }
+  .cap .say.bad { color: var(--ink); text-decoration: underline;
+                  text-underline-offset: 2px; }
+
+  /* ------------------------------------------------------------ library */
+
+  #library { margin-top: 20px; }
+
+  #tabs {
+    display: flex; gap: 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  #tabs button {
+    background: none; border: 0; padding: 6px 0;
+    margin-bottom: -1px;
+    border-bottom: 1px solid transparent;
+    color: var(--mut); font-size: 15px; cursor: pointer;
+  }
+  #tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--sel); }
+
+  .group { margin-top: 20px; }
+  .group > h2 {
+    font-size: 13px; font-weight: 400; color: var(--mut);
+    margin: 0 0 8px;
   }
 
-  /* The never-baked state occupies the same box as the image, so the card
-     does not resize the moment the first bake lands. */
-  .preview .empty {
-    position: absolute;
-    inset: 0;
-    display: none;
-    flex-direction: column;
-    justify-content: center;
-    gap: 4px;
-    padding: 14px;
+  .grid {
+    display: grid; gap: 12px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin-top: 12px;
   }
-  .preview .empty b { font: 600 14px/1.2 var(--sans); color: var(--ink-dim); }
-  .preview .empty span { font-size: 12px; color: var(--ink-faint); }
-  .preview[data-state="empty"] .empty { display: flex; }
-  .preview[data-state="empty"] img,
-  .preview[data-state="empty"] .grid { display: none; }
-
-  /* --------------------------------------------------------------- metrics */
-  dl.metrics {
-    display: grid;
-    grid-template-columns: auto 1fr;
-    gap: 5px 12px;
-    /* Bottom margin, not the strip's top: the strip's own top margin is auto
-       so that it can sink to the foot of a stretched card. */
-    margin: 12px 0;
-    font-size: 13px;
-  }
-  dl.metrics dt {
-    color: var(--ink-faint);
-    font-size: 11px;
-    letter-spacing: .1em;
-    text-transform: uppercase;
-    align-self: center;
-  }
-  dl.metrics dd {
-    margin: 0;
-    font-family: var(--mono);
-    font-size: 13px;
-    color: var(--ink);
-    /* Fixed slot: "-" and "172,372 B" must not move the column. */
-    min-width: 12ch;
+  @media (min-width: 560px) {
+    .grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
   }
 
-  /* Bytes against the panel's cap. That cap is the cliff a bake falls off as
-     a 413, so it is worth four pixels of chrome. */
-  .meter {
-    display: block;
-    height: 4px;
-    /* Capped: stretched across the whole value column it read as a rule
-       cutting the card in half rather than as a gauge. */
-    max-width: 160px;
-    margin-top: 5px;
-    background: var(--bg-3);
-    border-radius: 2px;
-    overflow: hidden;
+  .tile {
+    border: 1px solid transparent;
+    padding: 5px;
+    background: none; text-align: left; cursor: pointer;
+    display: flex; flex-direction: column; gap: 6px;
+    min-width: 0;
   }
-  .meter i {
-    display: block;
-    height: 100%;
-    width: 0;
-    background: var(--ink-faint);
-    transition: width var(--ease), background var(--ease);
+  .tile[data-current="1"] { border-color: var(--sel); }
+  .tile[data-busy="1"] { opacity: .35; }
+  .tile:focus-visible { outline-offset: -1px; }
+  .tile .thumb {
+    width: 100%; aspect-ratio: var(--ar, 1); background: #000;
+    display: block; position: relative;
   }
-  .meter[data-warn="1"] i { background: var(--amber); }
+  .tile .thumb img {
+    width: 100%; height: 100%; display: block;
+    object-fit: contain; image-rendering: pixelated;
+  }
+  /* A flash gif the catalog does not hold has no preview endpoint; the tile
+     still has to occupy its slot, so it keeps the black box. */
+  .tile .thumb.blank::after {
+    content: attr(data-note);
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    color: var(--mut); font-size: 13px;
+  }
+  .tile .name {
+    font-size: 15px; line-height: 1.25;
+    overflow-wrap: anywhere;
+  }
+  .tile .meta {
+    font-size: 13px; color: var(--mut); line-height: 1.3;
+    overflow-wrap: anywhere;
+  }
+  .tile .meta b { font-weight: 600; color: var(--ink); }
+  /* The tune link and the text input sit outside the tile's own button, so
+     a tap on them is never a tap on "show this". */
+  .under { display: flex; gap: 10px; align-items: center; padding: 0 5px; }
 
-  .card .device {
-    margin: auto -14px -14px;   /* auto top: sits at the foot when stretched */
-    padding: 10px 14px;
-    border-top: 1px solid var(--line-soft);
-    font-size: 12px;
-    color: var(--ink-dim);
-    border-radius: 0 0 var(--r-md) var(--r-md);
+  .textrow { display: flex; gap: 6px; padding: 0 5px; }
+  .textrow input {
+    flex: 1 1 auto; min-width: 0;
+    background: none; border: 1px solid var(--line); border-radius: 2px;
+    padding: 4px 6px; font-size: 13px;
   }
-  .card .device.cold { color: var(--ink-faint); }
+  .textrow input:focus-visible { border-color: var(--sel); outline: none; }
 
-  /* What the board itself can show (its carousel, reported on every /stream
-     connect): on-board effects computed in ulab, gifs on its flash, the
-     server's bake, black. One click relays a control command over the held
-     stream; the board answers by reconnecting with a fresh report, which is
-     what moves the highlight. Hidden until a board has reported. */
-  .card .slots { margin: 0 0 12px; }
-  .card .slots:empty { display: none; }
-  .slots .eyebrow, .presets .eyebrow {
-    display: block;
-    font-size: 11px;
-    letter-spacing: .1em;
-    text-transform: uppercase;
-    color: var(--ink-faint);
-    margin: 0 0 6px;
-  }
-  .slots .row, .presets .row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 8px;
-  }
-  .slots button, .presets button {
-    font: 500 12px/1 var(--mono);
-    color: var(--ink-dim);
-    background: var(--bg-3);
-    border: 1px solid var(--line);
-    border-radius: var(--r-sm);
-    padding: 6px 9px;
-    cursor: pointer;
-    transition: border-color var(--ease), color var(--ease), opacity var(--ease);
-  }
-  .slots button:hover, .presets button:hover {
-    color: var(--ink);
-    border-color: var(--ink-faint);
-  }
-  .slots button.now { color: var(--amber); border-color: var(--amber-dim); }
-  .slots button:disabled, .presets button:disabled { opacity: .5; cursor: progress; }
+  .note { font-size: 13px; color: var(--mut); margin: 12px 0 0; }
 
-  /* One said line per card, under both rows: a slot click and a preset click
-     are the same verb (POST /show) and must not answer in two places. */
-  .card > .said { margin: 0 0 12px; font-size: 12px; color: var(--ink-faint); }
-  .card > .said:empty { display: none; }
-  /* A 202 is not a failure - the command went out, the board just has not
-     proved it yet - so it gets the accent, not the error colour. */
-  .card > .said.warn { color: var(--amber); }
-  .card > .said.bad { color: var(--bad); }
+  .upload {
+    margin-top: 20px; border-top: 1px solid var(--line); padding-top: 12px;
+    font-size: 13px; color: var(--mut);
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  }
+  .upload input[type="file"] { font-size: 13px; max-width: 100%; }
+  .upload input.named {
+    background: none; border: 1px solid var(--line); border-radius: 2px;
+    padding: 4px 6px; font-size: 13px; flex: 1 1 140px; min-width: 0;
+  }
+  .upload input.named:focus-visible { border-color: var(--sel); outline: none; }
+  .upload input[type="file"]::file-selector-button {
+    background: none; color: var(--ink);
+    border: 1px solid var(--line); border-radius: 2px;
+    padding: 4px 8px; margin-right: 8px; font: inherit; cursor: pointer;
+  }
 
-  /* A slot button and its knob opener travel together: wrapping them keeps
-     the pair from being split across lines by the row's flex wrap. */
-  .slots .pair, .presets .pair { display: inline-flex; gap: 3px; }
-  .slots button.tune {
-    padding: 6px 7px;
-    color: var(--ink-faint);
-    font-size: 11px;
-    letter-spacing: .08em;
-  }
-  .slots button.tune:hover { color: var(--amber); }
+  /* -------------------------------------------------------------- sheet */
 
-  /* Saved show requests, same button vocabulary as the slots: a preset is
-     one more thing this panel can be put on. */
-  .card .presets { margin: 0 0 12px; }
-  .card .presets .head { display: flex; align-items: baseline; gap: 8px; }
-  .card .presets .head .eyebrow { flex: 1 1 auto; }
-  .presets button.manage {
-    padding: 4px 7px;
-    font-size: 11px;
-    letter-spacing: .08em;
-    color: var(--ink-faint);
+  /* A bottom sheet, not a centred modal: this is driven one-handed from a
+     couch, and the thumb is at the bottom of the phone. */
+  #sheet { position: fixed; inset: 0; z-index: 10; display: flex;
+           align-items: flex-end; justify-content: center; }
+  #sheet[hidden] { display: none; }
+  #sheet .back { position: absolute; inset: 0; background: rgba(0, 0, 0, .7); }
+  #sheet .body {
+    position: relative; width: 100%; max-width: 520px;
+    max-height: 92vh; overflow: auto;
+    background: var(--bg); border-top: 1px solid var(--line);
+    padding: 14px 14px 20px;
   }
-  .presets button.manage[aria-pressed="true"] { color: var(--amber); }
-  .presets button.kill { padding: 6px 8px; color: var(--bad); }
-  .presets .hint { margin: 0 0 8px; font-size: 11px; color: var(--ink-faint); }
-
-  /* ------------------------------------------------------------ knob sheet */
-  /* A bottom sheet, not a centred modal: this console is driven one-handed
-     from a phone and the sliders have to sit inside thumb reach. */
-  .sheet {
-    position: fixed;
-    inset: 0;
-    z-index: 20;
-    display: flex;
-    flex-direction: column;
-    justify-content: flex-end;
+  @media (min-width: 560px) {
+    #sheet { align-items: center; }
+    #sheet .body { border: 1px solid var(--line); border-radius: 2px; }
   }
-  .sheet .back { position: absolute; inset: 0; background: rgba(8, 6, 4, .68); }
-  .sheet .body {
-    position: relative;
-    width: 100%;
-    max-width: 520px;
-    margin: 0 auto;
-    /* Never taller than the viewport: three knobs plus a preview already
-       overflow a 390x844 phone in landscape. */
-    max-height: 88vh;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    background: var(--bg-2);
-    border: 1px solid var(--line);
-    border-bottom: none;
-    border-radius: var(--r-md) var(--r-md) 0 0;
-    padding: 14px 16px calc(16px + env(safe-area-inset-bottom, 0px));
-  }
-  .sheet .shead {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin-bottom: 4px;
-  }
-  .sheet .shead .eyebrow { flex: 1 1 auto; }
-  .sheet h2 { font-size: 18px; font-family: var(--mono); font-weight: 600; }
-  .sheet .doc {
-    margin: 4px 0 12px;
-    font-size: 12px;
-    line-height: 1.45;
-    color: var(--ink-dim);
-  }
-  /* 3x of a 64px render (192px) at phone width, 4x (256px) once there is
-     room. Integer scales only, same reason as the card previews. */
-  #knob-preview { --px: 3; margin: 0 auto 4px; }
-  /* The GIF for the values just posted takes 100-300ms to render server
-     side; dimming the stale frame says "catching up" without collapsing the
-     box and shoving every slider up the screen. */
-  #knob-preview[data-busy="1"] img { opacity: .4; }
+  #sheet .shead { display: flex; align-items: baseline; gap: 10px; }
+  #sheet h2 { font-size: 20px; font-weight: 600; margin: 0; flex: 1 1 auto; }
+  #sheet .doc { font-size: 13px; color: var(--mut); margin: 4px 0 12px; }
+  #sheet-view { width: 180px; aspect-ratio: 1; background: #000; margin: 0 auto 12px; }
+  #sheet-view img { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+  #sheet-view[data-busy="1"] { opacity: .5; }
 
   .knob { margin-top: 14px; }
   .knob .top { display: flex; align-items: baseline; gap: 8px; }
-  .knob .key {
-    font: 600 12px/1 var(--mono);
-    letter-spacing: .08em;
-    color: var(--ink-dim);
-  }
-  .knob .val {
-    margin-left: auto;
-    font: 600 13px/1 var(--mono);
-    color: var(--amber);
-  }
-  .knob .hint {
-    display: block;
-    margin-top: 3px;
-    font-size: 11px;
-    line-height: 1.35;
-    color: var(--ink-faint);
-  }
-  /* Undo the text-input chrome inherited from `input, select`; a range with a
-     1px border and 9px of padding draws a box around its own track. */
+  .knob .key { font-size: 13px; flex: 1 1 auto; }
+  .knob .val { font-size: 13px; color: var(--mut); }
+  .knob .hint { display: block; font-size: 13px; color: var(--mut); margin-top: 2px; }
   .knob input[type="range"] {
-    display: block;
-    width: 100%;
-    height: 30px;            /* thumb target, not track height */
-    margin: 2px 0 0;
-    padding: 0;
-    background: transparent;
-    border: none;
-    accent-color: var(--amber);
+    width: 100%; margin: 6px 0 0; accent-color: var(--ink);
+    /* 44px of touch target without 44px of drawn control. */
+    height: 28px;
   }
 
-  .sheet .sfoot {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    margin-top: 18px;
-    padding-top: 12px;
-    border-top: 1px solid var(--line-soft);
-  }
-  .sheet .said { margin: 0; flex: 1 1 160px; font-size: 12px; color: var(--ink-faint); }
-  .sheet .said.bad { color: var(--bad); }
-
-  /* The name field lives in the sheet, not in window.prompt(): prompt() is a
-     no-op in several WebViews this console is opened from. */
-  .sheet .saveas { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
-  .sheet .saveas[hidden] { display: none; }
-  .sheet .saveas input { flex: 1 1 180px; width: auto; }
-
-  /* ------------------------------------------------------------------ form */
-  section.panelbox {
-    margin: 26px 0 0;
-    background: var(--bg-2);
-    border: 1px solid var(--line-soft);
-    border-radius: var(--r-md);
-    padding: 16px;
-  }
-  section.panelbox > h2 { font-size: 15px; margin-bottom: 14px; }
-
-  .fields {
-    display: grid;
-    /* 220px min lands 6 fields as an even 3 x 2 on a desktop and 2 or 1 on a
-       phone. A smaller min packs 5 across and orphans the sixth. */
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-    gap: 12px;
-  }
-  .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-  .field > label {
-    font: 600 11px/1 var(--sans);
-    letter-spacing: .12em;
-    text-transform: uppercase;
-    color: var(--ink-dim);
-  }
-  .field .hint { font-size: 11px; color: var(--ink-faint); line-height: 1.35; }
-  .field.muted > label, .field.muted .hint { color: var(--ink-faint); }
-
-  input, select {
-    width: 100%;
-    /* 16px minimum: anything smaller makes iOS Safari zoom the whole page on
-       focus, and the couch reader then has to pinch back out. */
-    font: 400 16px/1.2 var(--mono);
-    color: var(--ink);
-    background: var(--bg-3);
-    border: 1px solid var(--line);
-    border-radius: var(--r-sm);
-    padding: 9px 10px;
-    transition: border-color var(--ease), opacity var(--ease);
-  }
-  input:hover:not(:disabled), select:hover:not(:disabled) {
-    border-color: var(--ink-faint);
-  }
-  input::placeholder { color: var(--ink-faint); }
-  input:disabled, select:disabled { opacity: .45; cursor: not-allowed; }
-  input[type="file"] { font-size: 13px; padding: 8px; }
-  /* Selects keep their native arrow (color-scheme makes it dark) and use the
-     condensed sans: "plasma (default)" in 16px mono overran the control and
-     was clipped mid-word. Digits stay mono in the inputs, where they line up. */
-  select {
-    font-family: var(--sans);
-    text-overflow: ellipsis;
-    padding-right: 6px;
-  }
-
-  input[aria-invalid="true"] { border-color: var(--bad); }
-
-  .actions {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    flex-wrap: wrap;
-    margin-top: 16px;
-  }
-  .note {
-    flex: 1 1 260px;
-    min-width: 0;
-    margin: 0;
-    font-size: 12px;
-    line-height: 1.5;
-    color: var(--ink-faint);
-  }
-  .inline-err {
-    margin: 10px 0 0;
-    font-size: 13px;
-    color: var(--bad);
-  }
-  .inline-err:empty { display: none; }
-
-  /* --------------------------------------------------------------- results */
-  #results { margin: 18px 0 0; }
-  #results:empty { display: none; }
-
-  .result {
-    border: 1px solid var(--line-soft);
-    border-left-width: 3px;
-    border-radius: var(--r-sm);
-    background: var(--bg-2);
-    padding: 12px 14px;
-  }
-  .result.ok      { border-left-color: var(--ok); }
-  .result.partial { border-left-color: var(--amber); }
-  .result.fail    { border-left-color: var(--bad); }
-
-  .result > .rhead {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-bottom: 4px;
-  }
-  .result h2 { font-size: 15px; }
-  .result.ok h2      { color: var(--ok); }
-  .result.partial h2 { color: var(--amber); }
-  .result.fail h2    { color: var(--bad); }
-  .result .said { font-size: 13px; color: var(--ink-dim); margin: 0 0 10px; }
-
-  .chip {
-    font: 600 11px/1 var(--mono);
-    letter-spacing: .06em;
-    border: 1px solid var(--line);
-    border-radius: var(--r-sm);
-    padding: 4px 6px;
-    color: var(--ink-dim);
-  }
-
-  /* 207: successes and failures side by side and equally weighted. A partial
-     bake must never be able to pass for a clean one at a glance. */
-  .cols {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-    gap: 12px;
-  }
-  .col > .eyebrow { display: block; margin-bottom: 7px; }
-  .col ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 7px; }
-  .col li {
-    background: var(--bg-3);
-    border: 1px solid var(--line-soft);
-    border-radius: var(--r-sm);
-    padding: 9px 10px;
-    font-size: 13px;
-  }
-  .col li .who {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-    font-weight: 600;
-    margin-bottom: 3px;
-  }
-  .col li .who .st {
-    font: 600 11px/1 var(--mono);
-    padding: 3px 5px;
-    border-radius: var(--r-sm);
-  }
-  .col.bad li { border-left: 2px solid var(--bad); }
-  .col.bad li .who .st { background: rgba(240, 101, 92, .16); color: var(--bad); }
-  .col li .facts {
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--ink-dim);
-  }
-  .col li .why { color: var(--bad); line-height: 1.4; }
-
-  /* ---------------------------------------------------------------- footer */
-  footer {
-    margin: 34px 0 0;
-    padding-top: 14px;
-    border-top: 1px solid var(--line-soft);
-    font-size: 12px;
-    line-height: 1.6;
-    color: var(--ink-faint);
-    max-width: 62ch;
-  }
-
-  /* ----------------------------------------------------------- boot / down */
-  #boot {
-    margin: 40px 0;
-    padding: 20px;
-    border: 1px solid var(--line);
-    border-radius: var(--r-md);
-    background: var(--bg-2);
-    max-width: 52ch;
-  }
-  #boot h2 { font-size: 16px; margin-bottom: 6px; }
-  #boot p { margin: 0 0 12px; font-size: 13px; color: var(--ink-dim); }
-  #boot.bad h2 { color: var(--bad); }
-
-  [hidden] { display: none !important; }
-
-  @media (max-width: 420px) {
-    .preview { --px: 4; }
-    body { padding: 16px 12px 40px; }
-    .seg { grid-template-columns: 1fr; }
-  }
-
-  /* The sheet is 520px at most, so 4x (256px) only fits once the phone is
-     out of its narrowest class. */
-  @media (min-width: 421px) {
-    #knob-preview { --px: 4; }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    * { transition: none !important; }
+  .sfoot { display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+           margin-top: 18px; border-top: 1px solid var(--line); padding-top: 12px; }
+  #sheet-said { font-size: 13px; color: var(--mut); margin: 8px 0 0; }
+  #sheet-said.bad { color: var(--ink); }
+  .saveas { display: flex; gap: 6px; margin-top: 10px; }
+  .saveas[hidden] { display: none; }
+  .saveas input {
+    flex: 1 1 auto; min-width: 0;
+    background: none; border: 1px solid var(--line); border-radius: 2px;
+    padding: 4px 6px; font-size: 13px;
   }
 </style>
 </head>
 <body>
 <div class="wrap">
+  <!-- The panels, full width, before anything else: they are the subject. -->
+  <section id="panels"></section>
 
-  <header>
-    <h1>led-visualsgen</h1>
-    <span class="spacer"></span>
-    <span id="conn" role="status" aria-live="polite"><i class="lamp"></i><span id="conn-text">connecting</span></span>
-    <button id="pause" class="ghost" type="button" aria-pressed="false">Pause refresh</button>
-  </header>
-
-  <!-- Shown until /panels answers, and again whenever that load fails. It
-       replaces the console rather than sitting on top of it: a skeleton of
-       cards with no data in them just looks broken. -->
-  <div id="boot">
-    <h2 id="boot-title">Loading the panel registry</h2>
-    <p id="boot-said">Asking the server which panels exist.</p>
-    <button id="boot-retry" class="ghost" type="button" hidden>Retry now</button>
-  </div>
-
-  <main id="console" hidden>
-
-    <section class="target">
-      <span class="eyebrow" id="target-legend">Target</span>
-      <div class="seg" id="seg" role="radiogroup" aria-labelledby="target-legend"></div>
-    </section>
-
-    <div class="cards" id="cards"></div>
-
-    <section class="panelbox">
-      <h2>Bake a pattern</h2>
-      <form id="bake" novalidate>
-        <div class="fields">
-          <div class="field">
-            <label for="f-test">Test</label>
-            <select id="f-test" name="test">
-              <option value="particles">particles</option>
-              <option value="fire">fire</option>
-              <option value="plasma">plasma</option>
-              <option value="sweep">sweep</option>
-              <option value="text">text</option>
-            </select>
-          </div>
-
-          <div class="field" id="wrap-text">
-            <label for="f-text">Text</label>
-            <input id="f-text" name="text" type="text" maxlength="200"
-                   autocomplete="off" placeholder="LAST CALL"
-                   aria-describedby="hint-text" disabled>
-            <span class="hint" id="hint-text">Only for test=text.</span>
-          </div>
-
-          <div class="field" id="wrap-bg">
-            <label for="f-bg">Background</label>
-            <select id="f-bg" name="bg" aria-describedby="hint-bg">
-              <option value="">plasma (default)</option>
-              <option value="plasma">plasma</option>
-              <option value="sweep">sweep</option>
-              <option value="fire">fire</option>
-              <option value="particles">particles</option>
-            </select>
-            <span class="hint" id="hint-bg">Runs behind the text.</span>
-          </div>
-
-          <div class="field">
-            <label for="f-seconds">Seconds</label>
-            <input id="f-seconds" name="seconds" type="number" inputmode="decimal"
-                   step="0.1" min="0.2" max="30" placeholder="natural loop"
-                   autocomplete="off" aria-describedby="hint-seconds">
-            <span class="hint" id="hint-seconds">0.2 to 30.</span>
-          </div>
-
-          <div class="field">
-            <label for="f-fps">FPS</label>
-            <input id="f-fps" name="fps" type="number" inputmode="numeric"
-                   step="1" min="5" max="50" placeholder="25"
-                   autocomplete="off" aria-describedby="hint-fps">
-            <span class="hint" id="hint-fps">5 to 50. 10, 20, 25 and 50 are exact.</span>
-          </div>
-
-          <div class="field">
-            <label for="f-colors">Colors</label>
-            <input id="f-colors" name="colors" type="number" inputmode="numeric"
-                   step="1" min="2" max="256" placeholder="32"
-                   autocomplete="off" aria-describedby="hint-colors">
-            <span class="hint" id="hint-colors">2 to 256. Fewer colors, smaller GIF.</span>
-          </div>
-        </div>
-
-        <div class="actions">
-          <button id="bake-go" class="primary" type="submit">Bake</button>
-          <p class="note">
-            A new bake makes each targeted board rewrite its GIF on SPI NOR
-            flash, which has no wear levelling and about 100k erase cycles.
-            Fine at human tempo; never put changing content behind a timer.
-            Re-baking identical content is free.
-          </p>
-        </div>
-        <p class="inline-err" id="bake-err" role="alert"></p>
-      </form>
-    </section>
-
-    <section class="panelbox">
-      <h2>Upload a GIF</h2>
-      <form id="up" novalidate>
-        <div class="fields">
-          <div class="field" style="grid-column: 1 / -1;">
-            <label for="f-file">GIF file</label>
-            <input id="f-file" type="file" accept="image/gif,.gif"
-                   aria-describedby="hint-file">
-            <span class="hint" id="hint-file"></span>
-          </div>
-        </div>
-        <div class="actions">
-          <button id="up-go" type="submit">Upload</button>
-          <p class="note" id="up-note"></p>
-        </div>
-        <p class="inline-err" id="up-err" role="alert"></p>
-      </form>
-    </section>
-
-    <div id="results" role="status" aria-live="polite"></div>
-
-    <footer>
-      A bake reaches a panel about one round trip later: each board holds its
-      <span class="mono">/p/&lt;id&gt;/stream</span> connection open and the
-      server pushes the new etag the moment the GIF lands, so there is no poll
-      interval to wait out. This page is the slow one - it re-reads
-      <span class="mono">/status</span> every 5 seconds.
-    </footer>
-
-  </main>
+  <section id="library">
+    <div id="tabs" role="tablist"></div>
+    <div id="pane"></div>
+  </section>
 </div>
 
 <!-- One instance, reused by every (panel, effect) pair: the sheet is built
-     from whatever KNOBS the server reports, so nothing in this markup names
-     an effect or a knob. Outside .wrap because it is position: fixed. -->
-<div id="knob-sheet" class="sheet" hidden>
-  <div class="back" id="knob-back"></div>
-  <div class="body" role="dialog" aria-modal="true" aria-labelledby="knob-title">
+     from GET /fx each time it opens, so nothing below names an effect. -->
+<div id="sheet" hidden>
+  <div class="back" id="sheet-back"></div>
+  <div class="body" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
     <div class="shead">
-      <span class="eyebrow" id="knob-panel"></span>
-      <button id="knob-close" class="ghost" type="button">Close</button>
+      <h2 id="sheet-title"></h2>
+      <button class="link" id="sheet-close" type="button">close</button>
     </div>
-    <h2 id="knob-title"></h2>
-    <p class="doc" id="knob-doc"></p>
-    <div class="preview" id="knob-preview" data-state="empty">
-      <img id="knob-img" alt="" decoding="async">
-      <span class="grid"></span>
-      <span class="empty"><b></b><span></span></span>
-    </div>
-    <div id="knob-rows"></div>
+    <p class="doc" id="sheet-doc"></p>
+    <div id="sheet-view"><img id="sheet-img" alt="" decoding="async"></div>
+    <div id="sheet-rows"></div>
     <div class="sfoot">
-      <button id="knob-reset" class="ghost" type="button">Reset to defaults</button>
-      <button id="knob-save" class="ghost" type="button">Save as preset</button>
-      <p class="said" id="knob-said" role="status" aria-live="polite"></p>
+      <button class="link" id="sheet-reset" type="button">reset</button>
+      <button class="link" id="sheet-saveas" type="button">save as preset</button>
     </div>
-    <div class="saveas" id="knob-saveas" hidden>
-      <input id="knob-name" type="text" maxlength="48" autocomplete="off"
-             spellcheck="false" aria-label="Preset name" placeholder="preset name">
-      <button id="knob-save-go" class="ghost" type="button">Save</button>
-      <button id="knob-save-cancel" class="ghost" type="button">Cancel</button>
+    <div class="saveas" id="sheet-save-box" hidden>
+      <input id="sheet-name" type="text" maxlength="48" autocomplete="off"
+             spellcheck="false" aria-label="Preset name" placeholder="name">
+      <button class="btn" id="sheet-save-go" type="button">save</button>
+      <button class="link" id="sheet-save-cancel" type="button">cancel</button>
     </div>
+    <p id="sheet-said" role="status" aria-live="polite"></p>
   </div>
 </div>
 
 <script>
 "use strict";
 (() => {
-  /* --------------------------------------------------------------- helpers */
-
   const $ = (id) => document.getElementById(id);
 
   const POLL_MS = 5000;
   /* A status fetch must never outlive its own cadence, or one stalled TCP
-     connection leaves every later fetch stacked up behind it. */
+     connection leaves every later fetch stacked behind it. */
   const STATUS_TIMEOUT_MS = 4000;
-
-  /* bridge.py's natural loop lengths, shown so an empty Seconds field is a
-     known quantity rather than a mystery. The server owns the real values;
-     these are help text only and never sent. */
-  const NATURAL_LOOP_S = {
-    particles: 6, fire: 6, text: 6, plasma: 12, sweep: 2,
-  };
-
-  /* A knob post is cheap (one line down the board's held stream) but the
-     slider fires on every pixel of a drag, so each knob coalesces its own
-     posts; the preview is a 100-300ms server-side render and coalesces
-     across all of them. */
-  const KNOB_DEBOUNCE_MS = 250;
-  const PREVIEW_DEBOUNCE_MS = 400;
-
-  /* A preset click is armed before it deletes: a mis-tap on a 12px x in a
-     wrapped row is otherwise unrecoverable. */
-  const PRESET_ARM_MS = 4000;
+  const LIST_TIMEOUT_MS = 8000;
   /* The server waits this long for the board's own landing evidence; the
      fetch has to outlive it, with room for the round trip. */
   const SHOW_WAIT_S = 8;
   const SHOW_TIMEOUT_MS = (SHOW_WAIT_S + 12) * 1000;
-  /* Server-side rule for GET/PUT /presets/<name>, applied here so a bad name
-     never costs a round trip. */
+  /* A knob post is one line down the board's held stream, but a slider fires
+     on every pixel of a drag; the preview is a 100-300 ms server render and
+     coalesces across all of them. */
+  const KNOB_DEBOUNCE_MS = 250;
+  const PREVIEW_DEBOUNCE_MS = 400;
+  /* Delete is armed before it fires: a mis-tap on a text link is otherwise
+     unrecoverable. */
+  const ARM_MS = 4000;
+  /* The server's own rule for preset names, applied here so a bad one never
+     costs a round trip. */
   const PRESET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,47}$/;
 
-  const state = {
-    registry: [],      // normalised, in registry order
-    byId: new Map(),   // id -> registry entry
-    cards: new Map(),  // id -> element refs
-    target: "both",    // "both" or a canonical panel id
-    paused: false,
-    baking: false,
-    timer: 0,
-    inflight: false,
-    fx: {},            // name -> {size, fps, doc, knobs}; {} on an older server
-    presets: {},       // name -> {kind, name, knobs, panel?, saved_at}
-    sheet: null,       // the open knob sheet, see openKnobs()
+  /* One short phrase per generator. The server has no description for these
+     (they are functions in bridge.py), and a bare "sweep" tells a visitor
+     nothing. Help text only; never sent. */
+  const PATTERN_WORDS = {
+    plasma: "drifting colour field",
+    sweep: "a bar crossing the panel",
+    fire: "flames from the bottom edge",
+    particles: "sparks and trails",
+    text: "your words, scrolling",
   };
+
+  const state = {
+    registry: [],       // [{id,label,width,height,geometry,cap_bytes}]
+    status: {},          // id -> /status entry
+    shows: {},           // id -> {shows:[], presets:{}}
+    catalog: new Map(),  // catalog id -> item
+    fx: {},              // name -> {size,fps,doc,knobs}
+    target: "",          // the selected panel id; exactly one, never "both"
+    tab: "gifs",
+    views: new Map(),    // id -> {img, key, cap refs}
+    say: {},             // id -> {text, bad} shown under that panel
+    busy: {},            // id -> true while a show is in flight
+    armed: "",           // preset name armed for deletion
+    armedAt: 0,
+    sheet: null,
+    /* What the server calls `source: "pattern"` has no pattern name in it.
+       When this page is the one that asked for a bake, it knows the name, so
+       it remembers it against the now-key that bake produced — and forgets it
+       the moment the key moves, rather than claiming a stale label. */
+    pattern: {},         // id -> {name, key}
+    timer: 0,
+  };
+
+  /* ------------------------------------------------------------- helpers */
 
   async function api(path, opts, timeoutMs) {
     const ac = new AbortController();
@@ -971,493 +400,751 @@
         try {
           body = JSON.parse(text);
         } catch (_) {
-          /* An ingress or proxy error page is not JSON. Keep its first line so
-             the user sees what actually answered instead of "unknown error". */
+          /* An ingress error page is not JSON. Keep its first line, so the
+             user sees what actually answered instead of "unknown error". */
           body = { error: text.trim().split("\n")[0].slice(0, 300) };
         }
       }
       return { ok: res.ok, status: res.status, body: body || {} };
+    } catch (_) {
+      /* Abort and network failure are the same fact to the caller: nothing
+         answered. Callers that must distinguish check for null. */
+      return null;
     } finally {
       if (t) clearTimeout(t);
     }
   }
 
-  function humanBytes(n) {
-    if (typeof n !== "number" || !isFinite(n)) return "-";
-    if (n < 1024) return n + " B";
-    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
-    return (n / (1024 * 1024)).toFixed(2) + " MB";
-  }
-
-  function exactBytes(n) {
-    return typeof n === "number" && isFinite(n)
-      ? n.toLocaleString("en-US") + " bytes" : "";
-  }
-
-  /* The contract's etag carries its own double quotes (strong HTTP ETag).
-     Eight hex characters is enough to tell two bakes apart by eye. */
-  function shortEtag(etag) {
-    const bare = bareEtag(etag);
-    return bare ? bare.slice(0, 8) : null;
-  }
-
-  function bareEtag(etag) {
-    if (typeof etag !== "string" || !etag) return "";
-    return etag.replace(/^[Ww]\//, "").replace(/"/g, "");
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = text;
+    return n;
   }
 
   function ago(iso) {
-    if (!iso) return "-";
-    const then = Date.parse(iso);
-    if (!isFinite(then)) return String(iso);
-    let s = Math.round((Date.now() - then) / 1000);
-    if (s < 0) s = 0;                     // clock skew, not a time machine
-    if (s < 10) return "just now";
-    if (s < 60) return s + "s ago";
-    if (s < 3600) return Math.floor(s / 60) + "m ago";
-    if (s < 86400) return Math.floor(s / 3600) + "h ago";
-    return Math.floor(s / 86400) + "d ago";
+    const then = Date.parse(iso || "");
+    if (!isFinite(then)) return "";
+    const s = Math.max(0, (Date.now() - then) / 1000);
+    if (s < 90) return Math.round(s) + " s ago";
+    const m = s / 60;
+    if (m < 90) return Math.round(m) + " min ago";
+    const h = m / 60;
+    if (h < 36) return Math.round(h) + " h ago";
+    const d = h / 24;
+    if (d < 14) return Math.round(d) + " d ago";
+    return Math.round(d / 7) + " w ago";
   }
 
-  /* Everything carrying data-iso re-renders from one place, so relative times
-     keep moving between polls without a second render path. */
-  function paintTimes(root) {
-    (root || document).querySelectorAll("[data-iso]").forEach((el) => {
-      const iso = el.getAttribute("data-iso");
-      el.textContent = iso ? ago(iso) : "-";
-      el.title = iso || "";
-    });
+  function fmtSeconds(n) {
+    return (Math.round(n * 10) / 10).toFixed(1);
   }
 
-  function frag(html) {
-    const t = document.createElement("template");
-    t.innerHTML = html.trim();
-    return t.content.firstElementChild;
-  }
+  /* ---------------------------------------------------------- what is on */
 
-  /* -------------------------------------------------------------- registry */
-
-  /* Nothing below iterates a hardcoded panel list: a third board added to the
-     server's registry shows up here on the next reload with no edit to this
-     file. The array shape is what /panels emits; the id-keyed object is
-     accepted too because JSON object key order is insertion order, so
-     registry order survives either shape. */
-  function normalise(doc) {
-    let raw = [];
-    if (Array.isArray(doc)) raw = doc;
-    else if (doc && Array.isArray(doc.panels)) raw = doc.panels;
-    else if (doc && doc.panels && typeof doc.panels === "object") {
-      raw = Object.keys(doc.panels).map((id) =>
-        Object.assign({ panel: id }, doc.panels[id]));
+  /* The human sentence for status.now. Plain language, because the point of
+     the top of this page is that a person can read it without knowing the
+     contract: "aurora - on-board effect", not "fx:aurora". */
+  function describeNow(id) {
+    const st = state.status[id] || {};
+    const now = st.now;
+    if (!now) return "nothing yet";
+    if (now.kind === "fx") return now.name + " \u2014 on-board effect";
+    if (now.kind === "gif") {
+      const item = state.catalog.get(catalogIdFor(now.name));
+      return (item ? item.name : now.name) + " \u2014 GIF on the board";
     }
-    return raw.map((p) => {
-      const width = Number(p.width) || 0;
-      const height = Number(p.height) || 0;
-      return {
-        id: String(p.panel || ""),
-        label: String(p.label || p.panel || "panel"),
-        width: width,
-        height: height,
-        geometry: String(p.geometry || (width + "x" + height)),
-        cap: Number(p.cap_bytes) || 0,
-      };
-    }).filter((p) => p.id && p.width && p.height);
+    if (now.kind === "black") return "off";
+    if (now.kind === "server") {
+      const entry = (state.shows[id] ? state.shows[id].shows : [])
+        .find((s) => s.kind === "server");
+      const cid = entry && entry.catalog_id;
+      if (cid && state.catalog.has(cid)) {
+        return state.catalog.get(cid).name + " \u2014 from the library";
+      }
+      const p = state.pattern[id];
+      if (p && p.key === now.key) return "pattern: " + p.name;
+      if (st.source === "upload") return "an uploaded GIF";
+      if (st.source === "pattern") return "a pattern from the server";
+      return "the server's loop";
+    }
+    return now.kind + " " + now.name;
   }
 
-  /* ----------------------------------------------------------------- cards */
-
-  const CARD_HTML = `
-    <article class="card">
-      <div class="head">
-        <span class="label"></span>
-        <span class="geom"></span>
-      </div>
-      <div class="preview" data-state="empty">
-        <img alt="" decoding="async">
-        <span class="grid"></span>
-        <span class="empty"><b></b><span></span></span>
-      </div>
-      <dl class="metrics">
-        <dt>Size</dt>
-        <dd><span class="v-bytes">-</span><span class="meter"><i></i></span></dd>
-        <dt>Length</dt><dd class="v-seconds">-</dd>
-        <dt>Source</dt><dd class="v-source">-</dd>
-        <dt>Baked</dt><dd class="v-updated" data-iso="">-</dd>
-        <dt>Etag</dt><dd class="v-etag">-</dd>
-      </dl>
-      <div class="slots"></div>
-      <div class="presets"></div>
-      <p class="said" role="status" aria-live="polite"></p>
-      <p class="device cold"></p>
-    </article>`;
-
-  function setEmpty(pv, title, said) {
-    const box = pv.querySelector(".empty");
-    box.querySelector("b").textContent = title;
-    box.querySelector("span").textContent = said;
+  /* Is the board talking to us? Three states, in words rather than a lamp:
+     a stream held now, a board that has checked in before, or nothing. */
+  function describeLink(id) {
+    const st = state.status[id] || {};
+    if (st.streams > 0) return "connected";
+    const seen = st.device && st.device.last_seen;
+    if (seen) return "board last seen " + ago(seen);
+    return "never connected";
   }
 
-  function buildCards() {
-    const host = $("cards");
-    /* Every element the sheet was opened from is about to be discarded. */
-    closeKnobs();
+  /* The board names its flash files by slot ("0-particles"); the catalog
+     keys the same artwork by id. Try the name, then the name with its slot
+     prefix removed — and settle for nothing rather than guess wrong. */
+  function catalogIdFor(name) {
+    const n = String(name || "");
+    if (state.catalog.has(n)) return n;
+    const bare = n.replace(/^\d+-/, "");
+    return state.catalog.has(bare) ? bare : "";
+  }
+
+  /* --------------------------------------------------------- panel cards */
+
+  function buildPanels() {
+    const host = $("panels");
     host.textContent = "";
-    state.cards.clear();
+    state.views.clear();
     state.registry.forEach((p) => {
-      const card = frag(CARD_HTML);
-      card.dataset.panel = p.id;
-      const q = (sel) => card.querySelector(sel);
-      q(".label").textContent = p.label;
-      q(".geom").textContent = p.geometry;
-      const pv = q(".preview");
-      pv.style.setProperty("--pw", p.width);
-      pv.style.setProperty("--ph", p.height);
-      const img = q("img");
-      img.alt = p.label + " live preview";
-      /* GET /p/<id>/current.gif is a JSON 404 before the first bake, and a
-         404 on an <img> is console noise no matter how it is handled. The src
-         is therefore only ever set once /status reports a non-null etag; this
-         handler is the narrow race where the GIF vanished between the two. */
-      img.addEventListener("error", () => {
-        pv.dataset.state = "empty";
-        setEmpty(pv, "Preview unavailable",
-          "Status has an etag for this panel but the GIF did not load.");
-      });
-      setEmpty(pv, "Not baked yet", "Pick a pattern below and bake it.");
+      const card = el("button", "panel");
+      card.type = "button";
+      card.setAttribute("aria-pressed", String(p.id === state.target));
+      const view = el("div", "view");
+      view.style.setProperty("--ar", p.width + " / " + p.height);
+      const img = el("img");
+      img.alt = "live view of " + p.label;
+      img.decoding = "async";
+      img.hidden = true;
+      view.appendChild(img);
+      const cap = el("div", "cap");
+      const who = el("div", "who", p.label + " \u00b7 " + p.geometry);
+      const what = el("div", "what", "\u2026");
+      const where = el("div", "where", "");
+      const say = el("div", "say", "");
+      cap.append(who, what, where, say);
+      card.append(view, cap);
+      /* The whole card is the selector: on a phone the picture is the
+         biggest thing on screen and the obvious thing to tap. */
+      card.addEventListener("click", () => selectPanel(p.id));
       host.appendChild(card);
-      state.cards.set(p.id, {
-        card: card, pv: pv, img: img,
-        bytes: q(".v-bytes"), meter: q(".meter"), fill: q(".meter i"),
-        seconds: q(".v-seconds"), source: q(".v-source"),
-        updated: q(".v-updated"), etag: q(".v-etag"), device: q(".device"),
-        slots: q(".slots"), slotsKey: "", knobs: {},
-        presets: q(".presets"), said: q(".said"),
-        manage: false,     // the x buttons are revealed per card
-        armed: "",         // preset name one more click would delete
-        armedAt: 0,
-      });
-      /* The row exists from the first paint: its hint is the answer when
-         there are no presets yet, and /shows may still be in flight. */
-      paintPresets(p);
+      state.views.set(p.id, { card, img, what, where, say, key: "" });
     });
   }
 
-  function paintCard(p, st) {
-    const c = state.cards.get(p.id);
-    if (!c) return;
-    const etag = st && st.etag;
-
-    if (etag) {
-      /* server.py's router splits the path on "?" before matching, so a query
-         string is a free cache-buster: the browser refetches when the etag
-         changes and keeps its cached copy when it does not. */
-      const want = "/p/" + encodeURIComponent(p.id) + "/current.gif?e="
-        + encodeURIComponent(bareEtag(etag));
-      if (c.img.getAttribute("src") !== want) c.img.setAttribute("src", want);
-      c.pv.dataset.state = "live";
-    } else {
-      c.pv.dataset.state = "empty";
-      c.img.removeAttribute("src");
-      setEmpty(c.pv, "Not baked yet", "Pick a pattern below and bake it.");
-    }
-
-    const bytes = st && typeof st.bytes === "number" ? st.bytes : 0;
-    c.bytes.textContent = etag ? humanBytes(bytes) : "-";
-    c.bytes.title = etag
-      ? exactBytes(bytes) + " of a " + humanBytes(p.cap) + " cap" : "";
-    const pct = p.cap > 0 && etag ? Math.min(100, (bytes / p.cap) * 100) : 0;
-    c.fill.style.width = pct.toFixed(1) + "%";
-    c.meter.dataset.warn = pct >= 85 ? "1" : "0";
-    c.meter.title = p.cap > 0 ? "cap " + humanBytes(p.cap) : "";
-    /* visibility, not display: an unbaked panel's empty track read as a stray
-       rule across the card, but removing it from the flow would shift every
-       row below the moment the first bake lands. */
-    c.meter.style.visibility = etag ? "visible" : "hidden";
-
-    const secs = st && typeof st.seconds === "number" ? st.seconds : null;
-    c.seconds.textContent = secs === null ? "-" : secs.toFixed(1) + " s";
-    c.source.textContent = (st && st.source) || "-";
-    c.updated.setAttribute("data-iso", (st && st.updated_at) || "");
-    c.etag.textContent = shortEtag(etag) || "-";
-    c.etag.title = etag || "never baked";
-
-    const dev = st && st.device;
-    if (dev) {
-      c.device.classList.remove("cold");
-      c.device.textContent = "Board seen " + ago(dev.last_seen) + ", "
-        + humanBytes(dev.flash_free) + " flash free";
-      c.device.title = "last_seen " + (dev.last_seen || "?")
-        + " / flash_free " + exactBytes(dev.flash_free);
-    } else {
-      c.device.classList.add("cold");
-      c.device.textContent = "This board has not connected yet.";
-      c.device.title = "";
-    }
-
-    /* The board's live overrides, kept per card so the sheet can read them
-       both when it opens and on every poll while it is open. */
-    c.knobs = (st && st.knobs && typeof st.knobs === "object") ? st.knobs : {};
-
-    paintSlots(p, c, st && st.slots);
+  function selectPanel(id) {
+    if (state.target === id) return;
+    state.target = id;
+    state.views.forEach((v, key) => {
+      v.card.setAttribute("aria-pressed", String(key === id));
+    });
+    /* An effects tab is meaningless on a panel with no effects, so the tab
+       choice is re-validated against the new panel before painting. */
+    renderLibrary();
+    loadShows(id).then(renderLibrary);
   }
 
-  /* Rebuilt only when the report changes (names, order or the current
-     mark), so a click's disabled/"relaying" state survives the 5 s poll. */
-  function paintSlots(p, c, slots) {
-    const key = slots ? JSON.stringify(slots) : "";
-    if (key === c.slotsKey) return;
-    c.slotsKey = key;
-    c.slots.textContent = "";
-    if (!slots) return;
-    const groups = [
-      ["On-board effects", slots.filter((s) => s.kind === "fx")],
-      ["GIFs on the board", slots.filter((s) => s.kind !== "fx")],
-    ];
-    groups.forEach(([title, items]) => {
-      if (!items.length) return;
-      const eye = document.createElement("span");
-      eye.className = "eyebrow";
-      eye.textContent = title;
-      const row = document.createElement("div");
-      row.className = "row";
-      items.forEach((s) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.textContent = s.name;
-        b.className = s.current ? "now" : "";
-        b.title = s.current ? "showing now" : "switch the board to " + s.name;
-        /* Names, not indices: a bake landing between the report and the click
-           shifts every index after the server slot, and the board resolves a
-           name against its live carousel. */
-        b.dataset.kind = s.kind;
-        b.dataset.name = s.name;
-        b.addEventListener("click", () => onSlot(p, c, s));
-        /* Only effects the server reports knobs for get an opener: a slot the
-           board carries but this server has no module for (or one with an
-           empty KNOBS) has nothing to put on a slider. */
-        if (s.kind === "fx" && knobSpecs(s.name).length) {
-          const pair = document.createElement("span");
-          pair.className = "pair";
-          const t = document.createElement("button");
-          t.type = "button";
-          t.className = "tune";
-          t.textContent = "tune";
-          t.title = "tune " + s.name + " on " + p.label;
-          t.setAttribute("aria-label", "Tune " + s.name);
-          t.addEventListener("click", () => openKnobs(p, s.name, t));
-          pair.appendChild(b);
-          pair.appendChild(t);
-          row.appendChild(pair);
-          return;
+  function paintPanels() {
+    state.registry.forEach((p) => {
+      const v = state.views.get(p.id);
+      if (!v) return;
+      const st = state.status[p.id] || {};
+      const now = st.now;
+      const key = now ? String(now.key) : "";
+      if (key !== v.key) {
+        v.key = key;
+        if (key) {
+          /* now.gif is a cheap route but a real render for effects; the key
+             is the server's own promise that the picture changed, so it is
+             the only thing that may trigger a refetch. */
+          v.img.src = "/p/" + encodeURIComponent(p.id) + "/now.gif?k="
+            + encodeURIComponent(key);
+          v.img.hidden = false;
+        } else {
+          v.img.removeAttribute("src");
+          v.img.hidden = true;   // black box, no border: nothing is known
         }
-        row.appendChild(b);
-      });
-      c.slots.appendChild(eye);
-      c.slots.appendChild(row);
+      }
+      v.what.textContent = describeNow(p.id);
+      v.where.textContent = describeLink(p.id);
+      const said = state.say[p.id];
+      v.say.textContent = said ? said.text : "";
+      v.say.className = said && said.bad ? "say bad" : "say";
     });
   }
 
-  function cardSaid(c, text, tone) {
-    c.said.className = tone ? "said " + tone : "said";
-    c.said.textContent = text;
+  function said(id, text, bad) {
+    state.say[id] = text ? { text: text, bad: !!bad } : null;
+    paintPanels();
   }
 
-  /* Every button a click could race: both rows go dark for the one request,
-     because the board can only be landing one show at a time. */
-  function showButtons(c) {
-    return c.card.querySelectorAll(".slots button, .presets button");
-  }
+  /* -------------------------------------------------------------- status */
 
-  /* The one path to the panel. POST /p/<id>/show answers 200 only when the
-     board itself proved the landing (a fresh X-Slots report, or the device's
-     fetch of a new etag), so this never claims success on a timer. */
-  async function postShow(p, c, body, label) {
-    const buttons = showButtons(c);
-    buttons.forEach((x) => { x.disabled = true; });
-    cardSaid(c, "sending " + label + " ...");
-    let r = null;
-    try {
-      r = await api("/p/" + encodeURIComponent(p.id) + "/show", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(Object.assign({ wait: SHOW_WAIT_S }, body)),
-      }, SHOW_TIMEOUT_MS);
-    } catch (_) {
-      r = null;
+  async function refreshStatus() {
+    const r = await api("/status", null, STATUS_TIMEOUT_MS);
+    if (!r || !r.ok || !r.body.panels) return;
+    const before = {};
+    state.registry.forEach((p) => {
+      const s = state.status[p.id];
+      before[p.id] = [s && s.now && s.now.key, s && s.slots_at].join("|");
+    });
+    state.status = r.body.panels;
+    paintPanels();
+    syncSheet();
+    /* The library's "showing" marks and the board's slot list come from
+       /shows, which only moves when the panel's picture or its report does.
+       Refetch it on exactly that edge instead of every five seconds. */
+    const p = state.target;
+    const s = state.status[p];
+    const after = [s && s.now && s.now.key, s && s.slots_at].join("|");
+    if (p && after !== before[p]) {
+      await loadShows(p);
+      renderLibrary();
     }
-    buttons.forEach((x) => { x.disabled = false; });
+  }
+
+  function startPolling() {
+    clearInterval(state.timer);
+    state.timer = setInterval(() => {
+      if (document.hidden) return;   // a backgrounded tab is not watching
+      refreshStatus();
+    }, POLL_MS);
+  }
+
+  /* --------------------------------------------------------------- loads */
+
+  async function loadShows(id) {
+    const r = await api("/p/" + encodeURIComponent(id) + "/shows", null,
+      LIST_TIMEOUT_MS);
+    if (r && r.ok && Array.isArray(r.body.shows)) {
+      state.shows[id] = {
+        shows: r.body.shows,
+        presets: (r.body.presets && typeof r.body.presets === "object")
+          ? r.body.presets : {},
+      };
+    } else if (!state.shows[id]) {
+      /* An older server without /shows leaves the library empty rather than
+         the page broken; the panels above still work off /status. */
+      state.shows[id] = { shows: [], presets: {} };
+    }
+  }
+
+  async function loadCatalog() {
+    const r = await api("/catalog", null, LIST_TIMEOUT_MS);
+    const items = r && r.ok && Array.isArray(r.body.items) ? r.body.items : [];
+    state.catalog = new Map(items.map((it) => [it.id, it]));
+  }
+
+  async function loadFx() {
+    const r = await api("/fx", null, LIST_TIMEOUT_MS);
+    state.fx = r && r.ok && r.body.fx && typeof r.body.fx === "object"
+      ? r.body.fx : {};
+  }
+
+  /* ------------------------------------------------------------- showing */
+
+  /* Everything that changes a panel goes through here: one POST, one verb,
+     and the answer lands in that panel's caption rather than in a toast that
+     floats away before it is read. */
+  async function postShow(id, spec, human) {
+    if (state.busy[id]) return;
+    state.busy[id] = true;
+    renderLibrary();
+    said(id, "sending " + human + " \u2026");
+    const body = Object.assign({ wait: SHOW_WAIT_S }, spec);
+    const r = await api("/p/" + encodeURIComponent(id) + "/show", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }, SHOW_TIMEOUT_MS);
+    state.busy[id] = false;
+
     if (!r) {
-      cardSaid(c, "no reply from the server; " + label + " may still land", "bad");
-      return;
-    }
-    if (r.status === 200) {
+      said(id, "no reply from the server; " + human + " may not have landed", true);
+    } else if (r.ok && r.body.landed) {
       const ev = r.body.evidence || {};
-      const waited = typeof ev.waited_s === "number" ? ev.waited_s.toFixed(1) : "?";
-      cardSaid(c, "landed: " + label + " (" + waited + " s)");
+      const secs = typeof ev.waited_s === "number"
+        ? " \u00b7 confirmed by the board in " + fmtSeconds(ev.waited_s) + " s" : "";
+      said(id, human + " is up" + secs);
+      if (spec.kind === "pattern") rememberPattern(id, spec.name);
     } else if (r.status === 202) {
-      /* Sent, just not witnessed yet: the amber tone says "in flight", not
-         "failed" - the board may well be a second behind. */
-      cardSaid(c, r.body.note || "sent; no landing evidence yet", "warn");
+      /* Not an error: the command is out, the board has not reported back
+         inside the wait. The server's own sentence is better than a
+         paraphrase, so it is passed through verbatim. */
+      said(id, r.body.note || "sent; no landing evidence yet", true);
+      if (spec.kind === "pattern") rememberPattern(id, spec.name);
     } else {
-      cardSaid(c, "HTTP " + r.status + ": " + (r.body.error || "failed"), "bad");
-      return;
+      said(id, r.body.error || ("HTTP " + r.status), true);
     }
-    /* The board reconnects with its new report right after acting; a 202 is
-       the case where that report is still owed. */
-    setTimeout(refreshStatus, 2500);
+    /* The board drops and reconnects after acting, so the fresh report is
+       ~1 s behind the response; one extra poll catches it without waiting
+       out the 5 s cadence. */
+    setTimeout(refreshStatus, 1000);
+    await loadShows(id);
+    renderLibrary();
   }
 
-  function onSlot(p, c, s) {
-    postShow(p, c, { kind: s.kind, name: s.name }, s.name);
+  /* Bind a pattern name to whatever now-key the bake produced, once the
+     status that carries it arrives. */
+  function rememberPattern(id, name) {
+    state.pattern[id] = { name: name, key: null };
+    const bind = () => {
+      const st = state.status[id];
+      const key = st && st.now && st.now.key;
+      const slot = state.pattern[id];
+      if (slot && slot.name === name && key) slot.key = key;
+    };
+    setTimeout(bind, 1200);
+    setTimeout(bind, 2600);
   }
 
-  /* --------------------------------------------------------------- presets */
+  /* --------------------------------------------------------------- tiles */
 
-  /* Saved show requests live on the server, not in this page: the hermes
-     skill and curl write the same file. One fetch feeds every card. */
-  async function loadPresets() {
-    try {
-      const r = await api("/shows", null, STATUS_TIMEOUT_MS);
-      const presets = r.ok && r.body && r.body.presets;
-      state.presets = presets && typeof presets === "object" ? presets : {};
-    } catch (_) {
-      state.presets = {};
+  function tile(opts) {
+    const wrap = el("div");
+    const b = el("button", "tile");
+    b.type = "button";
+    b.dataset.current = opts.current ? "1" : "0";
+    if (state.busy[state.target]) b.dataset.busy = "1";
+    const thumb = el("div", "thumb");
+    thumb.style.setProperty("--ar", opts.ar || "1");
+    if (opts.src) {
+      const img = el("img");
+      img.alt = "";
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.src = opts.src;
+      thumb.appendChild(img);
+    } else {
+      thumb.classList.add("blank");
+      thumb.dataset.note = opts.note || "no preview";
     }
-    state.registry.forEach((p) => paintPresets(p));
+    b.appendChild(thumb);
+    b.appendChild(el("div", "name", opts.title));
+    const meta = el("div", "meta");
+    if (opts.current) {
+      meta.appendChild(el("b", null, "showing"));
+      if (opts.meta) meta.append(" \u00b7 " + opts.meta);
+    } else {
+      meta.textContent = opts.meta || "";
+    }
+    b.appendChild(meta);
+    if (opts.onShow) {
+      b.addEventListener("click", opts.onShow);
+    } else {
+      /* A tile that cannot be tapped (the text pattern) still has to be
+         focusable prose, not a dead button. */
+      b.disabled = true;
+      b.style.cursor = "default";
+    }
+    wrap.appendChild(b);
+    if (opts.under) wrap.appendChild(opts.under);
+    return wrap;
   }
 
-  /* "fx aurora - PEAK=205 SPEED=2": what the button is about to ask for,
-     spelled out, because the name alone is whatever the operator typed. */
-  function presetSummary(spec) {
-    const knobs = (spec && spec.knobs) || {};
+  function panelAr(id) {
+    const p = state.registry.find((x) => x.id === id);
+    return p ? p.width + " / " + p.height : "1";
+  }
+
+  function fxPreviewUrl(name, values) {
+    const q = Object.keys(values || {})
+      .map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(values[k]));
+    return "/fx/" + encodeURIComponent(name) + "/preview.gif"
+      + (q.length ? "?" + q.join("&") : "");
+  }
+
+  /* The etag of that panel's asset rides along as a cache key: re-adding a
+     library entry under the same id must not leave the old frames on screen. */
+  function catalogUrl(cid, panel) {
+    const item = state.catalog.get(cid);
+    const asset = item && item.assets && item.assets[panel];
+    const v = asset && asset.etag ? "&v=" + encodeURIComponent(asset.etag) : "";
+    return "/catalog/" + encodeURIComponent(cid) + ".gif?panel="
+      + encodeURIComponent(panel) + v;
+  }
+
+  function patternUrl(name, panel) {
+    return "/pattern/" + encodeURIComponent(name) + "/preview.gif?panel="
+      + encodeURIComponent(panel);
+  }
+
+  /* --------------------------------------------------------------- tabs */
+
+  function showsOf(id) {
+    return (state.shows[id] && state.shows[id].shows) || [];
+  }
+
+  function tabsFor(id) {
+    const shows = showsOf(id);
+    const tabs = [];
+    /* Effects exist only on a board that reported them: the M4 never does,
+       so it never grows an empty tab to tap. */
+    if (shows.some((s) => s.kind === "fx")) tabs.push(["effects", "Effects"]);
+    tabs.push(["gifs", "GIFs"], ["patterns", "Patterns"], ["presets", "Presets"]);
+    return tabs;
+  }
+
+  function renderLibrary() {
+    const id = state.target;
+    const tabs = tabsFor(id);
+    if (!tabs.some((t) => t[0] === state.tab)) state.tab = tabs[0][0];
+
+    const host = $("tabs");
+    host.textContent = "";
+    tabs.forEach(([key, label]) => {
+      const b = el("button", null, label);
+      b.type = "button";
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-selected", String(key === state.tab));
+      b.addEventListener("click", () => { state.tab = key; renderLibrary(); });
+      host.appendChild(b);
+    });
+
+    const pane = $("pane");
+    pane.textContent = "";
+    if (state.tab === "effects") renderEffects(pane, id);
+    else if (state.tab === "gifs") renderGifs(pane, id);
+    else if (state.tab === "patterns") renderPatterns(pane, id);
+    else renderPresets(pane, id);
+  }
+
+  function grid(host) {
+    const g = el("div", "grid");
+    host.appendChild(g);
+    return g;
+  }
+
+  function renderEffects(pane, id) {
+    const g = grid(pane);
+    showsOf(id).filter((s) => s.kind === "fx").forEach((s) => {
+      let under = null;
+      /* Only an effect the server has a schema for gets a tune link: a slot
+         whose module is not installed here has nothing to put on a slider. */
+      if (state.fx[s.name] && state.fx[s.name].knobs
+          && Object.keys(state.fx[s.name].knobs).length) {
+        under = el("div", "under");
+        const t = el("button", "link", "tune");
+        t.type = "button";
+        t.addEventListener("click", () => openSheet(id, s.name));
+        under.appendChild(t);
+      }
+      g.appendChild(tile({
+        /* The simulator rendered with the board's live values, so the
+           thumbnail is this effect as it is tuned right now. */
+        src: fxPreviewUrl(s.name, s.values),
+        ar: "1",
+        title: s.name,
+        meta: s.doc || "",
+        current: s.current,
+        under: under,
+        onShow: () => postShow(id, { kind: "fx", name: s.name }, s.name),
+      }));
+    });
+  }
+
+  function renderGifs(pane, id) {
+    const ar = panelAr(id);
+    const shows = showsOf(id);
+
+    const cat = shows.filter((s) => s.kind === "catalog");
+    if (cat.length) {
+      const g = grid(pane);
+      cat.forEach((s) => {
+        const tags = (s.tags || []).slice(0, 3).join(" \u00b7 ");
+        const secs = typeof s.seconds === "number" ? fmtSeconds(s.seconds) + " s" : "";
+        const item = state.catalog.get(s.name);
+        let under = null;
+        if (item && item.origin === "user") {
+          under = el("div", "under");
+          const kill = el("button", "link",
+            state.armed === s.name ? "delete again to confirm" : "delete");
+          kill.type = "button";
+          kill.addEventListener("click",
+            () => deleteCatalogItem(id, s.name, s.title || s.name));
+          under.appendChild(kill);
+        }
+        g.appendChild(tile({
+          src: catalogUrl(s.name, id),
+          ar: ar,
+          title: s.title || s.name,
+          meta: [secs, tags].filter(Boolean).join(" \u00b7 "),
+          current: s.current,
+          under: under,
+          onShow: () => postShow(id, { kind: "catalog", name: s.name },
+            s.title || s.name),
+        }));
+      });
+    } else {
+      pane.appendChild(el("p", "note", "No library GIF has an asset for this panel."));
+    }
+
+    /* The board's own flash files, the server slot and black are things only
+       a reporting board offers; they are a separate group because they are
+       not the archive. */
+    const onboard = shows.filter(
+      (s) => s.kind === "gif" || s.kind === "black" || s.kind === "server");
+    if (onboard.some((s) => s.kind === "gif")) {
+      const sec = el("div", "group");
+      sec.appendChild(el("h2", null, "on the board"));
+      const g = grid(sec);
+      onboard.forEach((s) => {
+        if (s.kind === "gif") {
+          const cid = catalogIdFor(s.name);
+          g.appendChild(tile({
+            src: cid ? catalogUrl(cid, id) : "",
+            note: "flash",
+            ar: ar,
+            title: cid ? (state.catalog.get(cid).name) : s.name,
+            meta: "in the board's flash",
+            current: s.current,
+            onShow: () => postShow(id, { kind: "gif", name: s.name }, s.name),
+          }));
+        } else if (s.kind === "server") {
+          g.appendChild(tile({
+            src: "/p/" + encodeURIComponent(id) + "/current.gif?e="
+              + encodeURIComponent(String(s.etag || "")),
+            ar: ar,
+            title: "the server's loop",
+            meta: "whatever was last baked or uploaded",
+            current: s.current,
+            onShow: () => postShow(id, { kind: "server", name: "server" },
+              "the server's loop"),
+          }));
+        } else {
+          g.appendChild(tile({
+            src: "", note: "black", ar: ar,
+            title: "off", meta: "a black screen",
+            current: s.current,
+            onShow: () => postShow(id, { kind: "black", name: "black" }, "off"),
+          }));
+        }
+      });
+      pane.appendChild(sec);
+    }
+
+    pane.appendChild(buildCatalogAdd(id));
+  }
+
+  function renderPatterns(pane, id) {
+    const ar = panelAr(id);
+    const g = grid(pane);
+    showsOf(id).filter((s) => s.kind === "pattern").forEach((s) => {
+      const needsText = !!(s.knobs && s.knobs.text);
+      let under = null;
+      if (needsText) {
+        /* Baking text with no text is a 400 server-side, so the tile asks
+           for it in place instead of landing on an error. */
+        under = el("div", "textrow");
+        const input = el("input");
+        input.type = "text";
+        input.maxLength = 64;
+        input.placeholder = "LAST CALL";
+        input.setAttribute("aria-label", "text to show");
+        const go = el("button", "btn", "show");
+        go.type = "button";
+        const fire = () => {
+          const text = input.value.trim();
+          if (!text) { input.focus(); said(id, "type something to show first", true); return; }
+          postShow(id, { kind: "pattern", name: "text", knobs: { text: text } },
+            "text \u201c" + text + "\u201d");
+        };
+        go.addEventListener("click", fire);
+        input.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") { ev.preventDefault(); fire(); }
+        });
+        under.append(input, go);
+      }
+      g.appendChild(tile({
+        src: patternUrl(s.name, id),
+        ar: ar,
+        title: s.name,
+        meta: PATTERN_WORDS[s.name] || "",
+        current: s.current,
+        under: under,
+        /* Every other pattern bakes with its defaults on a tap. */
+        onShow: needsText ? null
+          : () => postShow(id, { kind: "pattern", name: s.name }, s.name),
+      }));
+    });
+  }
+
+  /* A preset is a saved show spec; its thumbnail is whatever that kind's own
+     preview endpoint would render, so the tiles stay image-first. */
+  function presetThumb(spec, id) {
+    if (!spec) return "";
+    if (spec.kind === "fx") return fxPreviewUrl(spec.name, spec.knobs || {});
+    if (spec.kind === "catalog") return catalogUrl(spec.name, id);
+    if (spec.kind === "pattern" && spec.name !== "text") return patternUrl(spec.name, id);
+    return "";
+  }
+
+  /* The first three knobs: enough to tell two saves of the same effect
+     apart, short enough to stay one or two lines under a thumbnail. */
+  function presetMeta(spec) {
+    if (!spec) return "";
+    const knobs = spec.knobs || {};
     const keys = Object.keys(knobs);
     const head = String(spec.kind || "?") + " " + String(spec.name || "?");
-    return keys.length
-      ? head + " - " + keys.map((k) => k + "=" + knobs[k]).join(" ") : head;
+    if (!keys.length) return head;
+    const shown = keys.slice(0, 3).map((k) => k + "=" + knobs[k]).join(" ");
+    return head + " \u00b7 " + shown + (keys.length > 3 ? " \u2026" : "");
   }
 
-  function paintPresets(p) {
-    const c = state.cards.get(p.id);
-    if (!c) return;
-    c.presets.textContent = "";
-    const head = document.createElement("div");
-    head.className = "head";
-    const eye = document.createElement("span");
-    eye.className = "eyebrow";
-    eye.textContent = "Presets";
-    head.appendChild(eye);
-
-    /* A preset pinned to the other panel is not a choice here: applying one
-       is a 400 server-side, so it never gets a button to press. */
-    const names = Object.keys(state.presets).filter((n) => {
-      const pin = state.presets[n] && state.presets[n].panel;
-      return !pin || pin === p.id;
-    });
-
-    if (names.length) {
-      const manage = document.createElement("button");
-      manage.type = "button";
-      manage.className = "manage";
-      manage.textContent = "manage";
-      manage.setAttribute("aria-pressed", String(c.manage));
-      manage.title = "show a delete button beside each preset";
-      manage.addEventListener("click", () => {
-        c.manage = !c.manage;
-        c.armed = "";
-        paintPresets(p);
-      });
-      head.appendChild(manage);
-    }
-    c.presets.appendChild(head);
-
-    if (!names.length) {
-      const hint = document.createElement("p");
-      hint.className = "hint";
-      hint.textContent = "Save one from an effect's tune sheet.";
-      c.presets.appendChild(hint);
-      return;
-    }
-
-    const row = document.createElement("div");
-    row.className = "row";
-    names.forEach((name) => {
-      const spec = state.presets[name] || {};
-      const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = name;
-      b.title = presetSummary(spec);
-      b.addEventListener("click", () => postShow(p, c, { preset: name }, name));
-      if (!c.manage) {
-        row.appendChild(b);
-        return;
+  function renderPresets(pane, id) {
+    const presets = (state.shows[id] && state.shows[id].presets) || {};
+    const names = Object.keys(presets).filter((n) => {
+      const spec = presets[n] || {};
+      /* A preset pinned to the other panel is a 400 here, so it is not
+         offered; nor is one naming an effect this board does not carry. */
+      if (spec.panel && spec.panel !== id) return false;
+      if (spec.kind === "fx" || spec.kind === "gif") {
+        return showsOf(id).some((s) => s.kind === spec.kind && s.name === spec.name);
       }
-      const pair = document.createElement("span");
-      pair.className = "pair";
-      const kill = document.createElement("button");
-      kill.type = "button";
-      kill.className = "kill";
-      kill.textContent = "\u00d7";
-      kill.title = "delete the preset " + name;
-      kill.setAttribute("aria-label", "Delete preset " + name);
-      kill.addEventListener("click", () => onDeletePreset(p, c, name));
-      pair.appendChild(b);
-      pair.appendChild(kill);
-      row.appendChild(pair);
+      return true;
     });
-    c.presets.appendChild(row);
-  }
-
-  /* Two clicks, no confirm() - it is another dialog WebViews may swallow, and
-     the said line is already where this card answers. */
-  async function onDeletePreset(p, c, name) {
-    if (c.armed !== name || Date.now() - c.armedAt > PRESET_ARM_MS) {
-      c.armed = name;
-      c.armedAt = Date.now();
-      cardSaid(c, "delete " + name + "? click again", "warn");
+    if (!names.length) {
+      pane.appendChild(el("p", "note",
+        "No saved presets for this panel yet \u2014 tune an effect and save it."));
       return;
     }
-    c.armed = "";
-    const buttons = showButtons(c);
-    buttons.forEach((x) => { x.disabled = true; });
-    cardSaid(c, "deleting " + name + " ...");
-    let r = null;
-    try {
-      r = await api("/presets/" + encodeURIComponent(name), { method: "DELETE" },
-        10000);
-    } catch (_) {
-      r = null;
-    }
-    buttons.forEach((x) => { x.disabled = false; });
-    if (!r) {
-      cardSaid(c, "no reply from the server; " + name + " not deleted", "bad");
-      return;
-    }
-    if (!r.ok) {
-      cardSaid(c, "HTTP " + r.status + ": " + (r.body.error || "failed"), "bad");
-      return;
-    }
-    cardSaid(c, "deleted preset " + name);
-    await loadPresets();        // every card, not just this one
+    const g = grid(pane);
+    names.forEach((name) => {
+      const spec = presets[name] || {};
+      const under = el("div", "under");
+      const kill = el("button", "link",
+        state.armed === name ? "delete again to confirm" : "delete");
+      kill.type = "button";
+      kill.addEventListener("click", () => deletePreset(id, name));
+      under.appendChild(kill);
+      g.appendChild(tile({
+        src: presetThumb(spec, id),
+        note: "preset",
+        ar: spec.kind === "fx" ? "1" : panelAr(id),
+        title: name,
+        meta: presetMeta(spec),
+        current: false,
+        under: under,
+        onShow: () => postShow(id, { preset: name }, name),
+      }));
+    });
   }
 
-  /* ----------------------------------------------------------------- knobs */
-
-  /* GET /fx is the only source of truth for what a slider is: the key order
-     of each effect's "knobs" object is the display order, types and ranges
-     come from the module's own KNOBS, and an effect that declares none never
-     grows an opener. Nothing below names an effect or a knob. A 404 is an
-     older server: state.fx stays {} and the page is exactly what it was. */
-  async function loadFx() {
-    try {
-      const r = await api("/fx", null, STATUS_TIMEOUT_MS);
-      const fx = r.ok && r.body && r.body.fx;
-      state.fx = fx && typeof fx === "object" ? fx : {};
-    } catch (_) {
-      state.fx = {};
+  async function deletePreset(id, name) {
+    /* Two clicks, no confirm(): that is another dialog a WebView may
+       swallow, and the panel caption is already where this page answers. */
+    if (state.armed !== name || Date.now() - state.armedAt > ARM_MS) {
+      state.armed = name;
+      state.armedAt = Date.now();
+      renderLibrary();
+      said(id, "delete preset " + name + "? tap delete again", true);
+      return;
     }
+    state.armed = "";
+    const r = await api("/presets/" + encodeURIComponent(name),
+      { method: "DELETE" }, 10000);
+    if (!r) said(id, "no reply from the server; " + name + " not deleted", true);
+    else if (!r.ok) said(id, r.body.error || ("HTTP " + r.status), true);
+    else said(id, "deleted preset " + name);
+    await loadShows(id);
+    renderLibrary();
   }
 
-  /* [[KEY, spec], ...] in declaration order; [] for an unknown effect. */
+  /* --------------------------------------------------- adding to the library */
+
+  /* Everything a panel can show lives in the library, so a new GIF is added
+     to the catalog rather than pushed straight at one display: two PUTs,
+     bytes then metadata, because the server derives the other geometry's
+     asset from the 64x32 upload and needs the file first. */
+  function buildCatalogAdd(id) {
+    const box = el("div", "upload");
+    const label = el("label", null, "Add a GIF to the library");
+    const file = el("input");
+    file.type = "file";
+    file.accept = "image/gif";
+    label.appendChild(file);
+    const name = el("input");
+    name.type = "text";
+    name.maxLength = 48;
+    name.placeholder = "name";
+    name.className = "named";
+    name.setAttribute("aria-label", "name for the new library entry");
+    const go = el("button", "btn", "add");
+    go.type = "button";
+    go.addEventListener("click", () => addToCatalog(id, file, name));
+    name.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); addToCatalog(id, file, name); }
+    });
+    box.append(label, name, go);
+    return box;
+  }
+
+  /* The id is derived from the typed name, not asked for separately: the
+     server's rule is lowercase letters, digits and dashes, which is exactly
+     what a title becomes once spaces are dashes. */
+  function catalogIdFromName(text) {
+    return String(text || "").toLowerCase().trim()
+      .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+  }
+
+  async function addToCatalog(id, fileInput, nameInput) {
+    const f = fileInput.files && fileInput.files[0];
+    const title = nameInput.value.trim();
+    if (!f) { said(id, "choose a GIF file first", true); return; }
+    if (!title) { nameInput.focus(); said(id, "name it first", true); return; }
+    const cid = catalogIdFromName(title);
+    if (!/^[a-z0-9][a-z0-9-]{0,47}$/.test(cid)) {
+      nameInput.focus();
+      said(id, "that name has no letters or digits to make an id from", true);
+      return;
+    }
+    said(id, "adding " + title + " to the library \u2026");
+    const up = await api("/catalog/" + encodeURIComponent(cid) + ".gif", {
+      method: "PUT",
+      headers: { "Content-Type": "image/gif" },
+      body: f,
+    }, 60000);
+    if (!up) { said(id, "no reply from the server; " + title + " not added", true); return; }
+    /* 422 names both geometries, 413 names the cap: the server's own
+       sentence is the useful one. */
+    if (!up.ok) { said(id, up.body.error || ("HTTP " + up.status), true); return; }
+    const meta = await api("/catalog/" + encodeURIComponent(cid), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: title, description: "", tags: [] }),
+    }, 15000);
+    if (meta && !meta.ok) {
+      /* The bytes are in; only the title did not stick. Say so precisely
+         rather than claiming the whole add failed. */
+      said(id, "added as " + cid + ", but naming it failed: "
+        + (meta.body.error || ("HTTP " + meta.status)), true);
+    } else {
+      said(id, title + " is in the library");
+    }
+    fileInput.value = "";
+    nameInput.value = "";
+    await loadCatalog();
+    await loadShows(id);
+    renderLibrary();
+  }
+
+  /* Seed entries ship with the image and are a 409 to delete, so only
+     user-added ones carry the link. */
+  async function deleteCatalogItem(id, cid, title) {
+    if (state.armed !== cid || Date.now() - state.armedAt > ARM_MS) {
+      state.armed = cid;
+      state.armedAt = Date.now();
+      renderLibrary();
+      said(id, "delete " + title + " from the library? tap delete again", true);
+      return;
+    }
+    state.armed = "";
+    const r = await api("/catalog/" + encodeURIComponent(cid),
+      { method: "DELETE" }, 15000);
+    if (!r) said(id, "no reply from the server; " + title + " not deleted", true);
+    else if (!r.ok) said(id, r.body.error || ("HTTP " + r.status), true);
+    else said(id, "deleted " + title + " from the library");
+    await loadCatalog();
+    await loadShows(id);
+    renderLibrary();
+  }
+
+  /* --------------------------------------------------------------- knobs */
+
+  /* GET /fx is the only source of truth for what a slider is: key order is
+     display order, ranges and steps come from the module's own KNOBS.
+     Nothing below names an effect or a knob. */
   function knobSpecs(name) {
     const fx = state.fx[name];
     const knobs = fx && fx.knobs;
@@ -1465,85 +1152,14 @@
     return Object.keys(knobs).map((k) => [k, knobs[k] || {}]);
   }
 
-  /* The step carries the precision: DAMP stepping by 0.001 printed to one
-     decimal is three dead-looking slider positions, and an int PEAK shown as
-     "180.0" is a decimal that can never be anything but zero. */
+  /* The step carries the precision: a 0.001 knob printed to one decimal is
+     three dead-looking positions, and an int shown as "180.0" has a decimal
+     that can never be anything but zero. */
   function stepDecimals(step) {
     if (!isFinite(step) || step <= 0) return 0;
     const s = String(step);
     const dot = s.indexOf(".");
     return dot === -1 ? 0 : s.length - dot - 1;
-  }
-
-  /* The board's current overrides for one effect, as last reported by
-     /status. A missing key means the module default is in force. */
-  function boardKnobs(panelId, name) {
-    const c = state.cards.get(panelId);
-    return (c && c.knobs && c.knobs[name]) || {};
-  }
-
-  const KNOB_HTML = `
-    <div class="knob">
-      <div class="top">
-        <label class="key"></label>
-        <span class="val"></span>
-      </div>
-      <input type="range">
-      <span class="hint"></span>
-    </div>`;
-
-  function buildKnobRow(key, spec) {
-    const el = frag(KNOB_HTML);
-    const input = el.querySelector("input");
-    const step = Number(spec.step);
-    const row = {
-      key: key,
-      el: el,
-      input: input,
-      out: el.querySelector(".val"),
-      def: Number(spec.default),
-      dec: stepDecimals(step),
-      good: Number(spec.default),  // last value the server confirmed
-      held: false,                 // pointer is on the thumb right now
-      focused: false,              // keyboard owns it right now
-      timer: 0,                    // debounce before the next POST
-      posting: false,
-      queued: false,               // at most one follow-up, latest wins
-    };
-    const id = "knob-f-" + key;
-    input.id = id;
-    input.min = String(spec.min);
-    input.max = String(spec.max);
-    /* An absent or nonsense step would otherwise become the HTML default of
-       1, which quantises a 0.95..0.999 float knob down to one position. */
-    input.step = isFinite(step) && step > 0 ? String(step) : "any";
-    const label = el.querySelector(".key");
-    label.textContent = key;
-    label.htmlFor = id;
-    const hint = el.querySelector(".hint");
-    if (spec.help) {
-      hint.id = id + "-hint";
-      hint.textContent = spec.help;
-      input.setAttribute("aria-describedby", hint.id);
-    } else {
-      hint.remove();
-    }
-    input.title = spec.min + " to " + spec.max
-      + (spec.scope ? " (" + spec.scope + " scope)" : "");
-
-    /* The 5 s poll may repaint a slider, but never one the operator has a
-       thumb or the caret on, and never one with a post still settling. */
-    input.addEventListener("pointerdown", () => { row.held = true; });
-    input.addEventListener("focus", () => { row.focused = true; });
-    input.addEventListener("blur", () => { row.focused = false; });
-    input.addEventListener("input", () => {
-      row.out.textContent = knobText(row, input.value);
-      clearTimeout(row.timer);
-      row.timer = setTimeout(() => { row.timer = 0; sendKnob(row); },
-        KNOB_DEBOUNCE_MS);
-      schedulePreview();
-    });
-    return row;
   }
 
   function knobText(row, v) {
@@ -1556,96 +1172,130 @@
     row.out.textContent = knobText(row, row.input.value);
   }
 
-  function knobSaid(text, bad) {
-    const said = $("knob-said");
-    said.className = bad ? "said bad" : "said";
-    said.textContent = text;
+  function sheetSaid(text, bad) {
+    const n = $("sheet-said");
+    n.className = bad ? "bad" : "";
+    n.textContent = text;
   }
 
-  function openKnobs(p, name, origin) {
+  /* The board's live overrides for one effect, as last reported. A missing
+     key means the module default is in force — which is a real value, not a
+     blank slider. */
+  function boardKnobs(id, name) {
+    const st = state.status[id] || {};
+    return (st.knobs && st.knobs[name]) || {};
+  }
+
+  function buildKnobRow(key, spec) {
+    const wrap = el("div", "knob");
+    const top = el("div", "top");
+    const label = el("label", "key", key);
+    const out = el("span", "val");
+    top.append(label, out);
+    const input = el("input");
+    input.type = "range";
+    const step = Number(spec.step);
+    const row = {
+      key: key, input: input, out: out,
+      def: Number(spec.default),
+      dec: stepDecimals(step),
+      good: Number(spec.default),  // the last value the server confirmed
+      held: false, focused: false,
+      timer: 0, posting: false, queued: false,
+    };
+    const domId = "k-" + key;
+    input.id = domId;
+    label.htmlFor = domId;
+    input.min = String(spec.min);
+    input.max = String(spec.max);
+    /* An absent or nonsense step becomes the HTML default of 1, which
+       quantises a 0.95..0.999 float knob down to one position. */
+    input.step = isFinite(step) && step > 0 ? String(step) : "any";
+    input.title = spec.min + " to " + spec.max
+      + (spec.scope ? " (" + spec.scope + " scope)" : "");
+    wrap.append(top, input);
+    if (spec.help) {
+      const hint = el("span", "hint", spec.help);
+      hint.id = domId + "-hint";
+      input.setAttribute("aria-describedby", hint.id);
+      wrap.appendChild(hint);
+    }
+    /* The poll may repaint a slider, but never one the operator has a thumb
+       or the caret on, and never one with a post still settling. */
+    input.addEventListener("pointerdown", () => { row.held = true; });
+    input.addEventListener("pointerup", () => { row.held = false; });
+    input.addEventListener("pointercancel", () => { row.held = false; });
+    input.addEventListener("focus", () => { row.focused = true; });
+    input.addEventListener("blur", () => { row.focused = false; });
+    input.addEventListener("input", () => {
+      row.out.textContent = knobText(row, input.value);
+      clearTimeout(row.timer);
+      row.timer = setTimeout(() => { row.timer = 0; sendKnob(row); },
+        KNOB_DEBOUNCE_MS);
+      schedulePreview();
+    });
+    row.el = wrap;
+    return row;
+  }
+
+  function openSheet(id, name) {
     const specs = knobSpecs(name);
     if (!specs.length) return;
-    closeKnobs();                      // one sheet, one (panel, effect) pair
+    closeSheet();
     const fx = state.fx[name] || {};
-    const sheet = {
-      panel: p.id, fx: name, origin: origin || null,
-      rows: new Map(), previewTimer: 0, onKey: null,
+    const s = {
+      panel: id, fx: name, rows: new Map(), previewTimer: 0, onKey: null,
+      origin: document.activeElement,
     };
-
-    $("knob-panel").textContent = p.label;
-    $("knob-title").textContent = name;
-    $("knob-doc").textContent = fx.doc || "";
-    const host = $("knob-rows");
+    $("sheet-title").textContent = name;
+    $("sheet-doc").textContent = fx.doc || "";
+    const host = $("sheet-rows");
     host.textContent = "";
-    const board = boardKnobs(p.id, name);
+    const board = boardKnobs(id, name);
     specs.forEach(([key, spec]) => {
       const row = buildKnobRow(key, spec);
-      /* An absent override is the module default, which is what the board is
-         actually running - not a null to render as a blank slider. */
       const v = typeof board[key] === "number" ? board[key] : row.def;
       setKnobValue(row, v);
       row.good = Number(row.input.value);
-      sheet.rows.set(key, row);
+      s.rows.set(key, row);
       host.appendChild(row.el);
     });
-
-    /* The simulator renders the effect's own grid; everything but 64x64 is
-       hypothetical today, which is exactly why it is read and not assumed. */
-    const size = Number(fx.size) || 64;
-    const pv = $("knob-preview");
-    pv.style.setProperty("--pw", size);
-    pv.style.setProperty("--ph", size);
-    $("knob-img").alt = name + " preview at the current knob values";
-    setEmpty(pv, "Rendering", "Asking the simulator for " + name + ".");
-    pv.dataset.state = "empty";
-    $("knob-reset").disabled = false;
-    $("knob-save").disabled = false;
-    closeSaveAs();                     // a new effect, not the last name
-    knobSaid("");
-
-    state.sheet = sheet;
-    $("knob-sheet").hidden = false;
+    closeSaveAs();
+    sheetSaid("");
+    state.sheet = s;
+    $("sheet").hidden = false;
     loadPreview();
-
-    sheet.onKey = (ev) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        closeKnobs();
-      }
+    s.onKey = (ev) => {
+      if (ev.key === "Escape") { ev.preventDefault(); closeSheet(); }
     };
     /* Capture: a range input eats Escape on some engines before it bubbles. */
-    document.addEventListener("keydown", sheet.onKey, true);
+    document.addEventListener("keydown", s.onKey, true);
     const first = host.querySelector("input");
-    (first || $("knob-close")).focus();
+    (first || $("sheet-close")).focus();
   }
 
-  function closeKnobs() {
+  function closeSheet() {
     const s = state.sheet;
     if (!s) return;
     state.sheet = null;
     clearTimeout(s.previewTimer);
     s.rows.forEach((row) => clearTimeout(row.timer));
     document.removeEventListener("keydown", s.onKey, true);
-    $("knob-sheet").hidden = true;
-    $("knob-rows").textContent = "";
+    $("sheet").hidden = true;
+    $("sheet-rows").textContent = "";
     closeSaveAs();
     /* Drop the src so a reopen cannot flash the previous effect's loop, and
-       so a still-downloading GIF stops costing the phone anything. */
-    $("knob-img").removeAttribute("src");
-    $("knob-preview").dataset.state = "empty";
-    $("knob-preview").dataset.busy = "0";
+       a still-downloading GIF stops costing the phone anything. */
+    $("sheet-img").removeAttribute("src");
+    $("sheet-view").dataset.busy = "0";
     if (s.origin && s.origin.isConnected) s.origin.focus();
   }
 
   /* Called from the status poll: the board is the authority, but it must not
      yank a control out from under the hand that is moving it. */
-  function syncKnobSheet() {
+  function syncSheet() {
     const s = state.sheet;
     if (!s) return;
-    if (!state.cards.has(s.panel)) {
-      closeKnobs();                    // its card is gone; so is its context
-      return;
-    }
     const board = boardKnobs(s.panel, s.fx);
     let moved = false;
     s.rows.forEach((row, key) => {
@@ -1663,53 +1313,41 @@
     const s = state.sheet;
     if (!s) return;
     if (row.posting) {
-      /* One slot, no queue: a drag can outrun the network by dozens of
-         values and only the last one is worth sending. */
+      /* One slot, no queue: a drag outruns the network by dozens of values
+         and only the last one is worth sending. */
       row.queued = true;
       return;
     }
     row.posting = true;
     row.queued = false;
     const value = Number(row.input.value);
-    knobSaid("setting " + row.key + " " + knobText(row, value) + " ...");
-    let r = null;
-    try {
-      r = await api("/p/" + encodeURIComponent(s.panel) + "/knob", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fx: s.fx, knob: row.key, value: value }),
-      }, 10000);
-    } catch (_) {
-      r = null;
-    }
+    const r = await api("/p/" + encodeURIComponent(s.panel) + "/knob", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fx: s.fx, knob: row.key, value: value }),
+    }, 10000);
     row.posting = false;
-    if (state.sheet !== s) return;     // closed mid-flight; nothing to paint
-
+    if (state.sheet !== s) return;   // closed mid-flight; nothing to paint
     if (!r) {
-      knobSaid("no reply from the server; " + row.key + " may not be set", true);
+      sheetSaid("no reply from the server; " + row.key + " may not be set", true);
     } else if (r.ok) {
-      /* The server clamps and rounds to the KNOBS grid, so its echo is the
-         value the board got. Snapping the thumb to it is honest - but not
-         while the operator is still dragging past it. */
+      /* The server clamps and snaps to the KNOBS grid, so its echo is the
+         value the board got — but the thumb only follows it when the hand
+         has let go. */
       const got = typeof r.body.value === "number" ? r.body.value : value;
       row.good = got;
       if (!row.held && !row.focused && !row.queued && !row.timer) {
         setKnobValue(row, got);
-      } else {
-        row.out.textContent = knobText(row, row.input.value);
       }
-      knobSaid(r.body.queued || (row.key + " = " + knobText(row, got)));
+      sheetSaid(row.key + " = " + knobText(row, got));
     } else if (r.status === 409) {
       /* No board holds the stream. The value is still what the operator
-         wants, so the slider stays put and the next poll will not fight it:
-         /status has no override to report either. */
-      knobSaid(r.body.error || "no board is connected", true);
+         wants, so the slider stays put; /status has no override to fight it
+         with either. */
+      sheetSaid(r.body.error || "no board is connected", true);
     } else {
-      /* 400 is the server refusing the value itself - out of range, unknown
-         knob. Leaving the thumb there would claim a setting that is not on
-         the board. */
       setKnobValue(row, row.good);
-      knobSaid("HTTP " + r.status + ": " + (r.body.error || "rejected"), true);
+      sheetSaid(r.body.error || ("HTTP " + r.status), true);
       schedulePreview();
     }
     if (row.queued) sendKnob(row);
@@ -1718,126 +1356,29 @@
   async function resetKnobs() {
     const s = state.sheet;
     if (!s) return;
-    const btn = $("knob-reset");
-    btn.disabled = true;
-    knobSaid("restoring " + s.fx + " defaults ...");
-    let r = null;
-    try {
-      r = await api("/p/" + encodeURIComponent(s.panel) + "/knob", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fx: s.fx, reset: true }),
-      }, 10000);
-    } catch (_) {
-      r = null;
-    }
+    const r = await api("/p/" + encodeURIComponent(s.panel) + "/knob", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fx: s.fx, reset: true }),
+    }, 10000);
     if (state.sheet !== s) return;
-    btn.disabled = false;
-    if (!r) {
-      knobSaid("no reply from the server; defaults not restored", true);
-      return;
-    }
-    if (!r.ok) {
-      knobSaid("HTTP " + r.status + ": " + (r.body.error || "failed"), true);
-      return;
-    }
+    if (!r) { sheetSaid("no reply from the server; defaults not restored", true); return; }
+    if (!r.ok) { sheetSaid(r.body.error || ("HTTP " + r.status), true); return; }
     s.rows.forEach((row) => {
       clearTimeout(row.timer);
       row.timer = 0;
       setKnobValue(row, row.def);
       row.good = row.def;
     });
-    knobSaid(r.body.queued || "defaults restored");
+    sheetSaid("defaults restored");
     clearTimeout(s.previewTimer);
     s.previewTimer = 0;
     loadPreview();
   }
 
-  /* ------------------------------------------------- save a tune as preset */
-
-  /* What is on the sliders right now, which is what the board is running:
-     every knob, because a preset omitting one would apply the module default
-     the day the sheet is reopened. */
-  function sheetKnobs(s) {
-    const knobs = {};
-    s.rows.forEach((row, key) => { knobs[key] = Number(row.input.value); });
-    return knobs;
-  }
-
-  /* Enough to tell two saves of the same effect apart without typing: the
-     first knob is the one the operator reached for first. */
-  function defaultPresetName(s) {
-    const first = s.rows.values().next().value;
-    const tail = first ? " " + first.key + "=" + knobText(first, first.input.value) : "";
-    return (s.fx + tail).slice(0, 48).trim();
-  }
-
-  function openSaveAs() {
-    const s = state.sheet;
-    if (!s) return;
-    const box = $("knob-saveas");
-    const field = $("knob-name");
-    box.hidden = false;
-    field.value = defaultPresetName(s);
-    field.setAttribute("aria-invalid", "false");
-    knobSaid("name it, then Save");
-    field.focus();
-    field.select();
-  }
-
-  function closeSaveAs() {
-    const box = $("knob-saveas");
-    if (box.hidden) return;
-    box.hidden = true;
-    $("knob-name").value = "";
-  }
-
-  async function savePreset() {
-    const s = state.sheet;
-    if (!s) return;
-    const field = $("knob-name");
-    const name = field.value.trim();
-    /* The server's own rule, checked here so a bad name costs no round trip
-       and the caret stays in the field. */
-    if (!PRESET_NAME_RE.test(name)) {
-      field.setAttribute("aria-invalid", "true");
-      field.focus();
-      knobSaid("1-48 characters: letters, digits, space, . _ -", true);
-      return;
-    }
-    field.setAttribute("aria-invalid", "false");
-    const go = $("knob-save-go");
-    go.disabled = true;
-    knobSaid("saving " + name + " ...");
-    let r = null;
-    try {
-      r = await api("/presets/" + encodeURIComponent(name), {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        /* No panel pin: these values are an effect's tuning, and the same
-           effect runs on any board that carries it. */
-        body: JSON.stringify({ kind: "fx", name: s.fx, knobs: sheetKnobs(s) }),
-      }, 10000);
-    } catch (_) {
-      r = null;
-    }
-    go.disabled = false;
-    if (state.sheet !== s) return;     // closed mid-flight; nothing to say
-    if (!r) {
-      knobSaid("no reply from the server; " + name + " not saved", true);
-      return;
-    }
-    if (!r.ok) {
-      knobSaid("HTTP " + r.status + ": " + (r.body.error || "rejected"), true);
-      return;
-    }
-    closeSaveAs();
-    knobSaid("saved preset " + name);
-    loadPresets();                     // every card's row, behind the sheet
-  }
-
   /* Every slider, not just the one that moved: the GIF is one render of the
-     whole effect and the omitted knobs would silently fall back to defaults. */
+     whole effect and an omitted knob would silently fall back to its
+     default. */
   function previewUrl(s) {
     const q = [];
     s.rows.forEach((row, key) => {
@@ -1847,8 +1388,6 @@
       + (q.length ? "?" + q.join("&") : "");
   }
 
-  /* One render is 100-300ms of numpy on the same single-threaded server that
-     answers /status, so a drag must not queue one per pixel. */
   function schedulePreview() {
     const s = state.sheet;
     if (!s) return;
@@ -1863,554 +1402,113 @@
     const s = state.sheet;
     if (!s) return;
     const want = previewUrl(s);
-    const img = $("knob-img");
+    const img = $("sheet-img");
     /* The query string is the cache key, so an unchanged src is already the
        right frames and refetching it would only cost a render. */
     if (img.getAttribute("src") === want) return;
-    $("knob-preview").dataset.busy = "1";
-    img.setAttribute("src", want);
+    $("sheet-view").dataset.busy = "1";
+    img.alt = s.fx + " at the current knob values";
+    img.src = want;
   }
 
-  /* -------------------------------------------------------------- selector */
-
-  function buildSelector() {
-    const seg = $("seg");
-    seg.textContent = "";
-    seg.style.setProperty("--cols", state.registry.length + 1);
-
-    /* "both" and "all" are synonyms server-side; only the wording follows the
-       registry size, so a third panel does not make the label a lie. */
-    const everything = state.registry.length === 2 ? "Both panels" : "All panels";
-    const opts = [{
-      value: "both",
-      title: everything,
-      sub: state.registry.map((p) => p.geometry).join(" + "),
-    }].concat(state.registry.map((p) => ({
-      value: p.id,
-      title: p.label,
-      sub: p.geometry,
-    })));
-
-    opts.forEach((o) => {
-      const label = frag(
-        '<label><input type="radio" name="target"><span class="face">'
-        + "<b></b><small></small></span></label>");
-      const input = label.querySelector("input");
-      input.value = o.value;
-      input.checked = o.value === state.target;
-      label.querySelector("b").textContent = o.title;
-      label.querySelector("small").textContent = o.sub;
-      input.addEventListener("change", () => setTarget(o.value));
-      seg.appendChild(label);
-    });
+  function sheetKnobs(s) {
+    const knobs = {};
+    s.rows.forEach((row, key) => { knobs[key] = Number(row.input.value); });
+    return knobs;
   }
 
-  function targetIds() {
-    return state.target === "both"
-      ? state.registry.map((p) => p.id) : [state.target];
-  }
-
-  function targetName() {
-    if (state.target === "both") {
-      return state.registry.length === 2 ? "both panels" : "all panels";
-    }
-    const p = state.byId.get(state.target);
-    return p ? p.label : state.target;
-  }
-
-  function setTarget(value) {
-    /* A sheet is scoped to one panel; after a retarget it would be pointing
-       at a card that just receded to 38% opacity behind the backdrop. */
-    closeKnobs();
-    state.target = value;
-    const ids = targetIds();
-    state.cards.forEach((c, id) => {
-      const on = ids.indexOf(id) !== -1;
-      c.card.classList.toggle("on", on);
-      c.card.classList.toggle("off", !on);
-    });
-    $("bake-go").textContent = "Bake to " + targetName();
-    paintUploadTarget();
-  }
-
-  /* ---------------------------------------------------------------- upload */
-
-  function paintUploadTarget() {
-    const both = state.target === "both";
-    const file = $("f-file");
-    const go = $("up-go");
-    file.disabled = both;
-    go.disabled = both;
-    if (both) {
-      /* Disabled and explained, never hidden and never quietly retargeted:
-         one file cannot be two geometries, and the operator has to know that
-         is why the control went dark. */
-      $("up-note").textContent = "One file cannot be "
-        + state.registry.map((p) => p.geometry).join(" and ")
-        + " at once - pick a single panel to upload to.";
-      go.textContent = "Upload";
-      $("hint-file").textContent = "Pick a single panel above first.";
-    } else {
-      const p = state.byId.get(state.target);
-      $("up-note").textContent = "Replaces the GIF on " + targetName()
-        + " directly, without rendering anything.";
-      go.textContent = "Upload to " + targetName();
-      $("hint-file").textContent = p
-        ? "Logical screen must be exactly " + p.geometry + "; cap is "
-          + humanBytes(p.cap) + "."
-        : "";
-    }
-    $("up-err").textContent = "";
-  }
-
-  /* ---------------------------------------------------------------- status */
-
-  function setConn(up, said) {
-    $("conn").dataset.state = up ? "up" : "down";
-    $("conn-text").textContent = said;
-  }
-
-  async function refreshStatus() {
-    if (state.inflight) return;
-    state.inflight = true;
-    try {
-      const r = await api("/status", null, STATUS_TIMEOUT_MS);
-      if (!r.ok) {
-        /* The server answered, so it is reachable; it just said no. The last
-           known values stay on screen instead of blanking the cards. */
-        setConn(false, "server error " + r.status);
-        return;
-      }
-      const panels = (r.body && r.body.panels) || {};
-      state.registry.forEach((p) => paintCard(p, panels[p.id] || null));
-      paintTimes();
-      syncKnobSheet();
-      setConn(true, state.paused ? "paused" : "live");
-    } catch (_) {
-      /* Timeout, pod restart, laptop asleep, WiFi gone. Say so in the page,
-         keep the numbers we had, and let the next tick try again. No spinner:
-         a failing poll must not look like work in progress. */
-      setConn(false, "server unreachable");
-    } finally {
-      state.inflight = false;
-    }
-  }
-
-  function schedule() {
-    clearTimeout(state.timer);
-    state.timer = setTimeout(tick, POLL_MS);
-  }
-
-  async function tick() {
-    /* A hidden tab polling a single-threaded stdlib server for hours is pure
-       waste; visibilitychange below resumes it. Times still repaint so a
-       returning tab is never briefly wrong. */
-    if (!state.paused && !document.hidden) await refreshStatus();
-    else paintTimes();
-    schedule();
-  }
-
-  /* ------------------------------------------------------------- bake form */
-
-  function syncFormEnable() {
-    const test = $("f-test").value;
-    const isText = test === "text";
-    const text = $("f-text");
-    text.disabled = !isText;
-    text.required = isText;
-    if (!isText) text.setAttribute("aria-invalid", "false");
-    $("hint-text").textContent = isText
-      ? "Required. Up to 200 characters." : "Only for test=text.";
-    $("wrap-text").classList.toggle("muted", !isText);
-    /* bg is accepted for every test but only ever visible behind text. */
-    $("wrap-bg").classList.toggle("muted", !isText);
-    $("hint-bg").textContent = isText
-      ? "Runs behind the text." : "Only visible behind test=text.";
-    const loop = NATURAL_LOOP_S[test];
-    $("hint-seconds").textContent = loop
-      ? "0.2 to 30. Empty means one exact loop, " + loop + " s for " + test + "."
-      : "0.2 to 30. Empty means one exact natural loop.";
-  }
-
-  /* Untouched fields are omitted from the body so the server's own defaults
-     stand: bg plasma, fps 25, colors 32, and an absent seconds means one exact
-     natural loop. Echoing them back would freeze today's defaults into this
-     page and hide the day they change. */
-  function bakeBody() {
-    const test = $("f-test").value;
-    const body = { targets: state.target, test: test };
-    if (test === "text") body.text = $("f-text").value.trim();
-    const bg = $("f-bg").value;
-    if (bg) body.bg = bg;
-    const num = (id, cast) => {
-      const raw = $(id).value.trim();
-      if (raw === "") return undefined;
-      const v = cast(raw);
-      return isFinite(v) ? v : undefined;
-    };
-    const seconds = num("f-seconds", parseFloat);
-    if (seconds !== undefined) body.seconds = seconds;
-    const fps = num("f-fps", (s) => parseInt(s, 10));
-    if (fps !== undefined) body.fps = fps;
-    const colors = num("f-colors", (s) => parseInt(s, 10));
-    if (colors !== undefined) body.colors = colors;
-    return body;
-  }
-
-  async function onBake(ev) {
-    ev.preventDefault();
-    if (state.baking) return;
-    const err = $("bake-err");
-    err.textContent = "";
-    const body = bakeBody();
-
-    if (body.test === "text" && !body.text) {
-      err.textContent = "test=text needs some text to draw.";
-      $("f-text").setAttribute("aria-invalid", "true");
-      $("f-text").focus();
-      return;
-    }
-    $("f-text").setAttribute("aria-invalid", "false");
-
-    const go = $("bake-go");
-    const restore = go.textContent;
-    state.baking = true;
-    go.disabled = true;
-    /* Rendering and quantising two panels takes real seconds. An elapsed
-       counter is the whole difference between "working" and "wedged". */
-    const t0 = Date.now();
-    const tickLabel = () => {
-      go.textContent = "Baking... " + Math.round((Date.now() - t0) / 1000) + "s";
-    };
-    tickLabel();
-    const spin = setInterval(tickLabel, 1000);
-
-    try {
-      const r = await api("/pattern", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      showBake(r, body);
-      await refreshStatus();
-    } catch (_) {
-      showUnreachable("Bake");
-    } finally {
-      clearInterval(spin);
-      state.baking = false;
-      go.disabled = false;
-      go.textContent = restore;
-    }
-  }
-
-  /* --------------------------------------------------------------- results */
-
-  function labelOf(id) {
-    const p = state.byId.get(id);
-    return p ? p.label : id;
-  }
-
-  function okLine(id, res) {
-    const li = frag('<li><span class="who"></span>'
-      + '<span class="facts"></span></li>');
-    li.querySelector(".who").textContent = labelOf(id);
-    const bits = [];
-    const short = shortEtag(res.etag);
-    if (short) bits.push("etag " + short);
-    if (typeof res.bytes === "number") bits.push(humanBytes(res.bytes));
-    if (typeof res.seconds === "number") bits.push(res.seconds.toFixed(1) + " s");
-    if (res.source) bits.push(res.source);
-    const facts = li.querySelector(".facts");
-    facts.textContent = bits.join("  /  ") || "no detail returned";
-    facts.title = res.etag ? "etag " + res.etag : "";
-    return li;
-  }
-
-  function badLine(id, res, fallbackStatus) {
-    const li = frag('<li><span class="who"><span class="name"></span>'
-      + '<span class="st"></span></span><span class="why"></span></li>');
-    li.querySelector(".name").textContent = labelOf(id);
-    li.querySelector(".st").textContent =
-      String(res.status || fallbackStatus || "error");
-    li.querySelector(".why").textContent =
-      res.error || "failed without a message";
-    return li;
-  }
-
-  function column(cls, title, items) {
-    const col = frag('<div class="col"><span class="eyebrow"></span>'
-      + "<ul></ul></div>");
-    if (cls) col.classList.add(cls);
-    col.querySelector(".eyebrow").textContent = title;
-    const ul = col.querySelector("ul");
-    items.forEach((li) => ul.appendChild(li));
-    return col;
-  }
-
-  function resultShell(kind, title, chip, text) {
-    const box = frag('<div class="result"><div class="rhead"><h2></h2>'
-      + '<span class="chip"></span></div><p class="said"></p>'
-      + '<div class="cols"></div></div>');
-    box.classList.add(kind);
-    box.querySelector("h2").textContent = title;
-    box.querySelector(".chip").textContent = chip;
-    const p = box.querySelector(".said");
-    if (text) p.textContent = text; else p.remove();
-    return box;
-  }
-
-  function show(box) {
-    const host = $("results");
-    host.textContent = "";
-    host.appendChild(box);
-    /* Both forms sit above this region, so on a phone the outcome of the tap
-       lands off-screen. Nothing is more confusing than a bake that looks like
-       it did nothing. */
-    box.scrollIntoView({
-      block: "nearest",
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "auto" : "smooth",
-    });
-  }
-
-  function showBake(r, sent) {
-    const results = (r.body && r.body.results) || {};
-    const ids = Object.keys(results);
-    const good = ids.filter((id) => results[id] && results[id].etag);
-    const bad = ids.filter((id) => !results[id] || !results[id].etag);
-
-    let kind = "ok";
-    let title = "Baked";
-    let text = "";
-    if (r.status === 207) {
-      /* 207 is the case this whole block exists for: the successes are real
-         and already on their panels, the failures did not happen at all, and
-         both halves get the same weight on screen. */
-      kind = "partial";
-      title = "Partly baked";
-      text = good.length + " of " + ids.length + " targets took the bake. The"
-        + " rest are unchanged and still showing whatever was there before.";
-    } else if (!r.ok) {
-      kind = "fail";
-      title = ids.length > 1 ? "Every target failed" : "Bake failed";
-      text = (r.body && r.body.error) || "The server rejected the request.";
-    } else {
-      text = sent.test === "text"
-        ? 'Rendered "' + sent.text + '" to ' + targetName() + "."
-        : "Rendered " + sent.test + " to " + targetName() + ".";
-    }
-
-    const box = resultShell(kind, title, "HTTP " + r.status, text);
-    const cols = box.querySelector(".cols");
-
-    if (good.length) {
-      cols.appendChild(column("", "Landed (" + good.length + ")",
-        good.map((id) => okLine(id, results[id]))));
-    }
-    if (bad.length) {
-      cols.appendChild(column("bad", "Failed (" + bad.length + ")",
-        bad.map((id) => badLine(id, results[id] || {}, r.status))));
-    }
-    if (!ids.length) {
-      /* A validation 400 is refused before any panel is touched, so there is
-         no per-target breakdown to draw and the headline already carries the
-         server's complaint. An empty two-column grid would only imply that
-         something partial happened. */
-      cols.remove();
-    }
-    show(box);
-  }
-
-  function showUpload(r, id, file) {
-    const box = resultShell(
-      r.ok ? "ok" : "fail",
-      r.ok ? "Uploaded" : "Upload rejected",
-      "HTTP " + r.status,
-      r.ok ? file.name + " is now on " + labelOf(id) + "."
-        : "Nothing changed on " + labelOf(id) + ".");
-    const cols = box.querySelector(".cols");
-    cols.appendChild(r.ok
-      ? column("", "Landed (1)", [okLine(id, r.body || {})])
-      : column("bad", "Failed (1)", [badLine(id, {
-        error: (r.body && r.body.error) || "no message",
-        status: r.status,
-      }, r.status)]));
-    show(box);
-  }
-
-  function showUnreachable(what) {
-    const box = resultShell("fail", what + " could not be sent", "no reply",
-      "The server did not answer, so nothing was written to any panel. The"
-      + " status refresh keeps retrying in the background.");
-    box.querySelector(".cols").remove();
-    show(box);
-  }
-
-  /* ---------------------------------------------------------------- upload */
-
-  async function onUpload(ev) {
-    ev.preventDefault();
-    const err = $("up-err");
-    err.textContent = "";
-    if (state.target === "both") return;    // the control is disabled anyway
-    const file = $("f-file").files[0];
-    if (!file) {
-      err.textContent = "Choose a GIF first.";
-      $("f-file").focus();
-      return;
-    }
-    const p = state.byId.get(state.target);
-    if (p && p.cap > 0 && file.size > p.cap) {
-      /* Refuse locally rather than pushing megabytes over WiFi to earn a 413
-         the registry's cap already predicts. */
-      err.textContent = file.name + " is " + humanBytes(file.size) + "; the cap"
-        + " for " + p.label + " is " + humanBytes(p.cap) + ".";
-      return;
-    }
-
-    const go = $("up-go");
-    const restore = go.textContent;
-    go.disabled = true;
-    go.textContent = "Uploading...";
-    try {
-      const r = await api("/p/" + encodeURIComponent(state.target)
-        + "/current.gif", {
-        method: "PUT",
-        headers: { "Content-Type": "image/gif" },
-        body: file,
-      });
-      showUpload(r, state.target, file);
-      await refreshStatus();
-    } catch (_) {
-      showUnreachable("Upload");
-    } finally {
-      go.disabled = false;
-      go.textContent = restore;
-    }
-  }
-
-  /* ------------------------------------------------------------------ boot */
-
-  function bootFailed(said) {
-    const box = $("boot");
+  function openSaveAs() {
+    const s = state.sheet;
+    if (!s) return;
+    const box = $("sheet-save-box");
+    const field = $("sheet-name");
     box.hidden = false;
-    box.classList.add("bad");
-    $("console").hidden = true;
-    $("boot-title").textContent = "Cannot reach the server";
-    $("boot-said").textContent = said + " Retrying every "
-      + POLL_MS / 1000 + " seconds.";
-    $("boot-retry").hidden = false;
-    setConn(false, "server unreachable");
+    const first = s.rows.values().next().value;
+    field.value = (s.fx + (first ? " " + first.key + "=" + knobText(first, first.input.value) : ""))
+      .slice(0, 48).trim();
+    sheetSaid("name it, then save");
+    field.focus();
+    field.select();
   }
+
+  function closeSaveAs() {
+    const box = $("sheet-save-box");
+    if (box.hidden) return;
+    box.hidden = true;
+    $("sheet-name").value = "";
+  }
+
+  async function savePreset() {
+    const s = state.sheet;
+    if (!s) return;
+    const field = $("sheet-name");
+    const name = field.value.trim();
+    if (!PRESET_NAME_RE.test(name)) {
+      field.setAttribute("aria-invalid", "true");
+      field.focus();
+      sheetSaid("1-48 characters: letters, digits, space, . _ -", true);
+      return;
+    }
+    field.setAttribute("aria-invalid", "false");
+    const r = await api("/presets/" + encodeURIComponent(name), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      /* No panel pin: these values are an effect's tuning, and the same
+         effect runs on any board that carries it. Every knob is written,
+         because an omitted one would apply the module default the day the
+         preset is applied. */
+      body: JSON.stringify({ kind: "fx", name: s.fx, knobs: sheetKnobs(s) }),
+    }, 10000);
+    if (state.sheet !== s) return;
+    if (!r) { sheetSaid("no reply from the server; " + name + " not saved", true); return; }
+    if (!r.ok) { sheetSaid(r.body.error || ("HTTP " + r.status), true); return; }
+    closeSaveAs();
+    sheetSaid("saved preset " + name);
+    await loadShows(s.panel);
+    renderLibrary();
+  }
+
+  /* ---------------------------------------------------------------- boot */
+
+  $("sheet-close").addEventListener("click", closeSheet);
+  $("sheet-back").addEventListener("click", closeSheet);
+  $("sheet-reset").addEventListener("click", resetKnobs);
+  $("sheet-saveas").addEventListener("click", openSaveAs);
+  $("sheet-save-go").addEventListener("click", savePreset);
+  $("sheet-save-cancel").addEventListener("click", () => { closeSaveAs(); sheetSaid(""); });
+  /* The dim-while-rendering state is lifted by the image itself: a render is
+     100-300 ms of numpy and the only honest "done" is the decoded frames. */
+  const sheetDone = () => { $("sheet-view").dataset.busy = "0"; };
+  $("sheet-img").addEventListener("load", sheetDone);
+  $("sheet-img").addEventListener("error", sheetDone);
+  $("sheet-name").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); savePreset(); }
+  });
 
   async function boot() {
-    try {
-      const r = await api("/panels", null, STATUS_TIMEOUT_MS);
-      if (!r.ok) {
-        bootFailed("GET /panels answered " + r.status + ".");
-        return false;
-      }
-      const registry = normalise(r.body);
-      if (!registry.length) {
-        bootFailed("GET /panels returned no usable panels.");
-        return false;
-      }
-      state.registry = registry;
-      state.byId = new Map(registry.map((p) => [p.id, p]));
-      /* Before the first paintSlots: it needs to know which effects declare
-         knobs. Failing is survivable, so it is never a boot failure. */
-      await loadFx();
-      buildSelector();
-      buildCards();
-      setTarget(state.target);
-      $("boot").hidden = true;
-      $("console").hidden = false;
-      /* After buildCards so each row has somewhere to land; not awaited with
-         /status, which is the thing the page is waiting on. */
-      loadPresets();
-      await refreshStatus();
-      return true;
-    } catch (_) {
-      bootFailed("No reply from GET /panels.");
-      return false;
+    const r = await api("/panels", null, LIST_TIMEOUT_MS);
+    const panels = r && r.ok && Array.isArray(r.body.panels) ? r.body.panels : [];
+    state.registry = panels.map((p) => ({
+      id: p.panel, label: p.label || p.panel,
+      width: Number(p.width) || 64, height: Number(p.height) || 32,
+      geometry: p.geometry || (p.width + "x" + p.height),
+      cap_bytes: p.cap_bytes,
+    }));
+    if (!state.registry.length) {
+      $("panels").appendChild(el("p", "note",
+        "The server did not answer /panels. Reload when it is back."));
+      return;
     }
+    state.target = state.registry[0].id;
+    buildPanels();
+    await Promise.all([loadCatalog(), loadFx()]);
+    await Promise.all(state.registry.map((p) => loadShows(p.id)));
+    await refreshStatus();
+    renderLibrary();
+    startPolling();
   }
 
-  async function bootLoop() {
-    if (await boot()) schedule();
-    else setTimeout(bootLoop, POLL_MS);
-  }
-
-  /* ---------------------------------------------------------------- wiring */
-
-  $("f-test").addEventListener("change", syncFormEnable);
-  $("bake").addEventListener("submit", onBake);
-  $("up").addEventListener("submit", onUpload);
-
-  $("knob-close").addEventListener("click", closeKnobs);
-  $("knob-back").addEventListener("click", closeKnobs);
-  $("knob-reset").addEventListener("click", resetKnobs);
-  $("knob-save").addEventListener("click", openSaveAs);
-  $("knob-save-go").addEventListener("click", savePreset);
-  $("knob-save-cancel").addEventListener("click", () => {
-    closeSaveAs();
-    knobSaid("");
-  });
-  /* Enter is how a name field is finished on a phone keyboard; the sheet's
-     Escape handler already closes the whole thing, so this only backs out
-     of the field. */
-  $("knob-name").addEventListener("keydown", (ev) => {
-    if (ev.key !== "Enter") return;
-    ev.preventDefault();
-    savePreset();
-  });
-
-  /* A pointerup anywhere ends a drag: releasing outside the track is how a
-     thumb leaves a 30px-tall control on a phone, and the slider would
-     otherwise stay "held" forever and never accept a poll again. */
-  ["pointerup", "pointercancel"].forEach((ev) => {
-    window.addEventListener(ev, () => {
-      const s = state.sheet;
-      if (s) s.rows.forEach((row) => { row.held = false; });
-    });
-  });
-
-  $("knob-img").addEventListener("load", () => {
-    $("knob-preview").dataset.busy = "0";
-    $("knob-preview").dataset.state = "live";
-  });
-  $("knob-img").addEventListener("error", () => {
-    const pv = $("knob-preview");
-    pv.dataset.busy = "0";
-    /* Only a render that failed gets here: the src is never set to a path
-       for an effect the server did not just describe. */
-    pv.dataset.state = "empty";
-    setEmpty(pv, "No preview", "The simulator did not render these values.");
-  });
-
-  $("boot-retry").addEventListener("click", () => {
-    $("boot").classList.remove("bad");
-    $("boot-title").textContent = "Loading the panel registry";
-    $("boot-said").textContent = "Asking the server which panels exist.";
-    $("boot-retry").hidden = true;
-    bootLoop();
-  });
-
-  $("pause").addEventListener("click", () => {
-    state.paused = !state.paused;
-    const b = $("pause");
-    b.setAttribute("aria-pressed", String(state.paused));
-    b.textContent = state.paused ? "Resume refresh" : "Pause refresh";
-    if (state.paused) setConn($("conn").dataset.state !== "down", "paused");
-    else refreshStatus();
-  });
-
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && !state.paused) refreshStatus();
-  });
-
-  syncFormEnable();
-  bootLoop();
+  boot();
 })();
 </script>
 </body>

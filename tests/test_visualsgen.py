@@ -48,6 +48,8 @@ def server(tmp_path_factory):
     srv.Handler.previewer = srv.Previewer(srv.Handler.fx)
     srv.Handler.presets = srv.Presets(data / "presets.json")
     srv.Handler.presets.load()
+    srv.Handler.catalog = srv.Catalog(srv.SEED_CATALOG_DIR, data / "catalog")
+    srv.Handler.catalog.load()
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
     httpd.daemon_threads = True
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -392,7 +394,7 @@ def test_shows_lists_board_slots_server_and_patterns(server):
     assert status == 200
     kinds = [(s["kind"], s["name"]) for s in body["shows"]]
     assert kinds[0] == ("server", "server")
-    assert set(k for k, _ in kinds) == {"server", "pattern"}
+    assert set(k for k, _ in kinds) == {"server", "pattern", "catalog"}
     text = next(s for s in body["shows"] if s["name"] == "text")
     assert text["knobs"]["text"]["required"] and "bg" in text["knobs"]
     assert set(next(s for s in body["shows"] if s["name"] == "fire")["knobs"]) \
@@ -557,3 +559,177 @@ def test_presets_roundtrip_and_apply(server):
     assert jcall(server, "DELETE", "/presets/m4only")[0] == 200
     assert jcall(server, "DELETE", "/presets/m4only")[0] == 404
     assert jcall(server, "GET", "/presets/calm%20evening")[2]["preset"]["kind"] == "fx"
+
+
+# ---- catalog, now.gif, pattern previews ---------------------------------------
+
+def test_catalog_lists_entries_with_per_panel_assets(server):
+    status, _, body = jcall(server, "GET", "/catalog")
+    assert status == 200 and len(body["items"]) >= 20
+    byid = {i["id"]: i for i in body["items"]}
+    rain = byid["rain-window"]
+    assert set(rain["assets"]) == {"m4", "s3"} and rain["tags"]
+    st, hdrs, gif = call(server, "GET", "/catalog/rain-window.gif?panel=s3")
+    assert st == 200 and Image.open(io.BytesIO(gif)).size == (64, 64)
+    st, _, gif = call(server, "GET", "/catalog/rain-window.gif?panel=m4")
+    assert st == 200 and Image.open(io.BytesIO(gif)).size == (64, 32)
+    assert call(server, "GET", "/catalog/rain-window.gif?panel=s3",
+                headers={"If-None-Match": hdrs["ETag"]})[0] == 304
+    assert jcall(server, "GET", "/catalog/nope.gif")[0] == 404
+
+
+def test_pattern_preview_is_a_short_bake_at_panel_geometry(server):
+    st, _, gif = call(server, "GET", "/pattern/plasma/preview.gif?panel=s3")
+    assert st == 200
+    im = Image.open(io.BytesIO(gif))
+    assert im.size == (64, 64) and im.n_frames >= 20
+    st, _, gif = call(server, "GET", "/pattern/text/preview.gif?panel=m4")
+    assert st == 200 and Image.open(io.BytesIO(gif)).size == (64, 32)
+    assert jcall(server, "GET", "/pattern/nope/preview.gif")[0] == 404
+
+
+def test_show_catalog_publishes_the_panel_asset(server):
+    def device_fetches():
+        time.sleep(0.4)
+        call(server, "GET", "/p/s3/current.gif", headers={"X-Flash-Free": "500000"})
+    t = threading.Thread(target=device_fetches)
+    t.start()
+    status, _, body = jcall(server, "POST", "/p/s3/show",
+                            {"kind": "catalog", "name": "rain-window", "wait": 10})
+    t.join()
+    assert status == 200, body
+    assert body["landed"] and body["etag"]
+    st = jcall(server, "GET", "/p/s3/status")[2]
+    assert st["source"] == "catalog:rain-window" and st["etag"] == body["etag"]
+    shows = jcall(server, "GET", "/p/s3/shows")[2]["shows"]
+    srv_entry = next(s for s in shows if s["kind"] == "server")
+    assert srv_entry["catalog_id"] == "rain-window"
+    assert jcall(server, "POST", "/p/s3/show",
+                 {"kind": "catalog", "name": "nope", "wait": 0})[0] == 400
+
+
+def test_now_gif_follows_the_board(server):
+    # a board that never reports (the M4): `now` is the served loop
+    st, hdrs, gif = call(server, "GET", "/p/m4/now.gif")
+    assert st == 200 and hdrs["X-Now"] == "server server"
+    assert jcall(server, "GET", "/p/m4/status")[2]["now"]["kind"] == "server"
+
+    etag = current_etag(server)
+    board = FakeBoard(server, etag=etag, slots=slots_with_current("fx", "aurora"),
+                      knobs="aurora.PEAK=120")
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 1)
+        now = jcall(server, "GET", "/p/s3/status")[2]["now"]
+        assert now["kind"] == "fx" and now["values"] == {"PEAK": 120} and "PEAK=120" in now["key"]
+        st, hdrs, gif = call(server, "GET", "/p/s3/now.gif")
+        assert st == 200 and hdrs["X-Now"] == "fx aurora"
+        im = Image.open(io.BytesIO(gif))
+        assert im.size == (64, 64) and im.n_frames == server.mod.PREVIEW_FRAMES
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+
+    board = FakeBoard(server, etag=etag, slots="*black:0:black server:1:server gif:2:0-particles")
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 1)
+        st, hdrs, gif = call(server, "GET", "/p/s3/now.gif")
+        assert st == 200 and hdrs["X-Now"] == "black black"
+        im = Image.open(io.BytesIO(gif))
+        assert im.size == (64, 64) and im.convert("RGB").getextrema() == ((0, 0), (0, 0), (0, 0))
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+
+    board = FakeBoard(server, etag=etag, slots="black:0:black server:1:server *gif:2:0-particles")
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 1)
+        st, hdrs, gif = call(server, "GET", "/p/s3/now.gif")
+        assert st == 200 and hdrs["X-Now"] == "gif 0-particles"
+        assert Image.open(io.BytesIO(gif)).size == (64, 64)
+    finally:
+        board.close()
+
+
+# ---- the writable catalog: how a new visual joins the library -----------------
+
+def _tiny_gif(size, frames=4):
+    buf = io.BytesIO()
+    imgs = []
+    for i in range(frames):
+        im = Image.new("RGB", size, (0, 0, 0))
+        for x in range(size[0] // 4):
+            im.putpixel(((x + i * 3) % size[0], size[1] // 2), (200, 40 + 40 * i, 10))
+        imgs.append(im)
+    imgs[0].save(buf, "GIF", save_all=True, append_images=imgs[1:], duration=120, loop=0)
+    return buf.getvalue()
+
+
+def test_catalog_upload_flow_renders_both_geometries_and_shows(server):
+    gif = _tiny_gif((64, 32))
+    status, _, body = jcall(server, "PUT", "/catalog/test-comet.gif", gif,
+                            {"Content-Type": "image/gif"})
+    assert status == 200, body
+    item = body["item"]
+    assert item["origin"] == "user" and set(item["assets"]) == {"m4", "s3"}
+    assert item["frames"] == 4 and item["seconds"] == pytest.approx(0.48)
+
+    # the S3 asset is the row-doubled original, same frame count and timing
+    st, _, s3 = call(server, "GET", "/catalog/test-comet.gif?panel=s3")
+    im = Image.open(io.BytesIO(s3))
+    assert im.size == (64, 64) and im.n_frames == 4
+    assert im.convert("RGB").getpixel((0, 32)) != (0, 0, 0) or \
+        im.convert("RGB").getpixel((0, 33)) != (0, 0, 0)
+
+    status, _, body = jcall(server, "PUT", "/catalog/test-comet",
+                            {"name": "Test Comet", "description": "a dot going right",
+                             "tags": ["Test", "comet"]})
+    assert status == 200 and body["name"] == "Test Comet" and body["tags"] == ["test", "comet"]
+    status, _, _ = call(server, "PUT", "/catalog/test-comet.py", b"print('hi')\n",
+                        {"Content-Type": "text/x-python"})
+    assert status == 200
+    assert call(server, "GET", "/catalog/test-comet.py")[2] == b"print('hi')\n"
+    listing = {i["id"]: i for i in jcall(server, "GET", "/catalog")[2]["items"]}
+    assert listing["test-comet"]["source"] is True and listing["test-comet"]["origin"] == "user"
+
+    # it is a show like any catalog entry, on both panels
+    shows = jcall(server, "GET", "/p/s3/shows")[2]["shows"]
+    assert any(s["kind"] == "catalog" and s["name"] == "test-comet" for s in shows)
+    status, _, body = jcall(server, "POST", "/p/s3/show",
+                            {"kind": "catalog", "name": "test-comet", "wait": 0})
+    assert status == 202 and body["bytes"] == len(s3)
+    assert jcall(server, "GET", "/p/s3/status")[2]["source"] == "catalog:test-comet"
+
+    # persisted on the PVC layout; a fresh Catalog on the same roots sees it
+    c2 = server.mod.Catalog(server.mod.SEED_CATALOG_DIR, server.presets_path.parent / "catalog")
+    c2.load()
+    assert c2.get("test-comet")["name"] == "Test Comet"
+
+    assert jcall(server, "DELETE", "/catalog/test-comet")[0] == 200
+    assert jcall(server, "GET", "/catalog/test-comet")[0] == 404
+
+
+def test_catalog_upload_validation(server):
+    assert jcall(server, "PUT", "/catalog/Bad_Id.gif", _tiny_gif((64, 32)),
+                 {"Content-Type": "image/gif"})[0] == 400
+    assert jcall(server, "PUT", "/catalog/wrong-size.gif", _tiny_gif((32, 32)),
+                 {"Content-Type": "image/gif"})[0] == 422
+    assert jcall(server, "PUT", "/catalog/not-a-gif.gif", b"hello",
+                 {"Content-Type": "image/gif"})[0] == 422
+    assert jcall(server, "PUT", "/catalog/no-asset-yet", {"name": "x"})[0] == 404
+    # seed entries cannot be deleted, but can be edited (shadowed in the user root)
+    assert jcall(server, "DELETE", "/catalog/rain-window")[0] == 409
+    status, _, body = jcall(server, "PUT", "/catalog/rain-window", {"tags": ["rain", "edited"]})
+    assert status == 200 and body["origin"] == "user" and "edited" in body["tags"]
+    assert set(body["assets"]) == {"m4", "s3"}
+    assert jcall(server, "DELETE", "/catalog/rain-window")[0] == 200  # the shadow goes
+    assert jcall(server, "GET", "/catalog/rain-window")[2]["origin"] == "seed"
+
+
+def test_catalog_s3_only_upload(server):
+    status, _, body = jcall(server, "PUT", "/catalog/square-only.gif", _tiny_gif((64, 64)),
+                            {"Content-Type": "image/gif"})
+    assert status == 200 and set(body["item"]["assets"]) == {"s3"}
+    assert not any(s["name"] == "square-only" for s in jcall(server, "GET", "/p/m4/shows")[2]["shows"])
+    assert jcall(server, "POST", "/p/m4/show", {"kind": "catalog", "name": "square-only",
+                                                 "wait": 0})[0] == 400
+    assert jcall(server, "DELETE", "/catalog/square-only")[0] == 200

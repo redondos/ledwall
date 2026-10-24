@@ -41,6 +41,7 @@ RUN apt-get update \
 # cannot become a 500 on the first browser hit).
 COPY ledwall /app/ledwall
 COPY fx /app/fx
+COPY catalog /app/catalog
 COPY visualsgen/server.py /app/visualsgen/server.py
 COPY visualsgen/ui.html /app/visualsgen/ui.html
 

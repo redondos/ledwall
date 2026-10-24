@@ -73,6 +73,7 @@ import io
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -271,6 +272,329 @@ class Previewer:
             while len(self._cache) > PREVIEW_CACHE:
                 del self._cache[next(iter(self._cache))]
             return data
+
+    def render_pattern(self, name: str, panel: Panel, bake_lock: threading.Lock) -> bytes:
+        """A short bake of a generator at the panel's geometry — the library
+        thumbnail for `pattern` entries. Patterns are the server's own
+        renderers, so the preview is the real thing at 2 s / 12 fps."""
+        key = ("pattern", name, panel.id)
+        with self._lock:
+            hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        with bake_lock:  # geometry is process-global; same lock as bake()
+            geometry.configure_panel(panel.geometry)
+            path = Path(tempfile.gettempdir()) / f"preview-{panel.id}-{name}-{os.getpid()}.gif"
+            try:
+                gen.export_gif(str(path), name, "Hello" if name == "text" else "",
+                               "plasma", 12.0, 2.0, colors=32)
+                data = path.read_bytes()
+            finally:
+                path.unlink(missing_ok=True)
+        with self._lock:
+            self._cache[key] = data
+        return data
+
+
+SEED_CATALOG_DIR = Path(__file__).resolve().parent.parent / "catalog"
+CATALOG_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
+CATALOG_MAX_TAGS = 20
+CATALOG_MAX_DESCRIPTION = 2000
+
+
+def stretch_to_s3(raw: bytes) -> bytes:
+    """64x32 -> 64x64 by doubling every row (catalog/make_s3.py, verbatim
+    method): NEAREST so hand-made pixel art keeps hard edges and no invented
+    colours, one shared palette for the whole animation. The aspect change
+    is the deliberate trade — the originals are full-bleed scenes, and a
+    padded version left half the S3 dark."""
+    src = Image.open(io.BytesIO(raw))
+    frames, durations = [], []
+    for fr in ImageSequence.Iterator(src):
+        durations.append(fr.info.get("duration", 100))
+        frames.append(fr.convert("RGB").resize((64, 64), Image.NEAREST))
+    pal = [f.quantize(colors=64, method=Image.MEDIANCUT) for f in frames]
+    buf = io.BytesIO()
+    pal[0].save(buf, format="GIF", save_all=True, append_images=pal[1:],
+                duration=durations, loop=0, optimize=True, disposal=1)
+    return buf.getvalue()
+
+
+class Catalog:
+    """The GIF library every visual lives in.
+
+    Two roots: the seed set baked into the image (`catalog/` in the repo —
+    the old led-picker PVC, mirrored once) and the writable set on the pod's
+    PVC (`$DATA_DIR/catalog/`), where anything new lands: hermes rendering a
+    piece on request, a human uploading one. Same layout in both —
+    registry.json, gifs/ (64x32, the M4 original), gifs-s3/ (64x64), src/ —
+    and a writable entry shadows a seed entry with the same id. An entry has
+    an asset per panel it can play on; no asset = not for that panel. The
+    same directories hold the boards' flash playlists (`0-particles.gif` …),
+    which is how a board's own `gif NAME` slot gets a preview here."""
+
+    PANEL_DIRS = {"m4": "gifs", "s3": "gifs-s3"}
+    GEOMETRY = {"m4": (64, 32), "s3": (64, 64)}
+
+    def __init__(self, seed: Path, user: Path | None = None):
+        self.seed = seed
+        self.user = user
+        self._lock = threading.Lock()
+        self._seed_items: dict[str, dict] = {}
+        self._user_items: dict[str, dict] = {}
+        self._etags: dict[tuple[Path, int, int], str] = {}
+
+    # ---- loading -----------------------------------------------------------
+
+    def load(self):
+        self._seed_items = self._load_root(self.seed, "seed")
+        if self.user is not None:
+            self._user_items = self._load_root(self.user, "user")
+        log(f"[catalog] {len(self._seed_items)} seed + {len(self._user_items)} user "
+            f"entries ({self.seed}; {self.user})")
+
+    def _load_root(self, root: Path, origin: str) -> dict[str, dict]:
+        reg = root / "registry.json"
+        if not reg.exists():
+            return {}
+        try:
+            data = json.loads(reg.read_text())
+        except ValueError:
+            log(f"[catalog] {reg} is not JSON; ignoring that root")
+            return {}
+        items = {}
+        for raw in data.get("patterns", []):
+            if not isinstance(raw, dict) or not raw.get("id"):
+                continue
+            item = self._entry(root, raw, origin)
+            if item is not None:
+                items[item["id"]] = item
+        return items
+
+    def _entry(self, root: Path, raw: dict, origin: str) -> dict | None:
+        assets = {}
+        declared = raw.get("assets") or {}
+        base = Path(raw.get("gif") or f"gifs/{raw['id']}.gif").name
+        for pid, sub in self.PANEL_DIRS.items():
+            path = root / sub / (declared.get(pid) or base)
+            if path.exists():
+                assets[pid] = path
+        if not assets:
+            return None
+        return {
+            "id": raw["id"], "name": raw.get("name") or raw["id"],
+            "description": raw.get("description", ""),
+            "tags": list(raw.get("tags") or []),
+            "created": raw.get("created"),
+            "seconds": raw.get("seconds"), "fps": raw.get("fps"),
+            "frames": raw.get("frames"), "colors": raw.get("colors"),
+            "origin": origin,
+            "source": (root / "src" / f"{raw['id']}.py").exists(),
+            "assets": {pid: {"bytes": p.stat().st_size, "etag": self.etag_of(p)}
+                       for pid, p in assets.items()},
+            "_paths": assets,
+        }
+
+    def etag_of(self, path: Path) -> str:
+        """Server-style etag of an asset, so a panel's published loop can be
+        matched back to the entry it came from (the M4 reports no slots)."""
+        st = path.stat()
+        key = (path, st.st_mtime_ns, st.st_size)
+        e = self._etags.get(key)
+        if e is None:
+            e = self._etags[key] = _etag(path.read_bytes())
+        return e
+
+    # ---- reads -------------------------------------------------------------
+
+    @property
+    def items(self) -> list[dict]:
+        merged = dict(self._seed_items)
+        merged.update(self._user_items)
+        return sorted(merged.values(), key=lambda it: it["name"].lower())
+
+    def public(self) -> list[dict]:
+        return [{k: v for k, v in it.items() if not k.startswith("_")} for it in self.items]
+
+    def get(self, item_id: str) -> dict | None:
+        return self._user_items.get(item_id) or self._seed_items.get(item_id)
+
+    def asset(self, item_id: str, panel_id: str) -> Path | None:
+        item = self.get(item_id)
+        return item["_paths"].get(panel_id) if item else None
+
+    def source(self, item_id: str) -> Path | None:
+        for root in (self.user, self.seed):
+            if root is not None and (root / "src" / f"{item_id}.py").exists():
+                return root / "src" / f"{item_id}.py"
+        return None
+
+    def flash_gif(self, stem: str, panel_id: str) -> Path | None:
+        """A board's own playlist gif by slot name (file stem)."""
+        sub = self.PANEL_DIRS.get(panel_id)
+        if not sub or "/" in stem or stem.startswith("."):
+            return None
+        for root in (self.user, self.seed):
+            if root is not None and (root / sub / f"{stem}.gif").exists():
+                return root / sub / f"{stem}.gif"
+        return None
+
+    def id_for_etag(self, etag: str, panel_id: str) -> str | None:
+        for it in self.items:
+            a = it["assets"].get(panel_id)
+            if a and a["etag"] == etag:
+                return it["id"]
+        return None
+
+    # ---- writes (the user root) -------------------------------------------
+
+    def _writable(self) -> Path:
+        if self.user is None:
+            raise ApiError(503, "this server has no writable catalog (no DATA_DIR)")
+        return self.user
+
+    def _save_user_registry(self):
+        root = self._writable()
+        root.mkdir(parents=True, exist_ok=True)
+        patterns = []
+        for it in sorted(self._user_items.values(), key=lambda it: it["id"]):
+            patterns.append({k: it[k] for k in ("id", "name", "description", "tags",
+                                                 "created", "seconds", "fps", "frames",
+                                                 "colors")})
+        _write_atomic(root / "registry.json",
+                      json.dumps({"_comment": "led-visualsgen writable catalog; seed set "
+                                              "is baked into the image", "patterns": patterns},
+                                 indent=2).encode() + b"\n")
+
+    def put_gif(self, item_id: str, data: bytes) -> dict:
+        """Store an asset. A 64x32 upload is the M4 original and also yields
+        the S3 version (stretch_to_s3); a 64x64 upload is an S3-only asset
+        unless a 64x32 one exists too. Returns the entry."""
+        if not CATALOG_ID.fullmatch(item_id):
+            raise ApiError(400, "catalog ids are 1-48 chars of a-z, 0-9, dash")
+        try:
+            im = Image.open(io.BytesIO(data))
+            size = im.size
+            frames, millis = 0, 0
+            for fr in ImageSequence.Iterator(im):
+                fr.load()
+                frames += 1
+                millis += fr.info.get("duration") or 0
+        except Exception as exc:
+            raise ApiError(422, f"undecodable GIF: {exc}") from exc
+        if size == self.GEOMETRY["m4"]:
+            panel_id = "m4"
+        elif size == self.GEOMETRY["s3"]:
+            panel_id = "s3"
+        else:
+            raise ApiError(422, f"logical screen is {size[0]}x{size[1]}; the catalog takes "
+                                f"64x32 (the M4 original, S3 version derived) or 64x64")
+        cap = next(p.cap for p in PANELS if p.id == panel_id)
+        if len(data) > cap:
+            raise ApiError(413, f"{len(data)} bytes is over {panel_id}'s cap of {cap}")
+        root = self._writable()
+        with self._lock:
+            (root / "gifs").mkdir(parents=True, exist_ok=True)
+            (root / "gifs-s3").mkdir(parents=True, exist_ok=True)
+            _write_atomic(root / self.PANEL_DIRS[panel_id] / f"{item_id}.gif", data)
+            if panel_id == "m4":
+                _write_atomic(root / "gifs-s3" / f"{item_id}.gif", stretch_to_s3(data))
+            prev = self._user_items.get(item_id) or self._seed_items.get(item_id) or {}
+            raw = {"id": item_id, "name": prev.get("name") or item_id,
+                   "description": prev.get("description", ""), "tags": prev.get("tags", []),
+                   "created": prev.get("created") or _now_iso()[:10],
+                   "seconds": round(millis / 1000.0, 3), "fps": round(frames * 1000 / millis, 1) if millis else None,
+                   "frames": frames, "colors": len(im.getpalette() or []) // 3 or None}
+            self._user_items[item_id] = self._entry(root, raw, "user")
+            self._save_user_registry()
+            log(f"[catalog] {item_id}: {panel_id} asset {len(data)} bytes, {frames} frames"
+                + (", S3 version derived" if panel_id == "m4" else ""))
+            return self._user_items[item_id]
+
+    def put_meta(self, item_id: str, meta: dict) -> dict:
+        """Name, description, tags for an entry (creates the registry row;
+        the assets may arrive before or after)."""
+        if not CATALOG_ID.fullmatch(item_id):
+            raise ApiError(400, "catalog ids are 1-48 chars of a-z, 0-9, dash")
+        if not isinstance(meta, dict):
+            raise ApiError(400, 'body wants {"name": ..., "description": ..., "tags": [...]}')
+        name = meta.get("name")
+        if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 80):
+            raise ApiError(400, "name: 1-80 characters")
+        desc = meta.get("description", "")
+        if not isinstance(desc, str) or len(desc) > CATALOG_MAX_DESCRIPTION:
+            raise ApiError(400, f"description: a string of at most {CATALOG_MAX_DESCRIPTION} chars")
+        tags = meta.get("tags", [])
+        if not isinstance(tags, list) or len(tags) > CATALOG_MAX_TAGS \
+                or not all(isinstance(t, str) and 0 < len(t) <= 24 for t in tags):
+            raise ApiError(400, f"tags: up to {CATALOG_MAX_TAGS} strings of at most 24 chars")
+        root = self._writable()
+        with self._lock:
+            prev = self._user_items.get(item_id)
+            if prev is None:
+                seed = self._seed_items.get(item_id)
+                if seed is None:
+                    raise ApiError(404, f"no catalog entry {item_id!r} yet; PUT /catalog/"
+                                        f"{item_id}.gif first")
+                # Editing a seed entry: copy its assets into the writable root
+                # so the shadowing entry is complete on its own.
+                for pid, path in seed["_paths"].items():
+                    dst = root / self.PANEL_DIRS[pid] / path.name
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if not dst.exists():
+                        _write_atomic(dst, path.read_bytes())
+                prev = self._entry(root, {k: seed[k] for k in ("id", "name", "description",
+                                                              "tags", "created", "seconds",
+                                                              "fps", "frames", "colors")},
+                                   "user")
+            raw = {k: prev[k] for k in ("id", "name", "description", "tags", "created",
+                                        "seconds", "fps", "frames", "colors")}
+            if name is not None:
+                raw["name"] = name.strip()
+            if "description" in meta:
+                raw["description"] = desc.strip()
+            if "tags" in meta:
+                raw["tags"] = [t.strip().lower() for t in tags]
+            self._user_items[item_id] = self._entry(root, raw, "user")
+            self._save_user_registry()
+            return self._user_items[item_id]
+
+    def put_source(self, item_id: str, text: bytes) -> Path:
+        """The generator script behind an entry, so it can be rebuilt or
+        tweaked later (hermes writes one per piece)."""
+        if not CATALOG_ID.fullmatch(item_id):
+            raise ApiError(400, "catalog ids are 1-48 chars of a-z, 0-9, dash")
+        if len(text) > 256 * 1024:
+            raise ApiError(413, "source over 256 KB")
+        root = self._writable()
+        with self._lock:
+            (root / "src").mkdir(parents=True, exist_ok=True)
+            path = root / "src" / f"{item_id}.py"
+            _write_atomic(path, text)
+            it = self._user_items.get(item_id)
+            if it is not None:
+                it["source"] = True
+            return path
+
+    def delete(self, item_id: str):
+        root = self._writable()
+        with self._lock:
+            if item_id not in self._user_items:
+                if item_id in self._seed_items:
+                    raise ApiError(409, f"{item_id!r} is part of the seed set baked into the "
+                                        f"image; it cannot be deleted here")
+                raise ApiError(404, f"no catalog entry {item_id!r}")
+            it = self._user_items.pop(item_id)
+            for path in it["_paths"].values():
+                path.unlink(missing_ok=True)
+            (root / "src" / f"{item_id}.py").unlink(missing_ok=True)
+            self._save_user_registry()
+
+
+def black_gif(width: int, height: int) -> bytes:
+    buf = io.BytesIO()
+    Image.new("P", (width, height), 0).save(buf, "GIF")
+    return buf.getvalue()
 
 
 def _write_atomic(path: Path, data: bytes):
@@ -500,6 +824,7 @@ class Store:
         out["knobs"] = self.knobs
         out["fetched"] = self.fetched
         out["current"] = self.current()
+        out["now"] = self.now()
         return out
 
     # ---- writes ------------------------------------------------------------
@@ -577,6 +902,31 @@ class Store:
             if s["current"]:
                 return s
         return None
+
+    def now(self) -> dict | None:
+        """What the panel is showing, as far as the server can know: the
+        board's current slot when it reports one, else — a board that never
+        reports (the M4) — its served loop, which is the only thing the
+        server put there. `key` changes whenever the picture would, so the
+        UI refetches now.gif only then. None = nothing known (never baked,
+        never reported)."""
+        cur = self.current()
+        snap = self.snapshot
+        if cur is None:
+            if snap is None:
+                return None
+            return {"kind": "server", "name": "server", "etag": snap.etag,
+                    "key": "server:" + snap.etag}
+        kind, name = cur["kind"], cur["name"]
+        if kind == "server":
+            etag = snap.etag if snap else ""
+            return {"kind": kind, "name": name, "etag": etag or None,
+                    "key": "server:" + etag}
+        if kind == "fx":
+            values = self.knobs.get(name, {})
+            key = "fx:%s:%s" % (name, ",".join("%s=%s" % kv for kv in sorted(values.items())))
+            return {"kind": kind, "name": name, "values": values, "key": key}
+        return {"kind": kind, "name": name, "key": f"{kind}:{name}"}
 
     def note_knobs(self, header: str):
         """Parse the device's X-Knobs header: one `fx.KEY=value` word per
@@ -682,12 +1032,12 @@ class Store:
                 f"{time.monotonic() - t0:.1f}s")
             return snap
 
-    def upload(self, data: bytes) -> Snapshot:
+    def upload(self, data: bytes, source: str = "upload") -> Snapshot:
         with self._bake_lock:
             cap, _ = self.cap()
             seconds, frames = validate_gif(data, self.panel, cap)
-            snap = self.publish(data, "upload", seconds)
-            log(f"[upload:{self.panel.id}] {len(data)} bytes, {frames} frames, "
+            snap = self.publish(data, source, seconds)
+            log(f"[{source}:{self.panel.id}] {len(data)} bytes, {frames} frames, "
                 f"{seconds:g}s, etag {snap.etag}")
             return snap
 
@@ -879,10 +1229,10 @@ def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
     return params, raw.get("targets")
 
 
-SHOW_KINDS = ("black", "server", "gif", "fx", "pattern")
+SHOW_KINDS = ("black", "server", "gif", "fx", "pattern", "catalog")
 
 
-def shows_for(store: Store, fx_catalog: dict) -> list[dict]:
+def shows_for(store: Store, fx_catalog: dict, catalog: Catalog) -> list[dict]:
     """Everything this panel can be asked to show, one entry per (kind, name):
     the slots the board reported (black, its gifs, its effects — enriched
     with the KNOBS schema and the current overrides when fx/ knows the
@@ -909,14 +1259,25 @@ def shows_for(store: Store, fx_catalog: dict) -> list[dict]:
             else:
                 out.append(entry("fx", s["name"], doc="", knobs={}, values={}))
     snap = store.snapshot
+    live_id = catalog.id_for_etag(snap.etag, store.panel.id) if snap else None
     out.append(entry("server", "server", etag=snap.etag if snap else None,
-                     source=snap.source if snap else None))
+                     source=snap.source if snap else None, catalog_id=live_id))
+    # The served loop IS the catalog entry when the bytes match; for a board
+    # that reports slots it is live only while that board sits on `server`.
+    on_server = cur is None or cur["kind"] == "server"
+    for it in catalog.items:
+        a = it["assets"].get(store.panel.id)
+        if a is None:
+            continue
+        out.append(entry("catalog", it["id"], title=it["name"], tags=it["tags"],
+                         seconds=it["seconds"], bytes=a["bytes"],
+                         current=bool(on_server and live_id == it["id"])))
     for name in PATTERNS:
         out.append(entry("pattern", name, knobs=pattern_knob_schema(name)))
     return out
 
 
-def validate_show_spec(spec, fx_catalog: dict) -> dict:
+def validate_show_spec(spec, fx_catalog: dict, catalog: Catalog) -> dict:
     """Shape-check a show request / preset body without touching a board:
     kind, name, knobs (coerced for fx; parsed for pattern), optional panel.
     Returns the normalized spec; raises ApiError 400."""
@@ -952,6 +1313,11 @@ def validate_show_spec(spec, fx_catalog: dict) -> dict:
                 out["knobs"][key] = fxsim.knob_coerce(schema[key], value)
             except ValueError as exc:
                 raise ApiError(400, f"{key}: {exc}") from exc
+    elif kind == "catalog":
+        if catalog.get(name) is None:
+            raise ApiError(400, f"no catalog entry {name!r}; GET /catalog lists them")
+        if knobs:
+            raise ApiError(400, "catalog takes no knobs")
     elif knobs:
         raise ApiError(400, f"{kind} takes no knobs")
     panel = spec.get("panel")
@@ -960,7 +1326,7 @@ def validate_show_spec(spec, fx_catalog: dict) -> dict:
     return out
 
 
-def run_show(store: Store, spec: dict, wait_s: float) -> tuple[int, dict]:
+def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog) -> tuple[int, dict]:
     """Put one thing on the panel and wait up to wait_s for evidence that it
     landed. `spec` comes from validate_show_spec.
 
@@ -978,10 +1344,17 @@ def run_show(store: Store, spec: dict, wait_s: float) -> tuple[int, dict]:
     result = {"panel": store.panel.id, "kind": kind, "name": name, "knobs": knobs}
     with store.change:
         seq0 = store.slots_seq
-    if kind == "pattern":
-        params = dict(knobs)
-        params["test"] = name
-        snap = store.bake(params)
+    if kind in ("pattern", "catalog"):
+        if kind == "pattern":
+            params = dict(knobs)
+            params["test"] = name
+            snap = store.bake(params)
+        else:
+            path = catalog.asset(name, store.panel.id)
+            if path is None:
+                raise ApiError(400, f"catalog entry {name!r} has no {store.panel.geometry} "
+                                    f"asset for {store.panel.id}")
+            snap = store.upload(path.read_bytes(), source=f"catalog:{name}")
         result.update({"etag": snap.etag, "bytes": len(snap.data), "seconds": snap.seconds})
 
         def landed():
@@ -1053,6 +1426,7 @@ class Handler(BaseHTTPRequestHandler):
     fx: dict            # fxsim.fx_catalog(): what GET /fx serves
     previewer: Previewer
     presets: Presets
+    catalog: Catalog
 
     # ---- plumbing ----------------------------------------------------------
 
@@ -1124,6 +1498,13 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 2 and parts[0] == "presets":
                 self._preset(unquote(parts[1]))
                 return
+            if len(parts) == 2 and parts[0] == "catalog":
+                self._catalog_item(unquote(parts[1]))
+                return
+            if len(parts) == 3 and parts[0] == "pattern" and parts[2] == "preview.gif" \
+                    and self.command == "GET":
+                self._pattern_preview(unquote(parts[1]))
+                return
             self._json(404, {"error": f"no route for {self.command} {path}"})
         except ApiError as exc:
             self._error(exc)
@@ -1143,6 +1524,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/fx": self._fx,
                 "/shows": self._shows_all,
                 "/presets": self._presets_list,
+                "/catalog": self._catalog,
                 # The M4's deployed firmware predates panel-scoped paths and
                 # the board has no OTA path: same handlers, one hop earlier.
                 "/current.gif": lambda: self._get_gif(self._legacy_store()),
@@ -1153,6 +1535,7 @@ class Handler(BaseHTTPRequestHandler):
                 "stream": self._stream,
                 "status": self._status_one,
                 "shows": self._shows_one,
+                "now.gif": self._now_gif,
             },
         )
 
@@ -1383,12 +1766,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(202, store.set_knob(name, key, value))
 
     def _shows_all(self):
-        self._json(200, {"panels": {p.id: shows_for(self.bakery.stores[p.id], self.fx)
+        self._json(200, {"panels": {p.id: shows_for(self.bakery.stores[p.id], self.fx, self.catalog)
                                     for p in PANELS},
                          "presets": self.presets.list()})
 
     def _shows_one(self, store: Store):
-        self._json(200, {"panel": store.panel.id, "shows": shows_for(store, self.fx),
+        self._json(200, {"panel": store.panel.id, "shows": shows_for(store, self.fx, self.catalog),
                          "presets": self.presets.list()})
 
     def _post_show(self, store: Store):
@@ -1409,13 +1792,128 @@ class Handler(BaseHTTPRequestHandler):
             if spec.get("panel") not in (None, store.panel.id):
                 raise ApiError(400, f"preset {body['preset']!r} is pinned to "
                                     f"{spec['panel']}, not {store.panel.id}")
-            spec = validate_show_spec(spec, self.fx)  # re-check: fx/ may have changed
+            spec = validate_show_spec(spec, self.fx, self.catalog)  # re-check: fx/ may have changed
         else:
-            spec = validate_show_spec(body, self.fx)
-        status, result = run_show(store, spec, float(wait))
+            spec = validate_show_spec(body, self.fx, self.catalog)
+        status, result = run_show(store, spec, float(wait), self.catalog)
         if "preset" in body:
             result["preset"] = body["preset"]
         self._json(status, result)
+
+    def _catalog(self):
+        self._json(200, {"items": self.catalog.public(),
+                         "panels": {p.id: {"geometry": p.geometry} for p in PANELS}})
+
+    def _query(self) -> dict:
+        return dict(parse_qsl(self.path.split("?", 1)[1] if "?" in self.path else ""))
+
+    def _send_gif(self, data: bytes, cache: str = "max-age=3600"):
+        etag = _etag(data)
+        headers = (("ETag", etag), ("Cache-Control", cache))
+        if etag_matches(self.headers.get("If-None-Match"), etag):
+            self._respond(304, b"", "image/gif", headers)
+            return
+        self._respond(200, data, "image/gif", headers)
+
+    def _catalog_item(self, leaf: str):
+        """/catalog/<id>.gif (GET the panel's asset via ?panel=, PUT a new
+        one), /catalog/<id>.py (GET/PUT the generator source), /catalog/<id>
+        (GET the entry, PUT its metadata, DELETE it). Uploads land in the
+        writable root on the PVC; this is how a visual hermes just rendered
+        becomes part of the library everyone picks from."""
+        if leaf.endswith(".gif"):
+            item_id = leaf[:-4]
+            if self.command == "GET":
+                panel = resolve_panel(self._query().get("panel", LEGACY_PANEL))
+                path = self.catalog.asset(item_id, panel.id)
+                if path is None:
+                    if self.catalog.get(item_id) is None:
+                        raise ApiError(404, f"no catalog entry {item_id!r}")
+                    raise ApiError(404, f"{item_id!r} has no asset for {panel.id}")
+                self._send_gif(path.read_bytes())
+            elif self.command == "PUT":
+                data = self._read_body(max(p.cap for p in PANELS))
+                item = self.catalog.put_gif(item_id, data)
+                self._json(200, {"id": item_id,
+                                 "item": {k: v for k, v in item.items() if not k.startswith("_")}})
+            else:
+                raise ApiError(405, "catalog assets take GET and PUT")
+        elif leaf.endswith(".py"):
+            item_id = leaf[:-3]
+            if self.command == "GET":
+                path = self.catalog.source(item_id)
+                if path is None:
+                    raise ApiError(404, f"no source for {item_id!r}")
+                self._respond(200, path.read_bytes(), "text/x-python; charset=utf-8")
+            elif self.command == "PUT":
+                self.catalog.put_source(item_id, self._read_body(256 * 1024))
+                self._json(200, {"id": item_id, "source": True})
+            else:
+                raise ApiError(405, "catalog sources take GET and PUT")
+        else:
+            item_id = leaf
+            if self.command == "GET":
+                item = self.catalog.get(item_id)
+                if item is None:
+                    raise ApiError(404, f"no catalog entry {item_id!r}")
+                self._json(200, {k: v for k, v in item.items() if not k.startswith("_")})
+            elif self.command == "PUT":
+                try:
+                    meta = json.loads(self._read_body(MAX_JSON_BYTES))
+                except ValueError as exc:
+                    raise ApiError(400, "body is not JSON") from exc
+                item = self.catalog.put_meta(item_id, meta)
+                self._json(200, {k: v for k, v in item.items() if not k.startswith("_")})
+            elif self.command == "DELETE":
+                self.catalog.delete(item_id)
+                self._json(200, {"id": item_id, "deleted": True})
+            else:
+                raise ApiError(405, "catalog entries take GET, PUT, DELETE")
+
+    def _pattern_preview(self, name: str):
+        """GET /pattern/<name>/preview.gif?panel=<panel>: a 2 s bake."""
+        if name not in PATTERNS:
+            raise ApiError(404, f"no pattern {name!r}; have {', '.join(PATTERNS)}")
+        panel = resolve_panel(self._query().get("panel", LEGACY_PANEL))
+        self._send_gif(self.previewer.render_pattern(name, panel, self.bakery.bake_lock))
+
+    def _now_gif(self, store: Store):
+        """What the panel is showing right now, as a GIF the UI can put in
+        front of the user: the simulator for an effect (with the board's
+        live knob values), the board's own playlist file for a gif slot, the
+        served loop for `server`, a black frame for `black`. 404 when the
+        server knows nothing yet (never baked, never reported)."""
+        now = store.now()
+        if now is None:
+            raise ApiError(404, f"nothing known about what {store.panel.id} shows: "
+                                f"never baked and no slot report")
+        kind, name = now["kind"], now["name"]
+        hdr = (("X-Now", f"{kind} {name}"),)
+        if kind == "server":
+            snap = store.snapshot
+            if snap is None:
+                raise ApiError(404, f"{store.panel.id} is on its server slot but "
+                                    f"nothing is baked yet")
+            data = snap.data
+        elif kind == "fx":
+            if name not in self.fx:
+                raise ApiError(404, f"{store.panel.id} runs effect {name!r}, which "
+                                    f"fx/ here does not have; no preview")
+            data = self.previewer.render(name, store.knobs.get(name, {}))
+        elif kind == "gif":
+            path = self.catalog.flash_gif(name, store.panel.id)
+            if path is None:
+                raise ApiError(404, f"{store.panel.id} plays its own gif {name!r}, "
+                                    f"which the catalog does not hold")
+            data = path.read_bytes()
+        else:  # black
+            data = black_gif(store.panel.width, store.panel.height)
+        etag = _etag(data)
+        headers = hdr + (("ETag", etag), ("Cache-Control", "no-cache"))
+        if etag_matches(self.headers.get("If-None-Match"), etag):
+            self._respond(304, b"", "image/gif", headers)
+            return
+        self._respond(200, data, "image/gif", headers)
 
     def _presets_list(self):
         self._json(200, {"presets": self.presets.list()})
@@ -1431,7 +1929,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self._read_body(MAX_JSON_BYTES))
             except ValueError as exc:
                 raise ApiError(400, "body is not JSON") from exc
-            spec = validate_show_spec(body, self.fx)
+            spec = validate_show_spec(body, self.fx, self.catalog)
             self._json(200, {"name": name, "preset": self.presets.put(name, spec)})
         elif self.command == "DELETE":
             self.presets.delete(name)
@@ -1555,6 +2053,8 @@ def main():
     Handler.previewer = Previewer(fx_catalog)
     Handler.presets = Presets(data_dir / "presets.json")
     Handler.presets.load()
+    Handler.catalog = Catalog(SEED_CATALOG_DIR, data_dir / "catalog")
+    Handler.catalog.load()
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     log("[serve] led-visualsgen on http://%s:%d (data %s, ui %d bytes)"
