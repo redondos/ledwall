@@ -422,6 +422,9 @@
     fx: {},              // name -> {size,fps,doc,knobs}
     target: "",          // the selected panel id; exactly one, never "both"
     tab: "gifs",
+    /* Which section was last open per panel, so returning to a panel returns
+       to the thing you were doing on it. Mirrored into localStorage. */
+    tabs: {},            // id -> tab key
     views: new Map(),    // id -> {img, key, cap refs}
     say: {},             // id -> {text, bad} shown under that panel
     busy: {},            // id -> true while a show is in flight
@@ -440,6 +443,32 @@
     pattern: {},         // id -> {name, key}
     timer: 0,
   };
+
+  /* The two choices worth remembering across a reload: which panel you had
+     selected and which section was open on it. Nothing else here is state the
+     page owns — the rest comes from the server. Storage is wrapped because it
+     throws in private windows and under file://, and a page that cannot
+     remember is still a working page. */
+  const PREFS_KEY = "ledwall.ui.v1";
+
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(PREFS_KEY);
+      const p = raw ? JSON.parse(raw) : null;
+      return p && typeof p === "object" ? p : {};
+    } catch (e) { return {}; }
+  }
+
+  let prefsTarget = "";   // last value written, so a render is not a read
+
+  function savePrefs() {
+    prefsTarget = state.target;
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({
+        target: state.target, tabs: state.tabs,
+      }));
+    } catch (e) { /* remembering is a convenience, never a requirement */ }
+  }
 
   /* ------------------------------------------------------------- helpers */
 
@@ -602,6 +631,9 @@
   function selectPanel(id) {
     if (state.target === id) return;
     state.target = id;
+    /* Back to whatever you were last doing on this panel, not to whatever the
+       other panel happened to be showing. */
+    state.tab = state.tabs[id] || state.tab;
     state.views.forEach((v, key) => {
       v.card.setAttribute("aria-pressed", String(key === id));
     });
@@ -881,6 +913,12 @@
     const id = state.target;
     const tabs = tabsFor(id);
     if (!tabs.some((t) => t[0] === state.tab)) state.tab = tabs[0][0];
+    /* Recorded after validation, so a tab that does not exist on this panel
+       is never what gets remembered. Only writes when something moved. */
+    if (state.tabs[id] !== state.tab || prefsTarget !== id) {
+      state.tabs[id] = state.tab;
+      savePrefs();
+    }
 
     const host = $("tabs");
     host.textContent = "";
@@ -2147,7 +2185,22 @@
         "The server did not answer /panels. Reload when it is back."));
       return;
     }
-    state.target = state.registry[0].id;
+    /* Pick up where the last visit left off. A remembered panel is honoured
+       only if the server still lists it, and a remembered section only if
+       that panel still has it — renderLibrary re-validates below, so a panel
+       that lost its Live tab falls back instead of painting an empty pane. */
+    const prefs = loadPrefs();
+    const known = state.registry.some((p) => p.id === prefs.target);
+    state.target = known ? prefs.target : state.registry[0].id;
+    state.tabs = {};
+    if (prefs.tabs && typeof prefs.tabs === "object") {
+      /* Only for panels the server still lists, so a retired panel's section
+         does not sit in storage forever. */
+      state.registry.forEach((p) => {
+        if (typeof prefs.tabs[p.id] === "string") state.tabs[p.id] = prefs.tabs[p.id];
+      });
+    }
+    state.tab = state.tabs[state.target] || state.tab;
     buildPanels();
     await Promise.all([loadCatalog(), loadFx()]);
     await Promise.all(state.registry.map((p) => loadShows(p.id)));

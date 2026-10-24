@@ -1831,6 +1831,14 @@ returned instead.
   in-cluster. Reads never take that lock, and each panel's held `/stream`s
   wait on their own Condition that only their own publish notifies — verified
   by holding both and baking one: the other stayed silent.
+- The web UI remembers **which panel you had selected and which section was
+  open on it**, per panel, in `localStorage` under `ledwall.ui.v1` (0.8.2) —
+  opening the page lands where you left it instead of on `m4` + GIFs every
+  time. Both halves are re-validated against the server on load: an unlisted
+  panel falls back to the first one, a section that panel does not have (the
+  M4 has no Effects or Live tab) falls back to its first, and unparseable
+  storage is ignored. Nothing else in the page is remembered; everything else
+  comes from `/status` and `/shows`.
 
 ### Build and push
 
