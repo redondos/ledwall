@@ -1,0 +1,6 @@
+# Pinned CircuitPython library bundle and the libraries code.py imports from
+# it (scripts/fetch-bundle.sh fetches and checks; deploy.sh copies them).
+# 10.x-mpy matches the CircuitPython 10.3.0 firmware in firmware/.
+bundle 10.x-mpy 20260825
+adafruit_connection_manager
+adafruit_requests

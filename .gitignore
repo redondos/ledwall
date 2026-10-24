@@ -32,3 +32,6 @@ settings.toml
 matrix-stream/touchdesigner/*.[0-9].toe
 matrix-stream/touchdesigner/*.[0-9][0-9].toe
 matrix-stream/touchdesigner/Backup/
+
+# CircuitPython library bundles fetched by scripts/fetch-bundle.sh (190 MB each).
+/bundles/

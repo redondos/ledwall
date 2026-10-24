@@ -61,20 +61,22 @@ case "$MODE" in
         ;;
     esac
 
-    # The CircuitPython library bundle is not in this repo (188 MB). Point
-    # CP_BUNDLE_LIB at the lib/ of the pinned release, or keep the old
-    # checkout's copy where it was.
-    BUNDLE=${CP_BUNDLE_LIB:-$HOME/src/projects/visuals/adafruit-led-screen/bundles/adafruit-circuitpython-bundle-10.x-mpy-20260825/lib}
+    # The CircuitPython library bundle is not in this repo (188 MB):
+    # scripts/fetch-bundle.sh downloads the release pinned in lib.txt into
+    # bundles/ (gitignored) on first use and verifies the libraries listed
+    # there exist. CP_BUNDLE_LIB overrides it with any lib/ directory.
+    BUNDLE=${CP_BUNDLE_LIB:-$(scripts/fetch-bundle.sh boards/matrixportal-s3/lib.txt --check)}
     [ -d "$BUNDLE" ] || {
-      echo "error: no bundle lib at $BUNDLE; set CP_BUNDLE_LIB to adafruit-circuitpython-bundle-10.x-mpy-20260825/lib" >&2
+      echo "error: no bundle lib at $BUNDLE" >&2
       exit 1
     }
     mkdir -p "$DEST/lib" "$DEST/fx"
     cp "$ROOT/boards/matrixportal-s3/boot.py" "$DEST/boot.py"
     cp "$ROOT/boards/matrixportal-s3/code.py" "$DEST/code.py"
     cp "$ROOT"/fx/*.py "$DEST/fx/"
-    cp "$BUNDLE/adafruit_connection_manager.mpy" "$DEST/lib/"
-    cp "$BUNDLE/adafruit_requests.mpy" "$DEST/lib/"
+    for LIB in $(grep -v '^bundle\|^#\|^[[:space:]]*$' "$ROOT/boards/matrixportal-s3/lib.txt"); do
+      if [ -d "$BUNDLE/$LIB" ]; then cp -R "$BUNDLE/$LIB" "$DEST/lib/"; else cp "$BUNDLE/$LIB.mpy" "$DEST/lib/"; fi
+    done
     rm -f "$DEST"/._* "$DEST"/fx/._*
     sync
     echo "[s3] code, boot configuration, fx effects and native-Wi-Fi libraries deployed"
