@@ -64,7 +64,7 @@ print("PROBE sock: Q1 poll cost %.3f ms/call (%d calls)"
       % ((time.monotonic() - t0) * 1000 / polls, polls))
 
 print("PROBE sock: waiting for the client now - run:")
-print("PROBE sock:   ./bridge/tcp-blast.py %s --port %d --semantics"
+print("PROBE sock:   boards/matrixportal-s3/tcp-blast.py %s --port %d --semantics"
       % (wifi.radio.ipv4_address, PORT))
 conn = None
 deadline = time.monotonic() + 30

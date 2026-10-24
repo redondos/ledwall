@@ -1,18 +1,9 @@
-#!/usr/bin/env -S uv run --quiet
-# /// script
-# requires-python = ">=3.11"
-# dependencies = [
-#     "numpy>=1.26",
-#     "pillow>=10.0",
-#     "pyserial>=3.5",
-# ]
-# ///
-"""led-visualsgen — bake bridge.py patterns into GIF loops for both LED panels.
+"""led-visualsgen — bake ledwall.gen patterns into GIF loops for both LED panels.
 
 This is modality 2 of the LED pipeline. Modality 1 is the Mac-tethered USB
-stream (`bridge/bridge.py`, untouched); modality 3 is each device's own flash
+stream (`ledwall` on the Mac, untouched); modality 3 is each device's own flash
 playlist. Here, something upstream (hermes, or a human in the web UI) asks for
-a pattern, this service renders it with *the very same generators* bridge.py
+a pattern, this service renders it with *the very same generators* the bridge
 streams over USB (imported, never forked), and each MatrixPortal holds
 `GET /p/<panel>/stream` open over WiFi: the server pushes a one-line
 `NEW <etag>` the moment a bake lands, and that panel fetches its own
@@ -66,9 +57,9 @@ self-report. Writes are tmp-file + os.replace, so a reader never sees a
 half-written GIF. A pre-0.3.0 flat layout is migrated into `m4/` on startup.
 
 Concurrency: ThreadingHTTPServer, but ONE lock serializes every bake across
-both panels. That is not conservatism — `bridge.configure_panel()` mutates
+both panels. That is not conservatism — `geometry.configure_panel()` mutates
 module-global geometry, so two concurrent bakes at different sizes would race
-on `bridge.WIDTH`. A bake is ~0.2s, the only writers are hermes and a human,
+on `geometry.WIDTH`. A bake is ~0.2s, the only writers are hermes and a human,
 and a `targets: both` request bakes twice in sequence under that one lock.
 Reads never take it (served bytes are an immutable in-memory snapshot), and
 /stream waiters sit in a per-panel Condition the publish path notifies.
@@ -82,7 +73,6 @@ import io
 import json
 import os
 import re
-import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -90,27 +80,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-# bridge.py is the pattern source of truth: same generators, same exact-loop
-# math, same GIF exporter the flash playlist was built with. Import it from
-# its sibling directory rather than duplicating a single line of it. The
-# container mirrors this layout (/app/bridge/bridge.py, /app/visualsgen/server.py)
-# so there is exactly one path resolution to reason about.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bridge"))
-import bridge  # noqa: E402
+from PIL import Image, ImageSequence
 
-from PIL import Image, ImageSequence  # noqa: E402
+# ledwall.gen is the pattern source of truth: same generators, same exact-loop
+# math, same GIF exporter the flash playlist was built with. The package is
+# installed into the image (and into uv's project env locally), so there is
+# no path to resolve.
+from ledwall import gen, geometry
 
-# bridge.py's font list is macOS-only; on Linux it would silently fall back to
-# PIL's ~6px bitmap default and render unreadable captions. Appending (not
-# replacing) keeps the Mac behaviour identical: _find_font returns the first
-# path that loads, so macOS still wins on macOS.
-bridge._FONT_CANDIDATES += (
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-)
-
-PATTERNS = ("particles", "fire", "plasma", "sweep", "text")
-BACKGROUNDS = ("plasma", "sweep", "fire", "particles")
+PATTERNS = gen.PATTERNS
+BACKGROUNDS = gen.BACKGROUNDS
 
 # Served at GET /. Lives beside this file and is COPYied into the image.
 UI_FILE = Path(__file__).resolve().parent / "ui.html"
@@ -132,7 +111,7 @@ class Panel:
 
     @property
     def geometry(self) -> str:
-        """The key bridge.PANELS uses — the same string in both codebases."""
+        """The key geometry.PANELS uses — the same string in both codebases."""
         return "%dx%d" % (self.width, self.height)
 
     def info(self) -> dict:
@@ -186,12 +165,12 @@ def _norm(name: str) -> str:
 def _build_index() -> dict[str, Panel]:
     index: dict[str, Panel] = {}
     for panel in PANELS:
-        if panel.geometry not in bridge.PANELS:
+        if panel.geometry not in geometry.PANELS:
             # Fail at import, not at the first bake: a geometry this server
-            # advertises but bridge.py cannot render is a packaging error.
+            # advertises but ledwall.gen cannot render is a packaging error.
             raise RuntimeError(
-                "panel %s is %s, which bridge.py does not know (%s)"
-                % (panel.id, panel.geometry, ", ".join(bridge.PANELS))
+                "panel %s is %s, which ledwall.gen does not know (%s)"
+                % (panel.id, panel.geometry, ", ".join(geometry.PANELS))
             )
         for key in (panel.id,) + panel.aliases:
             key = _norm(key)
@@ -375,7 +354,7 @@ class Store:
         self.meta = data_dir / "current.json"
         self.scratch = data_dir / "bake.scratch.gif"
         self.device_file = data_dir / "device.json"
-        # Shared across panels: bridge.py's geometry is process-global.
+        # Shared across panels: ledwall's geometry is process-global.
         self._bake_lock = bake_lock
         self._device_lock = threading.Lock()
         self.change = threading.Condition()  # this panel's /stream waiters
@@ -554,8 +533,8 @@ class Store:
             try:
                 # Process-global geometry, so it is set inside the lock and
                 # immediately before the render that reads it.
-                bridge.configure_panel(self.panel.geometry)
-                bridge.export_gif(
+                geometry.configure_panel(self.panel.geometry)
+                gen.export_gif(
                     str(self.scratch),
                     params["test"],
                     params["text"],
@@ -633,7 +612,7 @@ class Bakery:
 
 
 def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
-    """Validate a pattern payload into bridge.export_gif arguments.
+    """Validate a pattern payload into gen.export_gif arguments.
 
     `scoped` marks the per-panel route, where the target comes from the path:
     a `targets` field there is a caller bug worth naming, not something to
@@ -693,7 +672,7 @@ def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
         raise ApiError(400, "colors must be between 2 and 256")
 
     # seconds=None means "one exact loop" for periodic patterns and 6s for the
-    # aperiodic ones (fire, marquee text), which bridge wraps with a crossfade.
+    # aperiodic ones (fire, marquee text), which export_gif wraps with a crossfade.
     params = {"test": test, "text": text, "bg": bg, "seconds": seconds,
               "fps": float(fps), "colors": colors}
     return params, raw.get("targets")
@@ -1049,9 +1028,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, payload, (("ETag", snap.etag),))
 
 
-# v2 seam (deliberately not implemented here): live OPC ingest. bridge.py
-# already has the pieces — `bridge.opc_reader(listen, port, mailbox, stats)`
-# fills a `bridge.LatestFrame` mailbox with RGB565 frames from any OPC sender.
+# v2 seam (deliberately not implemented here): live OPC ingest. ledwall.sink
+# already has the pieces — `opc_reader(listen, port, mailbox, stats)`
+# fills a `LatestFrame` mailbox with RGB565 frames from any OPC sender.
 # A v2 would run that reader on a thread, accumulate frames, and offer them as
 # a bakeable source alongside the generators; nothing in this file needs to
 # change to allow it. Deliberately absent: the devices play GIFs from flash and

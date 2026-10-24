@@ -5,7 +5,7 @@
 #   ./run-bridge.sh --test plasma              # standalone test animation
 #   ./run-bridge.sh --panel 64x64 --tcp 198.51.100.195   # S3 over WiFi
 #
-# Extra args pass straight through to bridge.py (--port, --tcp, --fps, ...).
+# Extra args pass straight through to `ledwall` (--port, --tcp, --fps, ...).
 # Restarts the bridge if it dies (device unplugged, serial error, board reset)
 # and keeps retrying until the device comes back. Ctrl-C exits cleanly.
 
@@ -34,7 +34,7 @@ while :; do
         continue
     fi
 
-    uv run --quiet bridge/bridge.py "$@"
+    uv run --quiet ledwall "$@"
     code=$?
     [ "$code" -eq 0 ] && exit 0   # clean exit (Ctrl-C)
 

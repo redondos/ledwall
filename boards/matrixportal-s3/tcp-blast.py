@@ -4,8 +4,8 @@
 # ///
 """Blast bytes at boards/matrixportal-s3/probe_tcp.py to measure the S3's TCP inbound rate.
 
-    ./bridge/tcp-blast.py 198.51.100.195            # one 6 s run
-    ./bridge/tcp-blast.py 198.51.100.195 --runs 4   # one run per probe buffer
+    boards/matrixportal-s3/tcp-blast.py 198.51.100.195            # one 6 s run
+    boards/matrixportal-s3/tcp-blast.py 198.51.100.195 --runs 4   # one run per probe buffer
 
 Pairs with `probe_tcp.py`, which reports the *device-side* rate. This end
 reports what the socket accepted, which is the upper bound: TCP buffering

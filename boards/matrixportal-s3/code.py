@@ -14,7 +14,7 @@
 #             a *new* etag lands. Never runs while a USB host is attached --
 #             the Mac owns the flash then, and modalities 1+3 are the point
 #             of that cable.
-#   stream -- live frames from bridge.py over EITHER transport: usb_cdc.data
+#   stream -- live frames from the bridge over EITHER transport: usb_cdc.data
 #             (~57 KB/s, this board's measured USB CDC ceiling) or a TCP
 #             socket the board listens on (517 KB/s measured 2026-09-02 with
 #             boards/matrixportal-s3/probe_tcp.py, ~9x the USB path, which is the whole
@@ -378,7 +378,7 @@ def status_line():
     any request, an SSID that mapped to no server) never reach flash — a
     read-only filesystem is itself one of the causes. The socket always
     works, so the socket is the console. Frame senders never read, so the
-    banner is invisible to bridge.py.
+    banner is invisible to the bridge.
     """
     try:
         ro = storage.getmount("/").readonly

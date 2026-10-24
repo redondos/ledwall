@@ -196,10 +196,10 @@ import socket; socket.create_connection(('$S3_HOST',5001),timeout=5).close(); pr
 ./boards/matrixportal-s3/s3-console.py --for 11 read
 
 # live TCP stream; expect device-side 'rx ~30 fps (tcp)'
-uv run bridge/bridge.py --panel 64x64 --tcp "$S3_HOST" --test particles --fps 30
+uv run ledwall --panel 64x64 --tcp "$S3_HOST" --test particles --fps 30
 
 # USB path regression (expect ~6.9 fps, unchanged)
-uv run bridge/bridge.py --panel 64x64 --port /dev/cu.usbmodem<UID>1 --test text --text "USB OK"
+uv run ledwall --panel 64x64 --port /dev/cu.usbmodem<UID>1 --test text --text "USB OK"
 
 # M4 assets untouched
 cmp boards/matrixportal-m4/code.py ../backups/CIRCUITPY-20260825-pre10x/code.py
@@ -225,7 +225,7 @@ Every item below is a code change in this same commit, not an intention.
 | `out` fps reported undelivered frames | `Sink.write()` returns delivery; `main()` counts only real sends |
 | Socket semantics guessed | `boards/matrixportal-s3/probe_socket.py` measures accept/EAGAIN/slice/close; `src_read` cites the measured errnos |
 | Throughput theories retried | Both recorded above as tested-and-rejected, in `README.md` too |
-| Piped video restarts mutely from frame 0 | `bridge.py` `frames()`: prints frame count, cause and the fetch command when a piped source ends mid-playback |
+| Piped video restarts mutely from frame 0 | `VideoSource.frames()` (`ledwall/gen/video.py`): prints frame count, cause and the fetch command when a piped source ends mid-playback |
 | `duty` documented as a CPU cost | `README.md`: corrected to brightness / panel-current proxy, which is what the docstring always said |
 
 One implementation detail worth flagging, because it was *not* what I planned:

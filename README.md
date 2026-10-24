@@ -12,7 +12,7 @@ Drive the Adafruit Matrix Portal M4 (64×32 HUB75 matrix) from
 serial** instead of WiFi.
 
 ```
-Chromatik ──OPC/TCP (localhost:7890)──▶ bridge.py ──USB CDC serial──▶ MatrixPortal M4
+Chromatik ──OPC/TCP (localhost:7890)──▶ ledwall  ──USB CDC serial──▶ MatrixPortal M4
  (any OPC sender)                       (Mac, uv)    4 KB RGB565/frame   (CircuitPython 10.2.1)
 ```
 
@@ -42,7 +42,7 @@ on this hardware (2026-08-15 → 09-02); the deep dives live in the linked
 sections.
 
 ```
-1 · tethered    Chromatik/any OPC ─TCP :7890─▶ bridge.py ─USB CDC, 4 KB RGB565/frame─▶ framebuffer   30-50 fps
+1 · tethered    Chromatik/any OPC ─TCP :7890─▶ ledwall ─USB CDC, 4 KB RGB565/frame─▶ framebuffer   30-50 fps
                 ffmpeg/yt-dlp ─--video──────▶    (Mac)
 2 · server      led-picker (hermes ns) ──┐
                 hermes led-display skill ─┼─POST /pattern {targets}─▶ led-visualsgen ─held GET /p/<id>/stream: "NEW" | "CTL fx NAME"─▶ code.py
@@ -138,12 +138,12 @@ function, not a closure.
   live video is USB-tethered (modality 1) and untethered content is a baked
   GIF played from flash, announced over one mostly-idle TCP stream.
 - Chromatik's free license caps network output at 1,000 px; the fixture is
-  32×16 and `bridge.py` upscales 2× to the panel's 2,048.
+  32×16 and the bridge upscales 2× to the panel's 2,048.
 - The flash is FAT with no wear leveling (~100k erases on hot sectors):
   content-hash etags make identical re-bakes free for four of the five
   generators (`fire` is unseeded — see [Flash wear](#flash-wear--the-pattern-to-avoid)),
   and nothing rebakes on a timer by design.
-- `bridge.py` is the single source of pattern truth: the server imports its
+- `ledwall.gen` is the single source of pattern truth: the server imports its
   generators and renders each panel at its own geometry, so there is exactly
   one copy of the exact-loop math — a `particles` bake reproduces
   `catalog/gifs/0-particles.gif` exactly when it runs on the architecture that baked
@@ -165,15 +165,15 @@ function, not a closure.
 | `fx/ripples.py` | MatrixPortal **S3** | Dark water at native 64×64: wave equation over three rotated buffers, raindrop rings and a relocating wave maker, slope-lit so only crests carry light. Its docstring holds the allocation rules every effect must follow (the `x[:] = ndarray` copy and `np.clip` each cost 300 ms at this size). |
 | `fx/aurora.py` | MatrixPortal **S3** | Separable aurora: 1-D curtain and ray rows (cheap sines) broadcast in place against fixed vertical profiles, soft-clamped in place (no `np.clip`); palette carries height as eight colour bands × 32 levels. v1 read as black — two squared floors multiplied; the docstring keeps the numbers. |
 | `boards/matrixportal-s3/s3-console.py` | Mac | Console/REPL/reset for the S3 over the web workflow, which is its only console. `--for SECONDS` captures periodic output that `--seconds` structurally cannot see. |
-| `boards/matrixportal-s3/probe_tcp.py` | MatrixPortal **S3** | Throughput probe: how fast can native WiFi take frames? Answered 517 KB/s, which is why the TCP transport exists. Run from the REPL, paired with `bridge/tcp-blast.py`. |
+| `boards/matrixportal-s3/probe_tcp.py` | MatrixPortal **S3** | Throughput probe: how fast can native WiFi take frames? Answered 517 KB/s, which is why the TCP transport exists. Run from the REPL, paired with `boards/matrixportal-s3/tcp-blast.py`. |
 | `boards/matrixportal-s3/probe_socket.py` | MatrixPortal **S3** | Semantics probe: what do `accept`/`recv_into`/close actually *do* on this build? Every branch in `src_read` cites its measured answers rather than guessing errnos. |
 | `boards/matrixportal-s3/settings.toml.example` | MatrixPortal **S3** | Template: WiFi keys, web API password, optional 64×64 server URL, optional `MATRIX_STREAM_PORT`, optional `WIFI_<n>_*` fallback networks (scan once, join the strongest known SSID; per-network server, none = server mode off — the home VIP does not exist elsewhere and the public name is behind Cloudflare Access, which boards cannot answer). |
 | `boards/matrixportal-s3/deploy.sh` | Mac | Flashes the pinned S3 UF2, deploys code/libs to a verified S3 volume over USB, **pushes** `code.py`/`fx/*.py` over WiFi with readback when the board is wall-powered, and restarts it over WiFi (delegating to `s3-console.py reset`, which verifies). Refuses any volume that is not a MatrixPortal S3. |
-| `bridge/bridge.py` | Mac | OPC/TCP server → RGB565 conversion/upscale → frame sink, plus two other frame sources: built-in test animations and `--video` (ffmpeg-decoded file/stream/page URL, see [Playing video](#playing-video)). The sink is USB serial by default or `--tcp HOST[:PORT]` for the S3's fast path. Self-contained `uv` script (pyserial, numpy, pillow); `--video` also needs ffmpeg, and yt-dlp for page URLs. |
-| `bridge/tcp-blast.py` | Mac | Drives the two probes above: `--runs 4` for the throughput sweep, `--semantics` for the socket questions. Diagnostics only; not in the frame path. |
-| `visualsgen/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery for **both** panels: imports `bridge.py`'s generators, bakes each target at its own geometry on `POST /pattern {targets}`, serves `GET /p/<panel>/current.gif` with a strong ETag and pushes `NEW` over a held `GET /p/<panel>/stream` the moment that panel's bake lands. 0.4.0: `POST /p/<panel>/ctl` relays the S3's control-port grammar down the same stream as `CTL` lines, and `/status` carries the board's reported carousel. See [Server (led-visualsgen)](#server-led-visualsgen). |
+| `ledwall/` | Mac + k8s | The Python package: `ledwall.gen` (pattern renderers, `VideoSource`, GIF baking — pure, no board), `ledwall.sink` (USB serial, the S3's TCP port, the OPC server), `ledwall.geometry` (panel profiles, the process-wide frame geometry) and `ledwall.cli` — the `ledwall` command: OPC/TCP server → RGB565 conversion/upscale → frame sink, plus two other frame sources: built-in test animations and `--video` (ffmpeg-decoded file/stream/page URL, see [Playing video](#playing-video)). The sink is USB serial by default or `--tcp HOST[:PORT]` for the S3's fast path. `pyproject.toml` pins the deps (pyserial, numpy, pillow); `uv run ledwall …`; `--video` also needs ffmpeg, and yt-dlp for page URLs. |
+| `boards/matrixportal-s3/tcp-blast.py` | Mac | Drives the two probes above: `--runs 4` for the throughput sweep, `--semantics` for the socket questions. Diagnostics only; not in the frame path. |
+| `visualsgen/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery for **both** panels: imports `ledwall.gen`, bakes each target at its own geometry on `POST /pattern {targets}`, serves `GET /p/<panel>/current.gif` with a strong ETag and pushes `NEW` over a held `GET /p/<panel>/stream` the moment that panel's bake lands. 0.4.0: `POST /p/<panel>/ctl` relays the S3's control-port grammar down the same stream as `CTL` lines, and `/status` carries the board's reported carousel. See [Server (led-visualsgen)](#server-led-visualsgen). |
 | `visualsgen/ui.html` | k8s (`visuals/led-visualsgen`) | The web UI served at `GET /`: a card per panel with a pixel-scaled live preview, a Both/M4/S3 target selector, the bake form, an upload box and — once the board has reported — a row of buttons for its on-board effects and gifs. One self-contained file with no external asset — the pod's only egress is kube-dns, so anything remote would simply hang. |
-| `visualsgen/Dockerfile` | — | `linux/amd64` image for the above. Built from *this* directory, not from `visualsgen/` — it copies `bridge/bridge.py` in as well. |
+| `visualsgen/Dockerfile` | — | `linux/amd64` image for the above. Built from the repo root, not from `visualsgen/` — it copies the `ledwall/` package in as well. |
 | `run-bridge.sh` | Mac | Launcher: pre-flight checks + auto-restart on device unplug. |
 | `scripts/sync-gifs.sh` | Mac | Copies `gifs/*.gif` to the device's `/gifs/` playlist, with a flash-space check. |
 | `integrations/chromatik/fixtures/MatrixPortal.lxf` | Chromatik | Parameterized 64×32 grid fixture (installed to `~/Chromatik/Fixtures/`). |
@@ -185,10 +185,10 @@ function, not a closure.
 | `integrations/chromatik/sync-chromatik.sh` | Mac | Symlinks the repo's Chromatik assets (`integrations/chromatik/scripts/`, `images/banana.png`) into `~/Chromatik/`, and pulls/pushes the project file. Touches only what this project created. |
 | `integrations/chromatik/scripts/` | Chromatik | JavaScript patterns for `ScriptPattern`, linked in as `~/Chromatik/Scripts/matrix-stream`. `warm-particles.js` is the live-show twin of the GIF playlist's particle look; `warm-particles-s3.js` is its square 16×16 variant. |
 | `images/` | Chromatik | Art authored at the model's native 32×16 (`banana.png`), linked in as `~/Chromatik/Images/banana.png`. |
-| `integrations/touchdesigner/Example.toe` | TouchDesigner | The TD project, build 2025.33230: one COMP `/project1/banana64` renders a 64x64 LED-matrix loop of a banana sprite adrift in a starfield (boxPOP birth slab → sprinklePOP `vol` → particlePOP with zero drag → pointspriteMAT, flown +Z past a perspective camera), additively trailed, bloomed, over a crushed simplex3d nebula, graded. Deliverable TOPs: `matrix_out` and `out1` (both 64x64, opaque alpha = 4096 px for `bridge.py`); `preview_up` is 8x blow-up for humans. Custom pars on `banana64` (shortcut B64) tune Res/Brightness/Gamma and Bananascale/Spin/Trail/Bloom/Sparkcolor/Count/Speed/Sparksize; in-COMP docs in `agents_md` textDAT. Costs 0.8% of 60fps budget, duty 0.13. The camera projection is load-bearing, not decoration: screen speed goes as 1/depth (measured 9x near-vs-far spread), and switching to ortho cuts frame-to-frame motion energy 22x to a nearly frozen field. Wire `integrations/td/opc_out.py`'s SOURCE to `matrix_out`; note OPC port takes one sender (stop Chromatik first). |
+| `integrations/touchdesigner/Example.toe` | TouchDesigner | The TD project, build 2025.33230: one COMP `/project1/banana64` renders a 64x64 LED-matrix loop of a banana sprite adrift in a starfield (boxPOP birth slab → sprinklePOP `vol` → particlePOP with zero drag → pointspriteMAT, flown +Z past a perspective camera), additively trailed, bloomed, over a crushed simplex3d nebula, graded. Deliverable TOPs: `matrix_out` and `out1` (both 64x64, opaque alpha = 4096 px for the bridge); `preview_up` is 8x blow-up for humans. Custom pars on `banana64` (shortcut B64) tune Res/Brightness/Gamma and Bananascale/Spin/Trail/Bloom/Sparkcolor/Count/Speed/Sparksize; in-COMP docs in `agents_md` textDAT. Costs 0.8% of 60fps budget, duty 0.13. The camera projection is load-bearing, not decoration: screen speed goes as 1/depth (measured 9x near-vs-far spread), and switching to ortho cuts frame-to-frame motion energy 22x to a nearly frozen field. Wire `integrations/td/opc_out.py`'s SOURCE to `matrix_out`; note OPC port takes one sender (stop Chromatik first). |
 | `integrations/touchdesigner/assets/banana.svg` | -- | The banana art, authored (not fetched) because every candidate found on Wikimedia Commons / Twemoji / Noto Emoji lacked a dark outline and dissolved against the particles at 64 px. SVG is source, 256x256 PNG is what TD loads (path relative to `project.folder`). Load-bearing design rules at this size: ~3px dark outline, flat fills, no drop shadow, face features >= 3px, geometry as a thick circular arc. Same yellow-crescent family as the existing 32x16 `images/banana.png` used by Chromatik. |
-| `integrations/td/opc_out.py` | TouchDesigner | OPC/TCP sender: any TOP → `bridge.py`'s OPC port, so TD joins Chromatik as a modality-1 frame source. Paste into a Text DAT, drive from an Execute DAT's `onFrameEnd`. Sends the panel's **native** resolution — TD has no pixel-count licence cap, so nothing is upscaled. |
-| `integrations/td/probe_opc.py` | Mac | Wire-format probe for the above, run against `bridge.py`'s real `opc_reader` with no TD and no hardware: proves the vertical flip, the OPC length field, and which pixel counts are accepted vs silently dropped. |
+| `integrations/td/opc_out.py` | TouchDesigner | OPC/TCP sender: any TOP → the bridge's OPC port, so TD joins Chromatik as a modality-1 frame source. Paste into a Text DAT, drive from an Execute DAT's `onFrameEnd`. Sends the panel's **native** resolution — TD has no pixel-count licence cap, so nothing is upscaled. |
+| `integrations/td/probe_opc.py` | Mac | Wire-format probe for the above, run against the bridge's real `opc_reader` with no TD and no hardware: proves the vertical flip, the OPC length field, and which pixel counts are accepted vs silently dropped. |
 | `integrations/td/td_safe_delete.py` | TouchDesigner | Guard for deleting TD operators from an agent session: literal names only (TD pattern chars refused), optional `expect=` snapshot that refuses deletes when parent's children have changed since snapshot (recoverable from stale snapshots if a COMP is created mid-session), every delete wrapped in `ui.undo.startBlock`/`endBlock` for recovery, and `/ui` / `/sys` / `/local` refused. Exists because a bare `for c in comp.children: c.destroy()` destroyed a COMP the user created during the session; all ten guard branches were forced against the live TD instance before it shipped. |
 | `integrations/td/twozero_preflight.sh` | Mac | Gate before opening an agent session against TouchDesigner: verifies the twozero hub answers on 40404, which project it is actually serving, the TD build floor, the `~/.claude.json` registration and port agreement, and who holds the agent slot. Exit 0 = safe to open a session. Checks its own instruments first, and every failure branch was exercised against stub hubs before it shipped. |
 | `docs/operations/` | — | Post-mortems. `incident-2026-09-02-matrixportal-s3-bringup.md` records the S3 bring-up: two overlapping dark-panel causes, three instruments that reported false negatives, two throughput theories tested and rejected, and what changed so they cannot recur. `incident-2026-09-04-s3-server-livelock.md` records a frozen S3 panel caused by `stream_service()` discarding a pending `NEW` on socket close: why the M4's `_available()` gate hid the same defect, why an earlier fix for the identical symptom guarded a different door, and why "repeating NEW" was indistinguishable from the bring-up's expected output. `incident-2026-09-02-twozero-mcp-session-ordering.md` records why an agent session opened before twozero's MCP server existed can never see TouchDesigner, the installer-scratch-project trap that looks like success, and a probe of mine that returned the right answer for the wrong reason. `incident-2026-09-02-td-blanket-destroy.md` records a bare-selector delete, the 9-minute stale snapshot behind it, the measured fact that an unwrapped `destroy()` from `td_execute_python` leaves no undo entry while the same call inside an undo block is recoverable, and the guard that shipped. |
@@ -250,7 +250,7 @@ Chromatik project are unchanged. The S3 has parallel assets:
 | `integrations/chromatik/fixtures/MatrixPortal.lxf` | `integrations/chromatik/fixtures/MatrixPortalS3.lxf` |
 | `integrations/chromatik/MatrixPortal.lxp` | `integrations/chromatik/MatrixPortalS3.lxp` |
 | OPC port 7890 | OPC port 7891 |
-| `bridge.py --panel 64x32` (default) | `bridge.py --panel 64x64` |
+| `ledwall --panel 64x32` (default) | `ledwall --panel 64x64` |
 
 ### Hardware and first flash
 
@@ -369,7 +369,7 @@ console reports `gif: 24.8 fps, worst frame 47 ms, worst gap +52 ms,
 ### The S3's USB CDC link caps at ~57 KB/s (measured 2026-09-02)
 
 Live USB streaming works on the S3, but not at the M4's rate. Measured on
-hardware with `bridge.py` reporting `out` fps:
+hardware with `ledwall` reporting `out` fps:
 
 | Frame payload | Device rate | Byte rate |
 |---|---|---|
@@ -412,7 +412,7 @@ reason this project chose USB serial — has native WiFi. The board listens on
 
 ```sh
 ./run-bridge.sh --panel 64x64 --tcp 198.51.100.195       # or matrixportal-s3.local
-uv run bridge/bridge.py --panel 64x64 --tcp $S3_HOST --test particles --fps 30
+uv run ledwall --panel 64x64 --tcp $S3_HOST --test particles --fps 30
 ```
 
 The board listens rather than dialling out, so the device needs no host
@@ -505,11 +505,11 @@ Chromatik Free's 1,000-output-pixel cap and the S3 bridge upscales 4× to
 The tempting 32×32 middle setting is 1,024 pixels and therefore does not fit
 the Free cap.
 
-Chromatik never talks to the board. It speaks OPC to `bridge.py` on
+Chromatik never talks to the board. It speaks OPC to the bridge on
 `127.0.0.1`, and only the bridge's own hop to the panel is wireless:
 
 ```
-Chromatik --OPC/TCP 127.0.0.1:7891-- bridge.py --TCP :5001 over WiFi-- S3
+Chromatik --OPC/TCP 127.0.0.1:7891-- ledwall --TCP :5001 over WiFi-- S3
 ```
 
 So the wireless run is one flag different - `--tcp <board-ip>` replaces
@@ -780,7 +780,7 @@ capacity, and every re-bake is another erase cycle on a board that has already
 had one [flash-corruption incident](HANDOFF.md). Prefer `--video`.
 
 ```sh
-uv run bridge/bridge.py --video clip.mp4 --video-fit cover --video-punch \
+uv run ledwall --video clip.mp4 --video-fit cover --video-punch \
     --gif catalog/gifs/5-clip.gif --gif-fps 20 --seconds 4 --gif-colors 64
 scripts/sync-gifs.sh
 ```
@@ -792,7 +792,7 @@ of ~1.34 MB — a 4 s clip at 20 fps/64 colours came out at 40 KB, but real
 footage dithers far worse than the synthetic patterns do.
 
 [Server mode](#server-mode-k8s) has the same flash cost *and* cannot bake video
-yet: the `led-visualsgen` image ships `bridge.py`'s generators but no ffmpeg or
+yet: the `led-visualsgen` image ships `ledwall.gen` but no ffmpeg or
 yt-dlp binary, so `POST /pattern` has no video source. There is no flash-free
 untethered path today — the board's WiFi route is capped at ~10 Hz by the
 ESP32SPI constraint in [Why this exists](#why-this-exists), which is why the
@@ -856,14 +856,14 @@ Then, with no Mac attached (or attached but not streaming), **UP** = next and
 Re-export or roll your own (no device needed):
 
 ```sh
-uv run bridge/bridge.py --test particles --gif catalog/gifs/0-particles.gif --gif-colors 32
-uv run bridge/bridge.py --test text --text "LAST CALL" --bg particles \
+uv run ledwall --test particles --gif catalog/gifs/0-particles.gif --gif-colors 32
+uv run ledwall --test text --text "LAST CALL" --bg particles \
     --gif catalog/gifs/1-lastcall-particles.gif --gif-colors 32
-uv run bridge/bridge.py --test text --text "LAST CALL" --bg sweep \
+uv run ledwall --test text --text "LAST CALL" --bg sweep \
     --gif catalog/gifs/2-lastcall-sweep.gif
-uv run bridge/bridge.py --test text --text "LAST CALL" --bg plasma \
+uv run ledwall --test text --text "LAST CALL" --bg plasma \
     --gif catalog/gifs/3-lastcall-plasma.gif --gif-colors 32
-uv run bridge/bridge.py --test text --text "LAST CALL" --bg fire \
+uv run ledwall --test text --text "LAST CALL" --bg fire \
     --gif catalog/gifs/4-lastcall-fire.gif --gif-colors 32
 ```
 
@@ -1209,7 +1209,7 @@ ln -sfn "$PWD/integrations/chromatik/scripts" ~/Chromatik/Scripts/matrix-stream
 // get_frame     {"bus":"cue","grid":8,"litThreshold":60}
 ```
 
-`integrations/chromatik/scripts/warm-particles.js` is the worked example: the JS port of `bridge.py`'s
+`integrations/chromatik/scripts/warm-particles.js` is the worked example: the JS port of `ledwall.gen`'s
 `_make_particles`, so the live show and the flash playlist share one look.
 
 What the environment actually provides (probed, because the shipped examples in
@@ -1402,8 +1402,8 @@ each twice at 64×32 and comparing etags:
 | `particles`, `plasma`, `sweep`, `text` | same etag → `304`, no flash write |
 | **`fire`** | **new etag every time → a flash erase every time** |
 
-`particles` seeds its RNG (`np.random.default_rng(7)`, `bridge.py:364`); the
-fire renderer calls `default_rng()` unseeded (`bridge.py:418`) and so draws
+`particles` seeds its RNG (`np.random.default_rng(7)` in `ledwall/gen/patterns.py`); the
+fire renderer calls `default_rng()` unseeded (same file) and so draws
 fresh entropy per bake. So the "identical rebake is free" escape hatch does
 **not** cover `fire`: a cron re-baking `fire` on an interval wears flash at
 the full rate even though the *request* never changes, which is the exact
@@ -1430,7 +1430,7 @@ The cheap proof of that, and its one honest caveat — a `particles` bake for
 
 | Where | bytes | file md5 |
 |---|---|---|
-| `bridge.py` direct, this Mac (arm64 darwin) | 172 372 | `0d02e4db…` |
+| `ledwall` direct, this Mac (arm64 darwin) | 172 372 | `0d02e4db…` |
 | `server.py`, this Mac (arm64 darwin) | 172 372 | `0d02e4db…` |
 | shipped `catalog/gifs/0-particles.gif` | 172 372 | `0d02e4db…` |
 | **the cluster image (amd64 linux)** | **172 374** | `e760d817…` |
@@ -1518,10 +1518,10 @@ hardcoding either shape would have broken one side of the rollout.
 It runs anywhere Python does, cluster or laptop:
 
 ```sh
-cd server
-uv run server.py --port 8080 --data-dir ./data
-# inline deps: numpy, pillow, pyserial. pyserial is dead weight the server
-# never uses — bridge.py imports it at module scope for the USB path.
+# from the repo root
+uv run visualsgen/server.py --port 8080 --data-dir ./data
+# deps from pyproject.toml: numpy, pillow, pyserial. pyserial is dead weight
+# the server never uses — ledwall.sink.usb imports it at module scope.
 ```
 
 ### API
@@ -1597,7 +1597,7 @@ returned instead.
 - Defaults: `fps` 25, `colors` 32, `bg` plasma, and `seconds` unset meaning
   **one exact loop** (6 s particles/text, 12 s plasma, 2 s sweep; 6 s with a
   crossfade wrap for the aperiodic fire and marquee cases). Same knobs, same
-  numbers as `bridge.py --gif`; the shipped playlists were baked at
+  numbers as `ledwall --gif`; the shipped playlists were baked at
   `colors 32`. The same request costs more bytes at 64×64: `text`/`fire`/4 s
   measured 108 965 on `m4` against 127 015 on `s3`, and a `colors 32` plasma
   412 850 against 720 523 — which is why `s3` gets the larger cap and why a
@@ -1626,7 +1626,7 @@ The image is `linux/amd64` — the cluster node (node1) is amd64, so an
 Apple Silicon Mac cross-builds it under qemu (podman handles this
 transparently; an arm64 build CrashLoops on `exec format error` — 0.1.0 did).
 Build from **this** directory,
-not from `visualsgen/`: the image needs `bridge/bridge.py` too.
+not from `visualsgen/`: the image needs the `ledwall/` package too.
 
 ```sh
 cd ledwall
@@ -1807,7 +1807,7 @@ re-answer what a NINA change reopens.
   ~205 KB/s link, the device reporting the sum as `rx 46 fps`), the other had
   Chromatik running alongside. The port is now opened `exclusive=True`
   (TIOCEXCL + flock), so the two-writer case is refused outright — check
-  `pgrep -fl bridge.py`.
+  `pgrep -fl ledwall`.
 
   **Signature B — port powers off (link lost).** 2026-08-17 16:07, with the
   panel on its GIF playlist, polling off, **nothing streaming at all**:
@@ -1880,7 +1880,7 @@ re-answer what a NINA change reopens.
 - **Stopping the bridge** → Ctrl-C in its terminal is the only clean stop; the
   launcher deliberately restarts the bridge on any *nonzero* exit, so killing
   the Python child alone makes it respawn. If the terminal is gone:
-  `pkill -f run-bridge.sh && pkill -f bridge/bridge.py` (supervisor first).
+  `pkill -f run-bridge.sh && pkill -f 'ledwall '` (supervisor first).
 - **Panel frozen** → last received frame persists by design; check bridge
   stats for `in 0.0 fps` (sender stopped) vs serial errors (launcher restarts
   automatically).

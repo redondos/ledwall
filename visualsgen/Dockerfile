@@ -1,10 +1,10 @@
-# led-visualsgen — bakes bridge.py patterns into GIF loops for BOTH LED
+# led-visualsgen — bakes ledwall.gen patterns into GIF loops for BOTH LED
 # panels (64x32 MatrixPortal M4 + 64x64 MatrixPortal S3) and serves them,
 # plus a web UI, over one HTTP port. Deployed to the microk8s cluster as
 # `visuals/led-visualsgen` (homelab: argocd/visuals/led-visualsgen/).
 #
 # Build from the repo root, NOT from visualsgen/ — the image needs
-# bridge/bridge.py, which server.py imports rather than duplicating:
+# the ledwall/ package, which server.py imports rather than duplicating:
 #
 #   cd ledwall
 #   docker build --platform linux/amd64 -f visualsgen/Dockerfile \
@@ -17,33 +17,34 @@
 # the registry itself.
 FROM python:3.12-slim
 
-# numpy/pillow ship manylinux aarch64 wheels, so this is a wheel-only install:
-# no compiler, no build-essential, no cache. Versions are the ones the local
+# numpy/pillow ship manylinux wheels, so this is a wheel-only install: no
+# compiler, no build-essential, no cache. Versions are the ones the local
 # smoke test resolved and validated. pyserial is not used by the server but is
-# imported at module scope by bridge.py (the USB streaming path) — it is pure
-# Python and ~200KB, which is cheaper and far less fragile than stubbing the
-# import or forking bridge.py.
+# imported at module scope by ledwall.sink.usb (the USB streaming path) — it is
+# pure Python and ~200KB, cheaper and less fragile than stubbing the import.
 RUN pip install --no-cache-dir \
       numpy==2.5.2 \
       pillow==12.3.0 \
       pyserial==3.5
 
-# bridge.py's caption renderer looks for a bold TrueType face and silently
-# falls back to PIL's ~6px bitmap default if none is found; server.py appends
-# these DejaVu paths to its candidate list. ~1MB, and `led text` is unreadable
+# The caption renderer (ledwall.gen.patterns) looks for a bold TrueType face
+# and silently falls back to PIL's ~6px bitmap default if none is found; these
+# DejaVu paths are in its candidate list. ~1MB, and `led text` is unreadable
 # without it.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/*
 
-# Mirror the repo layout exactly: server.py resolves bridge.py as ../bridge,
-# and reads the web UI from ui.html beside itself (missing file = it refuses
-# to start, so a botched COPY cannot become a 500 on the first browser hit).
-COPY bridge/bridge.py /app/bridge/bridge.py
+# The ledwall package is copied, not pip-installed: no build backend to fetch,
+# and PYTHONPATH=/app is the whole install. server.py reads the web UI from
+# ui.html beside itself (missing file = it refuses to start, so a botched COPY
+# cannot become a 500 on the first browser hit).
+COPY ledwall /app/ledwall
 COPY visualsgen/server.py /app/visualsgen/server.py
 COPY visualsgen/ui.html /app/visualsgen/ui.html
 
 ENV DATA_DIR=/data \
+    PYTHONPATH=/app \
     PORT=8080 \
     HOST=0.0.0.0 \
     PYTHONUNBUFFERED=1 \

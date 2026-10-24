@@ -10,11 +10,11 @@
 # Nothing here starts TD - open the project and the frames follow.
 #
 # Three things that decide whether this works:
-#   - No --test/--video/--gif flag, or bridge.py never opens the OPC socket.
-#   - bridge.py's OPC reader is listen(1): ONE sender owns the panel. Stop
+#   - No --test/--video/--gif flag, or the bridge never opens the OPC socket.
+#   - the bridge's OPC reader is listen(1): ONE sender owns the panel. Stop
 #     Chromatik's output first (its own launcher, examples/chromatik.sh, uses
 #     --opc-port 7891 to stay off this one, but the panel is still one panel).
-#   - The TOP must be panel-native: 64x64 = 4096 px. bridge.py silently drops
+#   - The TOP must be panel-native: 64x64 = 4096 px. The bridge silently drops
 #     any other pixel count, which looks exactly like a dead link.
 #
 # Healthy log line, once TD is cooking:
@@ -27,7 +27,7 @@
 #   in < 30            -> host side: TD is not cooking that fast.
 #   out < in, dropping -> device or link. If out sticks near 4 fps and does not
 #     recover, the S3 is stuck resyncing mid-frame; only a fresh TCP connection
-#     clears it, so Ctrl-C and rerun this script. bridge.py reconnects on a
+#     clears it, so Ctrl-C and rerun this script. The bridge reconnects on a
 #     broken pipe but NOT on sustained under-delivery, so nothing will say so.
 #
 # Is the panel even up?  nc -z "${S3_HOST:-198.51.100.195}" 5001

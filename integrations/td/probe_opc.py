@@ -1,13 +1,5 @@
 #!/usr/bin/env -S uv run --quiet
-# /// script
-# requires-python = ">=3.11"
-# dependencies = [
-#     "pyserial>=3.5",
-#     "numpy>=1.26",
-#     "pillow>=10.0",
-# ]
-# ///
-"""Wire-format probe: opc_out.pack() -> bridge.py's real opc_reader.
+"""Wire-format probe: opc_out.pack() -> the bridge's real opc_reader (ledwall.sink).
 
 Answers the questions `integrations/td/opc_out.py` is built on, against the actual bridge
 code rather than by reading it:
@@ -33,6 +25,9 @@ from pathlib import Path
 
 import numpy as np
 
+from ledwall import geometry
+from ledwall.sink import LatestFrame, opc_reader
+
 REPO = str(Path(__file__).resolve().parent.parent.parent)
 
 
@@ -44,15 +39,14 @@ def load(name, path):
     return mod
 
 
-bridge = load("bridge", f"{REPO}/bridge/bridge.py")
 opc_out = load("opc_out", f"{REPO}/integrations/td/opc_out.py")
 
 PORT = 7899
-bridge.configure_panel("64x32")
-mailbox = bridge.LatestFrame()
+geometry.configure_panel("64x32")
+mailbox = LatestFrame()
 stats = {"rx": 0, "bad": 0}
 threading.Thread(
-    target=bridge.opc_reader,
+    target=opc_reader,
     args=("127.0.0.1", PORT, mailbox, stats),
     daemon=True,
 ).start()
@@ -87,7 +81,7 @@ s = socket.create_connection(("127.0.0.1", PORT), timeout=2)
 s.sendall(packet)
 frame = mailbox.take(timeout=2.0)
 assert frame is not None, "bridge produced no frame"
-assert len(frame) == bridge.FRAME_BYTES == 4096, len(frame)
+assert len(frame) == geometry.FRAME_BYTES == 4096, len(frame)
 
 got = np.frombuffer(frame, dtype="<u2").reshape(h, w)
 

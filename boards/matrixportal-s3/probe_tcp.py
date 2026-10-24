@@ -4,7 +4,7 @@
 # Run me from the REPL (not as code.py, so the display code stays intact):
 #   ./boards/matrixportal-s3/s3-console.py --seconds 25 eval 'import probe_tcp'
 # then, while it is listening, blast it from the Mac:
-#   ./bridge/tcp-blast.py 198.51.100.195
+#   boards/matrixportal-s3/tcp-blast.py 198.51.100.195
 #
 # What it settles, and the answers so far:
 # 2026-09-02 (CircuitPython 10.3.0, MatrixPortal S3, native WiFi):

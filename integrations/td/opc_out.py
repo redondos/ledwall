@@ -1,6 +1,6 @@
-"""TouchDesigner TOP -> matrix-stream bridge.py, over OPC/TCP.
+"""TouchDesigner TOP -> the ledwall bridge, over OPC/TCP.
 
-    TD (any TOP) --OPC/TCP 127.0.0.1:7890--> bridge.py --USB CDC--> MatrixPortal
+    TD (any TOP) --OPC/TCP 127.0.0.1:7890--> ledwall bridge --USB CDC--> MatrixPortal
 
 Load this into a Text DAT named `opc_out` inside your TD project -- either
 paste it, or point the DAT's `file` par at this file (`../integrations/td/opc_out.py`,
@@ -16,7 +16,7 @@ native resolution (64x32 for the M4, 64x64 for the S3). Unlike Chromatik,
 TouchDesigner has no pixel-count licence cap, so send native and skip the
 bridge's upscaler entirely.
 
-The bridge's OPC reader (`opc_reader` in bridge/bridge.py) is a TCP server with
+The bridge's OPC reader (`opc_reader` in ledwall/sink/opc.py) is a TCP server with
 `listen(1)`: exactly one sender owns the panel at a time. Stop Chromatik's
 output before starting this, and start the bridge with no `--test/--video/--gif`
 flag, or the OPC socket is never opened at all:
@@ -49,12 +49,12 @@ import numpy as np
 # the opc_out DAT's parent COMP, so this is 'banana64/matrix_out' when the DAT
 # sits in /project1 beside the banana64 COMP.
 SOURCE = "banana64/matrix_out"
-TARGET = ("127.0.0.1", 7890)  # bridge.py --listen / --opc-port
+TARGET = ("127.0.0.1", 7890)  # ledwall --listen / --opc-port
 FPS = 30.0                  # panel target; TD cooks faster, so gate here
 CONNECT_TIMEOUT = 0.25      # never stall a cook on a dead bridge
 RETRY_S = 1.0               # backoff after a failed connect/send
 
-# Pixel counts bridge.py accepts, per panel (native, 1/2, 1/4).
+# Pixel counts the bridge accepts, per panel (native, 1/2, 1/4).
 ACCEPTED = {
     "64x32": (2048, 512, 128),
     "64x64": (4096, 1024, 256),
@@ -104,7 +104,7 @@ def _connect():
     except OSError as err:
         _next_retry = now + RETRY_S
         print(f"opc_out: {TARGET[0]}:{TARGET[1]} unreachable ({err}); "
-              "is bridge.py running without --test/--video?")
+              "is the bridge running without --test/--video?")
     return _sock
 
 
@@ -151,7 +151,7 @@ def send(frame=None):
     count = w * h
     if not any(count in sizes for sizes in ACCEPTED.values()):
         if _warned != count:
-            print(f"opc_out: {w}x{h} ({count} px) is not a size bridge.py "
+            print(f"opc_out: {w}x{h} ({count} px) is not a size the bridge "
                   f"accepts; it will drop every frame. Use "
                   f"{' or '.join(str(s) for s in sorted(ACCEPTED['64x32'] + ACCEPTED['64x64']))} px")
             _warned = count

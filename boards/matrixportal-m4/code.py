@@ -21,7 +21,7 @@
 #             a *new* etag lands. Never runs while a USB host is attached --
 #             the Mac owns the flash then, and modalities 1+3 are the point
 #             of that cable.
-#   stream -- bytes arriving on usb_cdc.data: live frames from bridge.py.
+#   stream -- bytes arriving on usb_cdc.data: live frames from the bridge.
 #             3s of silence falls back to gif mode. Buttons do nothing here;
 #             the host owns the picture.
 #

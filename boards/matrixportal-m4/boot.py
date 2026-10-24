@@ -6,7 +6,7 @@
 #
 #   Mac attached (USB data)  -> the host owns the flash. CircuitPython stays
 #                               read-only, so sync-gifs.sh / cp code.py work.
-#                               Modality 1 (USB streaming from bridge.py) and
+#                               Modality 1 (USB streaming from the bridge) and
 #                               modality 3 (local /gifs playlist) are live.
 #   Wall power (no USB host) -> the device owns the flash: code.py remounts /
 #                               writable on its first server poll and caches
