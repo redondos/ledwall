@@ -8,7 +8,7 @@
 #
 #   cd matrix-stream
 #   docker build --platform linux/amd64 -f server/Dockerfile \
-#     -t registry.example.home/led-visualsgen:0.3.0 .
+#     -t registry.example.home/led-visualsgen:0.4.0 .
 #
 # The cluster node is linux/amd64 — keep --platform linux/amd64 even on an
 # Apple Silicon Mac (qemu cross-build; an arm64 image dies in-cluster with

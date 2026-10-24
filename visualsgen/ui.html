@@ -374,6 +374,43 @@
   }
   .card .device.cold { color: var(--ink-faint); }
 
+  /* What the board itself can show (its carousel, reported on every /stream
+     connect): on-board effects computed in ulab, gifs on its flash, the
+     server's bake, black. One click relays a control command over the held
+     stream; the board answers by reconnecting with a fresh report, which is
+     what moves the highlight. Hidden until a board has reported. */
+  .card .slots { margin: 0 0 12px; }
+  .card .slots:empty { display: none; }
+  .slots .eyebrow {
+    display: block;
+    font-size: 11px;
+    letter-spacing: .1em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+    margin: 0 0 6px;
+  }
+  .slots .row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .slots button {
+    font: 500 12px/1 var(--mono);
+    color: var(--ink-dim);
+    background: var(--bg-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    padding: 6px 9px;
+    cursor: pointer;
+    transition: border-color var(--ease), color var(--ease), opacity var(--ease);
+  }
+  .slots button:hover { color: var(--ink); border-color: var(--ink-faint); }
+  .slots button.now { color: var(--amber); border-color: var(--amber-dim); }
+  .slots button:disabled { opacity: .5; cursor: progress; }
+  .slots .said { margin: 0; font-size: 12px; color: var(--ink-faint); }
+  .slots .said.bad { color: var(--bad); }
+
   /* ------------------------------------------------------------------ form */
   section.panelbox {
     margin: 26px 0 0;
@@ -853,6 +890,7 @@
         <dt>Baked</dt><dd class="v-updated" data-iso="">-</dd>
         <dt>Etag</dt><dd class="v-etag">-</dd>
       </dl>
+      <div class="slots"></div>
       <p class="device cold"></p>
     </article>`;
 
@@ -893,6 +931,7 @@
         bytes: q(".v-bytes"), meter: q(".meter"), fill: q(".meter i"),
         seconds: q(".v-seconds"), source: q(".v-source"),
         updated: q(".v-updated"), etag: q(".v-etag"), device: q(".device"),
+        slots: q(".slots"), slotsKey: "",
       });
     });
   }
@@ -948,6 +987,72 @@
       c.device.textContent = "This board has not connected yet.";
       c.device.title = "";
     }
+
+    paintSlots(p, c, st && st.slots);
+  }
+
+  /* Rebuilt only when the report changes (names, order or the current
+     mark), so a click's disabled/"relaying" state survives the 5 s poll. */
+  function paintSlots(p, c, slots) {
+    const key = slots ? JSON.stringify(slots) : "";
+    if (key === c.slotsKey) return;
+    c.slotsKey = key;
+    c.slots.textContent = "";
+    if (!slots) return;
+    const groups = [
+      ["On-board effects", slots.filter((s) => s.kind === "fx")],
+      ["GIFs on the board", slots.filter((s) => s.kind !== "fx")],
+    ];
+    groups.forEach(([title, items]) => {
+      if (!items.length) return;
+      const eye = document.createElement("span");
+      eye.className = "eyebrow";
+      eye.textContent = title;
+      const row = document.createElement("div");
+      row.className = "row";
+      items.forEach((s) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = s.name;
+        b.className = s.current ? "now" : "";
+        b.title = s.current ? "showing now" : "switch the board to " + s.name;
+        /* Names, not indices: a bake landing between the report and the click
+           shifts every index after the server slot, and the board resolves a
+           name against its live carousel. */
+        b.dataset.cmd = s.kind === "fx" || s.kind === "gif"
+          ? s.kind + " " + s.name : s.kind;
+        b.addEventListener("click", () => onSlot(p, c, b));
+        row.appendChild(b);
+      });
+      c.slots.appendChild(eye);
+      c.slots.appendChild(row);
+    });
+    const said = document.createElement("p");
+    said.className = "said";
+    c.slots.appendChild(said);
+  }
+
+  async function onSlot(p, c, b) {
+    const said = c.slots.querySelector(".said");
+    const buttons = c.slots.querySelectorAll("button");
+    buttons.forEach((x) => { x.disabled = true; });
+    said.className = "said";
+    said.textContent = "relaying " + b.dataset.cmd + " ...";
+    const r = await api("/p/" + encodeURIComponent(p.id) + "/ctl", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: b.dataset.cmd }),
+    }, 10000);
+    if (r.ok) {
+      /* The board acts on the line within a frame, drops its stream and
+         reconnects with the new '*' in ~1-2 s; the next poll repaints. */
+      said.textContent = "sent; the board reconnects with its new state";
+      setTimeout(refreshStatus, 2500);
+    } else {
+      said.className = "said bad";
+      said.textContent = "HTTP " + r.status + ": " + (r.body.error || "failed");
+    }
+    buttons.forEach((x) => { x.disabled = false; });
   }
 
   /* -------------------------------------------------------------- selector */

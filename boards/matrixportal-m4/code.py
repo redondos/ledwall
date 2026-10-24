@@ -1,3 +1,10 @@
+# ==> UNDEPLOYED AS OF 2026-09-04: this file is AHEAD of the M4 board. <==
+# The stream_service() read-error path no longer returns with a pending NEW
+# (search "Fall through rather than return"). The board still runs the old
+# code because deploying needs USB and it was not attached.
+# Steps, acceptance and the byte-identity caveat: TODO.md item 1.
+# Background: docs/operations/incident-2026-09-04-s3-server-livelock.md
+#
 # MatrixPortal M4: tri-mode display for 64x32 HUB75 matrix.
 #
 # Modes, switched automatically:
@@ -682,7 +689,14 @@ def stream_service(release=None):
             #   types (BrokenPipeError, RuntimeError); none may stop the panel
             stream_close("read failed: %s" % err)
             srv_next = time.monotonic()  # reconnect on the next tick
-            return
+            # Fall through rather than return: a NEW that arrived in the
+            # connect burst is still pending and returning discards it. This
+            # build rarely reaches here because the read is gated on
+            # _available(), so an orderly close yields n == 0 and breaks
+            # below. The S3 has no such peek, called recv_into on a closed
+            # socket, took this path on every cycle and livelocked at one TCP
+            # connect per frame (2026-09-02). Same fix in both builds.
+            break
         if not n:
             break
         srv_last_rx = time.monotonic()

@@ -21,6 +21,16 @@
 #             reason it exists). Whichever speaks first owns the panel; 3s of
 #             silence falls back to gif mode. Buttons do nothing here; the
 #             host owns the picture.
+#   fx     -- generative patterns computed ON the board: every /fx/*.py is a
+#             carousel slot after the gifs. A module simulates a SIZE x SIZE
+#             field in ulab and hands back uint8 palette indices per frame;
+#             displayio colourises and scales it to the panel in C (1.3 ms a
+#             frame), so the ulab step is the whole frame budget. Contract in
+#             fx/gray_scott.py. Same interrupts as gif: buttons, stream
+#             bytes, server ticks.
+#   Remote switching: TCP MATRIX_CTL_PORT (5002), one line per connection -
+#             list | status | next | prev | slot N | fx NAME | gif NAME |
+#             black | server - replies "ok ..." or "err ...". See ctl_poll.
 #
 # Stream protocol (host -> usb_cdc.data, or tcp to MATRIX_STREAM_PORT),
 # 8-byte header + payload:
@@ -38,6 +48,7 @@
 # scans with bytes.find() at C speed and costs at most one frame.
 
 import gc
+import sys
 import errno
 import os
 import storage
@@ -45,6 +56,7 @@ import supervisor
 import time
 
 import board
+import bitmaptools
 import digitalio
 import displayio
 import framebufferio
@@ -59,8 +71,24 @@ FRAME_BYTES = WIDTH * HEIGHT * 2  # RGB565
 MAGIC = b"\xa5\x5a\xc3\x3c"
 GIF_DIR = "/gifs"
 GIF_FALLBACK = "/play.gif"  # single-gif layout, still supported
+FX_DIR = "/fx"  # on-board generative modules; a slot each, after /gifs
+FX_YIELD_S = 0.004  # minimum sleep per fx frame, so the web workflow (the
+#   console) keeps getting CPU while an effect runs at or over budget
+CTL_PORT = int(os.getenv("MATRIX_CTL_PORT") or "5002")  # remote carousel
+#   switching, see ctl_poll. 0 disables it.
+CTL_TIMEOUT_S = 0.5  # a connected control client may hold a frame this long
 NVM_SLOT = 2  # dedicated carousel slot; preserved across power loss
 IDLE_S = 3.0  # stream silence before falling back to gif
+# Loading-progress bar colour, RGB565. The M4 build draws this full-scale
+# white (0xFFFF); on this panel that is genuinely painful - same 64 lit
+# pixels, but a 2.5 mm pitch packs them into ~160 mm instead of the M4
+# panel's much wider span, so the areal brightness is far higher. 0x2104 is
+# a neutral ~1/8 white (R 4/31, G 8/63, B 4/31), which still lands on 2/16
+# once the panel's 4-bit-per-channel drive quantises it, so the bar stays
+# legible against black. The M4 is deliberately left alone.
+PROGRESS_RGB565 = 0x2104
+PROGRESS_LO = PROGRESS_RGB565 & 0xFF
+PROGRESS_HI = PROGRESS_RGB565 >> 8
 # The TCP frame port. The USB CDC link on this board caps at 57 KB/s (7 fps
 # at 64x64); native WiFi measured 517 KB/s / ~64 fps. The board LISTENS and
 # the bridge connects, so the device needs no host address - and mDNS already
@@ -79,6 +107,12 @@ SERVER_ROOT = "/p/%dx%d" % (WIDTH, HEIGHT)
 SERVER_GIF = "/server.gif"  # deliberately outside /gifs: sync-gifs.sh owns that
 SERVER_TMP = "/server.gif.tmp"
 ETAG_PATH = "/server.etag"
+# Cloudflare Access service token, for polling the public server name from
+# outside the home LAN. Sent only over https, never in cleartext. Unset =
+# anonymous (Access then 302s to its login page, which srv_download's GIF
+# magic check rejects cleanly).
+CF_ACCESS_ID = os.getenv("CF_ACCESS_CLIENT_ID")
+CF_ACCESS_SECRET = os.getenv("CF_ACCESS_CLIENT_SECRET")
 # Server push: the panel holds GET /stream open and the server writes one
 # line the moment a bake lands. Native ESP32-S3 Wi-Fi keeps the socket local
 # to the main processor; one non-blocking read runs per STREAM_CHECK_S.
@@ -87,6 +121,11 @@ STREAM_RETRY_S = 10.0  # first reconnect delay; doubles per consecutive
 #   failure (10 -> 20 -> 40 -> 60), because a black-holed server costs
 #   HTTP_TIMEOUT_S of frozen panel per attempt. Any success resets it.
 STREAM_RETRY_MAX_S = 60.0
+POLL_REMOTE_S = 45.0  # remote (https) cadence: one conditional GET per tick;
+#   the raw-socket /stream cannot ride through Cloudflare (plain HTTP, and
+#   the edge reaps idle held connections), so remote mode polls instead. A
+#   bake lands within this window; 45 s matches the M4's old poll and is
+#   invisible for a party display.
 STREAM_SILENCE_S = 60.0  # liveness: the server pings every 25 s, so two
 #   missed pings and change means the hold is dead (NAT reaped it, the pod
 #   restarted); reconnect rather than trust it.
@@ -199,6 +238,22 @@ def scan_playlist():
     return [GIF_FALLBACK]
 
 
+def scan_fx():
+    """On-board effect modules, alphabetical. Empty if /fx is absent."""
+    try:
+        names = sorted(
+            n for n in os.listdir(FX_DIR)
+            if n.endswith(".py") and not n.startswith(".")
+        )
+    except OSError:
+        return []
+    return [FX_DIR + "/" + n for n in names]
+
+
+def is_fx(path):
+    return path is not None and path.startswith(FX_DIR + "/")
+
+
 def remember(index):
     """Persist the selection across power loss (nvm write only on change)."""
     if nvm is not None and nvm[NVM_SLOT] != index and index < 256:
@@ -223,18 +278,41 @@ if selected >= 64:
 # fetches it over WiFi. Everything below is best-effort: any failure leaves
 # the local playlist (modality 3) playing and only costs a console line.
 
-srv_url = ((SERVER_BASE.rstrip("/") + SERVER_ROOT + "/current.gif")
-           if SERVER_BASE else None)
 # The push channel (GET <SERVER_ROOT>/stream) rides a raw socket, not
 # adafruit_requests:
 # requests owns request/response lifecycles, and this socket deliberately has
 # neither — it is a held connection whose body is an unbounded line stream.
-if SERVER_BASE:
-    _hp = SERVER_BASE.split("//", 1)[-1].split("/", 1)[0]
+def srv_set_server(base):
+    """Point server mode at `base`, or disable it entirely when base is None.
+
+    Late-bound because each network in settings.toml carries its own server.
+    led-visualsgen answers on a private VIP at home; away from home the same
+    service is reachable only as https://visuals.example.com through
+    Cloudflare Access, with a service token (CF_ACCESS_* keys). A network
+    with no server key gets no server at all — never a doomed poll.
+
+    https sets SRV_TLS, which (a) sends the Access token headers, (b) uses
+    the longer SRV_TIMEOUT_S (edge TLS handshake + WAN RTT do not fit the
+    LAN's 3 s budget), and (c) disables the raw-socket /stream channel in
+    favour of POLL_REMOTE_S conditional GETs — adafruit_requests carries
+    the TLS; the handwritten socket path stays LAN-only.
+    """
+    global SERVER_BASE, srv_url, SRV_HOST, SRV_PORT, SRV_TLS, SRV_TIMEOUT_S
+    SERVER_BASE = base
+    if not base:
+        srv_url, SRV_HOST, SRV_PORT = None, None, 0
+        SRV_TLS, SRV_TIMEOUT_S = False, HTTP_TIMEOUT_S
+        return
+    SRV_TLS = base.startswith("https://")
+    SRV_TIMEOUT_S = 8.0 if SRV_TLS else HTTP_TIMEOUT_S
+    srv_url = base.rstrip("/") + SERVER_ROOT + "/current.gif"
+    _hp = base.split("//", 1)[-1].split("/", 1)[0]
     SRV_HOST, _, _p = _hp.partition(":")
-    SRV_PORT = int(_p or "80")
-else:
-    SRV_HOST, SRV_PORT = None, 0
+    SRV_PORT = int(_p or ("443" if SRV_TLS else "80"))
+
+
+# Home default; wifi_up() re-points this once the joined SSID is known.
+srv_set_server(SERVER_BASE)
 srv_session = None  # adafruit_requests.Session, built lazily by srv_connect
 srv_pool = None  # native socketpool.SocketPool, shared with raw sockets
 srv_state = 0  # 0 = untried, 1 = ready, -1 = off for the rest of this session
@@ -246,6 +324,7 @@ srv_sock = None  # the held /stream socket, or None while down
 srv_last_rx = 0.0  # monotonic of the last stream byte (pings count)
 srv_next = 0.0  # next service tick: STREAM_CHECK_S, or the retry ladder
 srv_got_new = False  # a NEW line arrived: a bake waits on /current.gif
+srv_got_ctl = False  # a CTL line set ctl_target: the carousel must move
 srv_got_bye = False  # the server closed its 10-minute cap
 srv_rxbuf = bytearray(256)
 srv_rxmv = memoryview(srv_rxbuf)
@@ -255,8 +334,10 @@ srv_line_len = 0
 
 def srv_off(why):
     """Stop server networking for this session (one line, then never again)."""
-    global srv_state
+    global srv_state, srv_last_err
     srv_state = -1
+    srv_last_err = "off: " + why  # status_line's most important case: the
+    #   session was disarmed before any request, so nothing ever raises
     print("srv: %s; server off" % why)
 
 
@@ -285,30 +366,133 @@ def flash_writable():
 
 
 wifi_state = 0  # 0 = untried, 1 = associated, -1 = off for this session
+wifi_joined = None  # SSID actually associated, as matched against settings
+srv_last_err = ""  # last server-path failure, for status_line()
+
+
+def status_line():
+    """One-line diagnostic of every gate between boot and a fetch.
+
+    Sent to each TCP frame client on accept. This board has no console away
+    from its primary SSID, and the failures that matter most (srv_off before
+    any request, an SSID that mapped to no server) never reach flash — a
+    read-only filesystem is itself one of the causes. The socket always
+    works, so the socket is the console. Frame senders never read, so the
+    banner is invisible to bridge.py.
+    """
+    try:
+        ro = storage.getmount("/").readonly
+    except Exception:  # noqa: BLE001 - diagnostics must never raise
+        ro = "?"
+    return ("status ssid=%s url=%s srv_state=%s wifi_state=%s usb=%s "
+            "flash_ro=%s etag=%s gif=%s err=%s\n"
+            % (wifi_joined, srv_url, srv_state, wifi_state,
+               supervisor.runtime.usb_connected, ro, srv_etag,
+               srv_gif_present(), srv_last_err or "none"))
+
+
+def wifi_networks():
+    """(ssid, password, server) from settings.toml, in priority order.
+
+    Entry 0 is always CIRCUITPY_WIFI_*, because the firmware's web workflow
+    can only ever use that one: supervisor/shared/web_workflow/web_workflow.c
+    reads CIRCUITPY_WIFI_SSID and nothing else, and on failure it DISABLES
+    the radio. Keeping home first is what keeps the console — this board's
+    only console — working. WIFI_2_*, WIFI_3_* ... are read by us alone.
+
+    Each entry may carry its own WIFI_<n>_SERVER; omitting it disables server
+    mode on that network, which is the right default anywhere but home.
+    """
+    nets = []
+    ssid = os.getenv("CIRCUITPY_WIFI_SSID")
+    if ssid:
+        nets.append((ssid, os.getenv("CIRCUITPY_WIFI_PASSWORD"),
+                     os.getenv("MATRIX_LED_SERVER")))
+    n = 2
+    while True:
+        ssid = os.getenv("WIFI_%d_SSID" % n)
+        if not ssid:
+            break
+        nets.append((ssid, os.getenv("WIFI_%d_PASSWORD" % n),
+                     os.getenv("WIFI_%d_SERVER" % n)))
+        n += 1
+    return nets
+
+
+def wifi_join(wifi, nets):
+    """Scan, then associate with the strongest known network. SSID or None.
+
+    One ~3 s scan beats trying each candidate blind: a blind attempt costs
+    WIFI_TIMEOUT_S apiece when the network is absent, and would also settle
+    for a weak AP that merely appears earlier in settings.toml.
+    """
+    seen = {}
+    try:
+        for net in wifi.radio.start_scanning_networks():
+            if net.ssid and net.rssi > seen.get(net.ssid, -1000):
+                seen[net.ssid] = net.rssi
+    finally:
+        # A live scan blocks connect(); this must run on every path.
+        wifi.radio.stop_scanning_networks()
+    ranked = [(seen[s], s, pw) for s, pw, _srv in nets if s in seen]
+    # key= matters: passwords may be None and must never be compared.
+    ranked.sort(key=lambda t: t[0], reverse=True)
+    if not ranked:
+        print("net: scanned %d APs, none of our %d known networks"
+              % (len(seen), len(nets)))
+    for rssi, ssid, password in ranked:
+        try:
+            # `or ""`: open networks store no password; connect() wants str.
+            wifi.radio.connect(ssid, password or "", timeout=WIFI_TIMEOUT_S)
+            return ssid
+        except Exception as err:  # noqa: BLE001 - try the next candidate
+            print("net: %s (%d dBm) refused us (%s)" % (ssid, rssi, err))
+    return None
 
 
 def wifi_up():
     """Associate if needed. True once wifi.radio is connected.
 
     Split out of srv_connect because the TCP frame transport needs the radio
-    even when MATRIX_LED_SERVER is unset: both features share one
-    association, and one permanent give-up.
+    even when no server is configured: both features share one association,
+    and one permanent give-up.
     """
-    global wifi_state
+    global wifi_state, wifi_joined
     if wifi_state:
         return wifi_state == 1
-    ssid = os.getenv("CIRCUITPY_WIFI_SSID")
-    if not ssid:
+    nets = wifi_networks()
+    if not nets:
         wifi_state = -1
         print("net: no CIRCUITPY_WIFI_SSID in settings.toml")
         return False
     try:
         import wifi
 
-        if not wifi.radio.connected:
-            wifi.radio.connect(ssid, os.getenv("CIRCUITPY_WIFI_PASSWORD"),
-                               timeout=WIFI_TIMEOUT_S)
-        print("net: wifi %s, ip %s" % (ssid, wifi.radio.ipv4_address))
+        # Load-bearing: when its one SSID is absent the supervisor leaves the
+        # radio switched OFF (web_workflow.c, connect fail -> set_enabled
+        # False). Anywhere but home, this line is what makes the rest work.
+        if not wifi.radio.enabled:
+            wifi.radio.enabled = True
+        if wifi.radio.connected:
+            # Only the supervisor can have associated us this early, and it
+            # only ever uses the primary, so ap_info is a safe read-back.
+            info = wifi.radio.ap_info
+            joined = info.ssid if info else nets[0][0]
+        else:
+            joined = wifi_join(wifi, nets)
+        if joined is None:
+            wifi_state = -1
+            print("net: no known network in range (%d configured)" % len(nets))
+            return False
+        server = None
+        for ssid, _pw, srv in nets:
+            if ssid == joined:
+                server = srv
+                break
+        wifi_joined = joined
+        srv_set_server(server)
+        print("net: wifi %s, ip %s, server %s"
+              % (joined, wifi.radio.ipv4_address, server or "none"))
     except Exception as err:  # noqa: BLE001 - wrong credentials or a missing
         # module must never stop local playback.
         wifi_state = -1
@@ -316,6 +500,26 @@ def wifi_up():
         return False
     wifi_state = 1
     return True
+
+
+def srv_log_err(where, err):
+    """Record the last server-path failure: memory first, flash if allowed.
+
+    `srv_last_err` always gets it, because status_line() must be able to
+    report a failure even when the filesystem is read-only — and a
+    host-owned filesystem is itself one of the faults worth reporting.
+    The flash copy is a convenience for a later USB session: one line,
+    overwritten each time, since the last error is the one being debugged.
+    """
+    global srv_last_err
+    srv_last_err = "%s: %s: %s" % (where, type(err).__name__, err)
+    try:
+        if storage.getmount("/").readonly:
+            return
+        with open("/srv-error.log", "w") as f:
+            f.write("t=%d %s\n" % (time.monotonic(), srv_last_err))
+    except OSError:
+        pass
 
 
 def srv_connect():
@@ -334,6 +538,7 @@ def srv_connect():
         srv_session = adafruit_requests.Session(srv_pool, ssl_context)
     except Exception as err:  # noqa: BLE001 - missing bundle modules and
         # socket failures must never stop local playback.
+        srv_log_err("session", err)
         srv_off("http session unavailable (%s)" % err)
         return False
     srv_state = 1
@@ -363,7 +568,8 @@ def srv_discard():
 def srv_download(resp, length):
     """Stream the body into SERVER_TMP. Bytes written, or -1 if it is not a gif.
 
-    The panel goes black with a white bottom-row progress bar for the whole
+    The panel goes black with a dim bottom-row progress bar (PROGRESS_RGB565,
+    ~1/8 white - the M4 build uses full white) for the whole
     transfer. This only ever runs once a 200 body has started, so 304s and
     connection failures never touch the display; afterwards the next frame
     blit (the new gif, the old loop, or srv_repaint_fallback's splash)
@@ -399,8 +605,8 @@ def srv_download(resp, length):
             if want > lit:
                 while lit < want:
                     o = row + lit * 2
-                    fb[o] = 0xFF
-                    fb[o + 1] = 0xFF
+                    fb[o] = PROGRESS_LO
+                    fb[o + 1] = PROGRESS_HI
                     lit += 1
                 matrix.refresh()
     return -1 if bad or len(head) < 6 else got
@@ -475,9 +681,12 @@ def srv_fetch(release=None, may_install=True):
         headers["X-Flash-Free"] = str(free + old_size)
     if srv_etag and srv_gif_present():
         headers["If-None-Match"] = srv_etag
+    if SRV_TLS and CF_ACCESS_ID and CF_ACCESS_SECRET:
+        headers["CF-Access-Client-Id"] = CF_ACCESS_ID
+        headers["CF-Access-Client-Secret"] = CF_ACCESS_SECRET
     resp = None
     try:
-        resp = srv_session.get(srv_url, headers=headers, timeout=HTTP_TIMEOUT_S)
+        resp = srv_session.get(srv_url, headers=headers, timeout=SRV_TIMEOUT_S)
         code = resp.status_code
         if code == 304:
             resp.close()
@@ -523,6 +732,7 @@ def srv_fetch(release=None, may_install=True):
             resp.close()
         srv_drop_tmp()
         srv_repaint_fallback()
+        srv_log_err("fetch", err)
         print("srv: fetch failed (%s)" % err)
         return False
     finally:
@@ -556,8 +766,11 @@ def srv_fetch(release=None, may_install=True):
 def stream_line(line):
     """One event line from /stream. PING is pure liveness (srv_last_rx was
     already fed); NEW means a bake waits on /current.gif; BYE is the server's
-    10-minute cap. Unknown lines are logged and ignored (forward compat)."""
-    global srv_got_new, srv_got_bye
+    10-minute cap; CTL <words> is a control-port command relayed by the
+    server (same grammar as :5002, resolved by ctl_apply, so the UI can pick
+    an on-board effect or a gif from anywhere). Unknown lines are logged and
+    ignored (forward compat)."""
+    global srv_got_new, srv_got_bye, srv_got_ctl
     if line == b"PING":
         return
     if line.startswith(b"NEW "):
@@ -565,6 +778,11 @@ def stream_line(line):
         print("srv: stream %s" % line.decode())
     elif line == b"BYE":
         srv_got_bye = True
+    elif line.startswith(b"CTL "):
+        reply = ctl_apply(line[4:].decode())
+        print("srv: stream %s -> %s" % (line.decode(), reply))
+        if reply.startswith("ok") and ctl_target is not None:
+            srv_got_ctl = True
     else:
         print("srv: stream? %s" % line[:32])
 
@@ -622,6 +840,9 @@ def stream_connect():
         fs = srv_flash_state()
         if fs is not None:
             req += "X-Flash-Free: %d\r\n" % (fs[0] + fs[1])
+        # What the carousel offers and where it stands, so the server's UI
+        # can show real buttons: "black:0:black server:1:server *fx:7:aurora".
+        req += "X-Slots: %s\r\n" % slots_report()
         if srv_etag and srv_gif_present():
             req += "If-None-Match: %s\r\n" % srv_etag
         sk.send(bytes(req + "\r\n", "utf-8"))
@@ -690,6 +911,23 @@ def stream_service(release=None):
         return
     if srv_state == 0 and not srv_connect():
         return
+    if SRV_TLS:
+        # Remote server behind Cloudflare: the handwritten /stream socket is
+        # plain HTTP and the edge reaps idle held connections, so remote mode
+        # is poll-only. srv_fetch is True on both 304 and install — either
+        # means the server answered, so ride POLL_REMOTE_S; failures take the
+        # same ladder as a down stream.
+        if srv_fetch(release, may_install):
+            srv_fails = 0
+            srv_next = time.monotonic() + POLL_REMOTE_S
+        else:
+            srv_fails += 1
+            backoff = min(STREAM_RETRY_S * (2 ** (srv_fails - 1)),
+                          STREAM_RETRY_MAX_S)
+            srv_next = time.monotonic() + backoff
+            print("srv: remote poll failed (%d); retry in %ds"
+                  % (srv_fails, backoff))
+        return
     if srv_sock is None:
         t0 = time.monotonic()
         got = stream_connect()
@@ -713,15 +951,22 @@ def stream_service(release=None):
                 break
             stream_close("read failed: %s" % err)
             srv_next = time.monotonic()  # reconnect on the next tick
-            return
+            # NEVER return here. This server closes immediately after NEW, so
+            # the NEW arrives in the connect burst (see stream_connect) and the
+            # very next read raises ENOTCONN. Returning discarded the pending
+            # bake, stream_connect cleared the flag, and the server re-announced
+            # the same etag forever - one full TCP connect per frame, which
+            # reads as a frozen panel (measured 2026-09-02: no /server.gif, no
+            # /server.etag, no gif report in 30 s). Fall through to srv_got_new.
+            break
         except Exception as err:  # networking must never stop local playback
             stream_close("read failed: %s" % err)
             srv_next = time.monotonic()
-            return
+            break
         if not n:
             stream_close("peer closed")
             srv_next = time.monotonic()
-            return
+            break
         srv_last_rx = time.monotonic()
         stream_feed(srv_rxmv, n)
     if srv_got_new:
@@ -751,6 +996,11 @@ def stream_service(release=None):
         srv_got_bye = False
         stream_close("server cap")
         srv_next = time.monotonic()
+    elif srv_got_ctl:
+        # The carousel is about to move (the caller consumes the flag); drop
+        # the stream so the reconnect re-sends X-Slots with the new '*'.
+        stream_close("control command")
+        srv_next = time.monotonic()
     elif time.monotonic() - srv_last_rx > STREAM_SILENCE_S:
         stream_close("silent %ds" % STREAM_SILENCE_S)
         srv_next = time.monotonic()
@@ -759,6 +1009,17 @@ def stream_service(release=None):
 def srv_due():
     """True when a service tick is owed. Checked once per gif frame; cheap."""
     return srv_state >= 0 and srv_url is not None and time.monotonic() >= srv_next
+
+
+def srv_ctl_take():
+    """Consume a stream-relayed control command. True once per CTL line that
+    chose a slot; ctl_target then holds the slot, exactly as after ctl_poll."""
+    global srv_got_ctl
+    if not srv_got_ctl or ctl_target is None:
+        srv_got_ctl = False
+        return False
+    srv_got_ctl = False
+    return True
 
 
 def srv_gif_present():
@@ -848,6 +1109,148 @@ def tcp_listen():
     return True
 
 
+# Control port: remote carousel switching over the LAN, one text line per
+# connection, e.g. `echo "fx ripples" | nc <board> 5002`. Polled once per
+# frame like the frame port; a connected client costs at most CTL_TIMEOUT_S
+# inside one frame. No flash is written (the selection goes to nvm as a
+# button press would), and no server is involved - the led-visualsgen push
+# stream can call ctl_apply() with the same words later.
+ctl_state = 0  # 0 = unbound, 1 = listening, -1 = off for this session
+ctl_listener = None
+ctl_target = None  # slot index chosen by the last accepted command
+ctl_buf = bytearray(128)
+
+
+def ctl_listen():
+    """Bind the control port. Same one-shot contract as tcp_listen."""
+    global ctl_state, ctl_listener
+    if ctl_state:
+        return ctl_state == 1
+    if CTL_PORT <= 0 or not wifi_up():
+        ctl_state = -1
+        return False
+    try:
+        import socketpool
+        import wifi
+
+        pool = socketpool.SocketPool(wifi.radio)
+        lsn = pool.socket(pool.AF_INET, pool.SOCK_STREAM)
+        lsn.setsockopt(pool.SOL_SOCKET, pool.SO_REUSEADDR, 1)
+        lsn.bind(("0.0.0.0", CTL_PORT))
+        lsn.listen(1)
+        lsn.settimeout(0)
+        ctl_listener = lsn
+        ctl_state = 1
+        print("ctl: tcp %s:%d" % (wifi.radio.ipv4_address, CTL_PORT))
+    except Exception as err:  # noqa: BLE001 - never stop local playback
+        ctl_state = -1
+        print("ctl: unavailable (%s)" % err)
+        return False
+    return True
+
+
+def slot_name(path):
+    """Short name a command can address: black, server, or the file stem."""
+    if path is None:
+        return "black"
+    if path == SERVER_GIF:
+        return "server"
+    name = path[path.rfind("/") + 1:]
+    return name[:name.rfind(".")] if "." in name else name
+
+
+def slot_kind(path):
+    """black | server | fx | gif — the word a control command uses for it."""
+    if path is None:
+        return "black"
+    if path == SERVER_GIF:
+        return "server"
+    return "fx" if is_fx(path) else "gif"
+
+
+def slots_report():
+    """The carousel as one header line: `*kind:index:name` per slot, `*`
+    marking the current one. The server's UI builds its buttons from this
+    and sends back `fx NAME` / `gif NAME` / `black` / `server`."""
+    return " ".join("%s%s:%d:%s" % ("*" if i == selected else "",
+                                    slot_kind(p), i, slot_name(p))
+                    for i, p in enumerate(build_slots()))
+
+
+
+def ctl_apply(line):
+    """Resolve one command against the current slots. Returns the reply
+    text; sets ctl_target when the carousel should move."""
+    global ctl_target
+    words = line.strip().split()
+    if not words:
+        return "err empty"
+    slots = build_slots()
+    cmd = words[0].lower()
+    if cmd == "list":
+        return "ok " + " ".join(
+            "%s%d:%s" % ("*" if i == selected else "", i, slot_name(p))
+            for i, p in enumerate(slots))
+    if cmd == "status":
+        return "ok slot %d %s | %s" % (selected, slot_name(slots[selected % len(slots)]),
+                                        status_line().strip())
+    if cmd == "next":
+        ctl_target = (selected + 1) % len(slots)
+    elif cmd == "prev":
+        ctl_target = (selected - 1) % len(slots)
+    elif cmd == "slot" and len(words) == 2:
+        try:
+            n = int(words[1])
+        except ValueError:
+            return "err slot wants a number"
+        if not 0 <= n < len(slots):
+            return "err slot out of range 0..%d" % (len(slots) - 1)
+        ctl_target = n
+    elif cmd in ("fx", "gif", "black", "server"):
+        want = cmd if cmd in ("black", "server") else (words[1] if len(words) == 2 else None)
+        if want is None:
+            return "err %s wants a name" % cmd
+        for i, p in enumerate(slots):
+            if slot_name(p) == want and (cmd != "fx" or is_fx(p)) \
+                    and (cmd != "gif" or (p is not None and p != SERVER_GIF and not is_fx(p))):
+                ctl_target = i
+                break
+        else:
+            return "err no such %s: %s" % (cmd, want)
+    else:
+        return "err unknown; try list|status|next|prev|slot N|fx NAME|gif NAME|black|server"
+    return "ok %d %s" % (ctl_target, slot_name(slots[ctl_target]))
+
+
+def ctl_poll():
+    """Serve one waiting control client. True when the carousel must move.
+    Polled once per frame; never blocks when nobody is connected."""
+    global ctl_target
+    if ctl_state != 1:
+        return False
+    try:
+        conn, addr = ctl_listener.accept()
+    except OSError:
+        return False  # EAGAIN: the common case
+    ctl_target = None
+    try:
+        conn.settimeout(CTL_TIMEOUT_S)
+        n = conn.recv_into(ctl_buf)
+        line = str(ctl_buf[:n], "utf-8") if n else ""
+        reply = ctl_apply(line)
+        conn.send(bytes(reply + "\n", "utf-8"))
+        print("ctl: %s -> %s -> %s" % (addr[0] if addr else "?", line.strip(), reply))
+    except Exception as err:  # noqa: BLE001 - a bad client changes nothing
+        print("ctl: client failed (%r)" % err)
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return ctl_target is not None
+
+
+
 def tcp_close(why):
     """Drop the frame client; keep the port listening for the next one."""
     global tcp_conn, stream_src
@@ -872,7 +1275,14 @@ def tcp_ready():
         conn, addr = tcp_listener.accept()
     except OSError:
         return False  # EAGAIN: nobody waiting, which is the common case
-    conn.settimeout(0)
+    # Status banner first, while the socket can still block briefly: this is
+    # the only console the board has on a foreign network (see status_line).
+    try:
+        conn.settimeout(1)
+        conn.send(bytes(status_line(), "utf-8"))
+    except Exception:  # noqa: BLE001 - a client that will not take it
+        pass          #   changes nothing about serving frames
+    conn.settimeout(0)  # frame reads are non-blocking; restore before use
     tcp_conn = conn
     stream_src = 1
     # The device drops an idle client after IDLE_S, so a bridge with nothing
@@ -1033,11 +1443,7 @@ def open_gif(path):
     position, so resuming is free and the animation never jumps back to
     frame 0.
     """
-    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t
-    fps_t = time.monotonic()
-    fps_shown = 0
-    fps_worst = fps_late = 0.0
-    fps_prev_t = 0.0  # new gif, new cadence: no gap to charge yet
+    fps_reset()
     try:
         gif = gifio.OnDiskGif(path)
     except (OSError, ValueError) as err:
@@ -1068,12 +1474,12 @@ def run_gif(gif):
     """Blit frames until something interrupts.
 
     0 = stream bytes arrived, -1/+1 = button, 2 = the server stream service
-    is due. The caller services at ITS stack depth, not ours: the
+    is due, 3 = a control-port command chose a slot (ctl_target). The caller
+    services at ITS stack depth, not ours: the
     esp32spi chain is ~11 Python frames deep and one extra caller frame
     exhausts CircuitPython's fixed pystack (measured: `RuntimeError: pystack
     exhausted` inside _wait_spi_char).
     """
-    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, fps_prev_delay
     next_t = time.monotonic()
     while True:
         if ser is not None and ser.in_waiting:
@@ -1083,38 +1489,147 @@ def run_gif(gif):
         step = button_step()
         if step:
             return step
+        if ctl_poll():
+            return 3
         if srv_due():
             return 2
         work_t = time.monotonic()
         delay = gif.next_frame()
         display.refresh(minimum_frames_per_second=0)
         now = time.monotonic()
-        work = now - work_t  # decode+blit: a slow frame (flash read, gc)
-        if work > fps_worst:
-            fps_worst = work
-        if fps_prev_t:
-            # How late was this blit against the gap the previous frame
-            # asked for? Spans run_gif re-entries, so stream probes,
-            # reconnects and fetches land here - the freeze metric.
-            over = (now - fps_prev_t) - fps_prev_delay
-            if over > fps_late:
-                fps_late = over
-        fps_prev_t = now
-        fps_prev_delay = delay
-        fps_shown += 1
+        frame_account("gif", work_t, now, delay)
         next_t += delay
         d = next_t - now
         if d > 0:
             time.sleep(d)
         else:
             next_t = time.monotonic()  # decode slower than gif delay
-        if now - fps_t >= 5.0:
-            print("gif: %.1f fps, worst frame %d ms, worst gap +%d ms, %d B free"
-                  % (fps_shown / (now - fps_t), fps_worst * 1000,
-                     fps_late * 1000, gc.mem_free()))
-            fps_shown = 0
-            fps_worst = fps_late = 0.0
-            fps_t = now
+
+
+def fps_reset():
+    """New slot, new cadence: no gap to charge yet."""
+    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t
+    fps_t = time.monotonic()
+    fps_shown = 0
+    fps_worst = fps_late = 0.0
+    fps_prev_t = 0.0
+
+
+def frame_account(label, work_t, now, delay):
+    """Per-frame cadence bookkeeping and the 5 s report line.
+
+    work = decode/compute+blit of this frame (a slow one: flash read, gc,
+    a heavy ulab step). The gap metric asks how late this blit was against
+    the delay the previous frame requested; it spans run_* re-entries, so
+    stream probes, reconnects and fetches land here - the freeze metric.
+    """
+    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, fps_prev_delay
+    work = now - work_t
+    if work > fps_worst:
+        fps_worst = work
+    if fps_prev_t:
+        over = (now - fps_prev_t) - fps_prev_delay
+        if over > fps_late:
+            fps_late = over
+    fps_prev_t = now
+    fps_prev_delay = delay
+    fps_shown += 1
+    if now - fps_t >= 5.0:
+        print("%s: %.1f fps, worst frame %d ms, worst gap +%d ms, %d B free"
+              % (label, fps_shown / (now - fps_t), fps_worst * 1000,
+                 fps_late * 1000, gc.mem_free()))
+        fps_shown = 0
+        fps_worst = fps_late = 0.0
+        fps_t = now
+
+
+# On-board effects. An fx slot is a module in /fx (see fx/gray_scott.py for
+# the contract): it owns a SIZE x SIZE uint8 index bitmap that displayio
+# colourises through a 256-entry Palette and scales to the panel in C. The
+# module stays imported across stream-service re-entries, like a gif keeps
+# its decode position, and is unloaded (sys.modules + gc) when the slot ends
+# so the next effect starts with the whole heap.
+sys.path.append(FX_DIR)
+
+
+def open_fx(path):
+    """Import the effect and put its bitmap on the panel. Returns the fx
+    tuple, or None when it will not start (bad SIZE, import error, out of
+    memory): the carousel then skips it like an undecodable gif."""
+    fps_reset()
+    name = path[len(FX_DIR) + 1:-3]
+    try:
+        mod = __import__(name)
+        size = mod.SIZE
+        scale = WIDTH // size
+        if size * scale != WIDTH or size * scale != HEIGHT:
+            raise ValueError("SIZE %d does not tile %dx%d" % (size, WIDTH, HEIGHT))
+        pal = displayio.Palette(256)
+        mod.palette(pal)
+        bmp = displayio.Bitmap(size, size, 256)
+        state = mod.start(size)
+    except Exception as err:
+        print("fx: cannot start %s (%r)" % (path, err))
+        sys.modules.pop(name, None)
+        gc.collect()
+        return None
+    group = displayio.Group(scale=scale)
+    group.append(displayio.TileGrid(bmp, pixel_shader=pal))
+    display.root_group = group
+    delay = 1.0 / mod.FPS if mod.FPS else 0.0
+    print("fx: running %s (%dx%d x%d, %s fps target, %d B free)"
+          % (name, size, size, scale, mod.FPS or "max", gc.mem_free()))
+    return (name, bmp, state, delay)
+
+
+def close_fx(fx):
+    """Detach the bitmap and unload the module so its heap comes back."""
+    display.root_group = displayio.Group()
+    sys.modules.pop(fx[0], None)
+    gc.collect()
+
+
+def run_fx(fx):
+    """Compute and blit frames until something interrupts.
+
+    Same return codes as run_gif (0 stream, -1/+1 button, 2 service due),
+    plus None when the effect raised mid-run: the caller then drops the slot
+    the way it drops a gif that fails to open.
+    """
+    name, bmp, state, delay = fx
+    next_t = time.monotonic()
+    while True:
+        if ser is not None and ser.in_waiting:
+            return 0
+        if tcp_ready():
+            return 0
+        step = button_step()
+        if step:
+            return step
+        if ctl_poll():
+            return 3
+        if srv_due():
+            return 2
+        work_t = time.monotonic()
+        try:
+            bitmaptools.arrayblit(bmp, state.frame())
+        except Exception as err:
+            print("fx: %s failed mid-run (%r)" % (name, err))
+            return None
+        display.refresh(minimum_frames_per_second=0)
+        now = time.monotonic()
+        frame_account(name, work_t, now, delay)
+        next_t += delay
+        d = next_t - now
+        if d < FX_YIELD_S:
+            # The step is at or over budget. Still sleep a sliver: ulab
+            # runs with the VM's background tasks starved, and those are
+            # the web workflow - this board's only console. Observed
+            # 2026-10-23: a flat-out effect left connects at ~30 s and
+            # Ctrl-C/Ctrl-D unanswered until the next auto-reload.
+            d = FX_YIELD_S
+            next_t = now + d
+        time.sleep(d)
 
 
 def black_hold():
@@ -1130,6 +1645,8 @@ def black_hold():
         step = button_step()
         if step:
             return step
+        if ctl_poll():
+            return 3
         if srv_due():
             # Nothing is open here, so service in place: only a fresh bake
             # (which sets srv_jump) is worth leaving the black slot for, and
@@ -1137,16 +1654,19 @@ def black_hold():
             stream_service()
             if srv_jump:
                 return 2
+            if srv_ctl_take():
+                return 3
             continue
         time.sleep(0.05)
 
 
 def build_slots():
-    """The button carousel: black, the cached server gif, then /gifs."""
+    """The button carousel: black, the cached server gif, /gifs, then /fx."""
     slots = [None]  # None = the black slot
     if srv_gif_present():
         slots.append(SERVER_GIF)
     slots.extend(scan_playlist())
+    slots.extend(scan_fx())
     return slots
 
 
@@ -1196,12 +1716,40 @@ def gif_mode():
                 remember(selected)
         if len(slots) != announced:
             announced = len(slots)
-            print("gif: carousel = black, %s%d local"
-                  % ("server, " if SERVER_GIF in slots else "", len(slots) - (2 if SERVER_GIF in slots else 1)))
+            n_fx = len(scan_fx())
+            print("gif: carousel = black, %s%d local, %d fx"
+                  % ("server, " if SERVER_GIF in slots else "",
+                     len(slots) - n_fx - (2 if SERVER_GIF in slots else 1), n_fx))
         selected %= len(slots)
         path = slots[selected]
         if path is None:
             step = black_hold()
+        elif is_fx(path):
+            # Nothing of ours is open on flash, so a NEW can install without
+            # a release hook; srv_jump is the only reason to leave early.
+            fx = open_fx(path)
+            if fx is None:
+                step = None
+            else:
+                while True:
+                    step = run_fx(fx)
+                    if step != 2:
+                        break
+                    stream_service()
+                    if srv_jump:
+                        break
+                    if srv_ctl_take():
+                        step = 3
+                        break
+                close_fx(fx)
+                if step == 0:
+                    print("fx: stream data arrived")
+                elif step == 2:
+                    print("fx: new server gif")
+                elif step == 3:
+                    print("fx: remote switch")
+                elif step is not None:
+                    print("fx: button switch")
         else:
             # Playback and the stream service both live in this frame: run_gif
             # returns 2 when a tick is due, stream_service runs here (shallow
@@ -1220,11 +1768,15 @@ def gif_mode():
                     if open_gif_released:
                         print("gif: new server gif")
                         break
+                    if srv_ctl_take():
+                        step = 3
+                        break
                 if open_gif_obj is not None:
                     close_gif(open_gif_obj)
                     open_gif_obj = None
                 if step != 2:
                     print("gif: %s" % ("stream data arrived" if step == 0
+                                       else "remote switch" if step == 3
                                        else "button switch"))
         if step == 0:
             return
@@ -1233,7 +1785,13 @@ def gif_mode():
             # pull the selection over.
             failed = 0
             continue
-        if step is None:  # only a failed open lands here
+        if step == 3:
+            # A control command picked a slot; nothing was installed.
+            selected = ctl_target
+            remember(selected)
+            failed = 0
+            continue
+        if step is None:  # a failed open, or an effect that raised mid-run
             if path == SERVER_GIF:
                 print("srv: %s will not decode; dropping it" % SERVER_GIF)
                 srv_discard()
@@ -1282,6 +1840,7 @@ while srv_sock is not None and not srv_jump and time.monotonic() < _boot_drain:
 # not, this is still the one place where a dark panel reads as booting
 # rather than as a freeze.
 tcp_listen()
+ctl_listen()
 
 while True:
     gif_mode()  # returns when USB or TCP frame bytes arrive; with neither

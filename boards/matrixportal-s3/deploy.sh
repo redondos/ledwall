@@ -1,17 +1,20 @@
 #!/bin/sh
-# Flash, deploy or restart the MatrixPortal S3 without touching the M4 volume.
+# Flash, deploy, push or restart the MatrixPortal S3 without touching the M4 volume.
 #
-#   ./deploy-s3.sh firmware   # UF2 -> MATRXS3BOOT
-#   ./deploy-s3.sh deploy     # code/boot/lib -> mounted CIRCUITPY
-#   ./deploy-s3.sh restart    # reboot the board over WiFi (no RESET press)
+#   ./deploy-s3.sh firmware            # UF2 -> MATRXS3BOOT
+#   ./deploy-s3.sh deploy              # code/boot/lib -> mounted CIRCUITPY (USB)
+#   ./deploy-s3.sh push [FILE...]      # code.py + fx/*.py -> the board over WiFi
+#   ./deploy-s3.sh restart             # reboot the board over WiFi (no RESET press)
 #
 # restart exists because this board has no console CDC port to hold a REPL
 # (see README: the S3 USB endpoint budget), so microcontroller.reset() is not
 # reachable over USB and every code.py change would otherwise need a physical
 # RESET press. It drives the web workflow's WebSocket REPL at /cp/serial/.
-# There is deliberately no WiFi file push: CircuitPython refuses to write its
-# own filesystem while boot.py presents the USB drive (409, verified
-# 2026-09-02), so files go over USB with 'deploy'.
+# push is the wall-powered counterpart of deploy: CircuitPython refuses to
+# write its own filesystem while a USB host owns it (409, verified 2026-09-02
+# and again 2026-10-23), so with the cable in use 'deploy'; with the board on
+# wall power the web workflow's PUT /fs/<path> is the only way in, and it is
+# followed by a byte-for-byte readback. code.py auto-reloads on the write.
 # Needs S3_HOST plus the settings.toml web API password:
 #   export S3_HOST=198.51.100.195 S3_WEB_PASSWORD=...
 set -eu
@@ -71,6 +74,41 @@ case "$MODE" in
     echo "[s3] eject $DEST, then press RESET once (or: $0 restart) so boot.py applies"
     ;;
 
+  push)
+    : "${S3_HOST:?set S3_HOST}" "${S3_WEB_PASSWORD:?set S3_WEB_PASSWORD}"
+    shift
+    if [ $# -eq 0 ]; then
+      set -- device-s3/code.py device-s3/fx/*.py
+    fi
+    WRITABLE=$(curl -s -m 8 "http://$S3_HOST/cp/diskinfo.json" | tr -d ' ' | sed -n 's/.*"writable":\([a-z]*\).*/\1/p')
+    [ "$WRITABLE" = "true" ] || {
+      echo "error: $S3_HOST reports writable=${WRITABLE:-unreachable}; a USB host owns the flash (use: $0 deploy)" >&2
+      exit 1
+    }
+    for SRC in "$@"; do
+      [ -f "$SRC" ] || { echo "error: $SRC is not a file" >&2; exit 1; }
+      case "$SRC" in
+        device-s3/*) REL=${SRC#device-s3/} ;;
+        *) echo "error: $SRC is not under device-s3/" >&2; exit 1 ;;
+      esac
+      CODE=$(curl -s -o /dev/null -w '%{http_code}' -u ":$S3_WEB_PASSWORD" \
+             -X PUT --data-binary "@$SRC" "http://$S3_HOST/fs/$REL")
+      case "$CODE" in
+        201|204) ;;
+        *) echo "error: PUT /fs/$REL -> HTTP $CODE" >&2; exit 1 ;;
+      esac
+      curl -s -f -u ":$S3_WEB_PASSWORD" "http://$S3_HOST/fs/$REL" -o "$ROOT/.push-readback" || {
+        echo "error: readback of /fs/$REL failed" >&2; exit 1
+      }
+      cmp -s "$ROOT/.push-readback" "$SRC" || {
+        echo "error: /fs/$REL differs from $SRC after push" >&2; rm -f "$ROOT/.push-readback"; exit 1
+      }
+      echo "[s3] /fs/$REL <- $SRC (HTTP $CODE, readback identical)"
+    done
+    rm -f "$ROOT/.push-readback"
+    echo "[s3] code.py auto-reloads on write; switch effects with: echo 'fx NAME' | nc $S3_HOST 5002"
+    ;;
+
   restart)
     # Delegated, not reimplemented. This used to drive the REPL inline and
     # got both hard parts wrong (2026-09-02): it sent Ctrl-C then the reset
@@ -85,7 +123,7 @@ case "$MODE" in
     ;;
 
   *)
-    echo "usage: $0 [firmware|deploy|restart]" >&2
+    echo "usage: $0 [firmware|deploy|push [FILE...]|restart]" >&2
     exit 2
     ;;
 esac

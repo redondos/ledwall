@@ -19,3 +19,31 @@ CIRCUITPY_WEB_API_PASSWORD = "replace-me"
 # live path (7 fps at 64x64, against ~30 fps over TCP).
 #   uv run bridge/bridge.py --panel 64x64 --tcp <board-ip> --test particles
 # MATRIX_STREAM_PORT = "5001"
+
+# Optional. Fallback networks, tried in order of measured signal strength
+# when the primary is out of range (code.py scans once, then joins the
+# strongest known SSID). Numbering starts at 2 and must be contiguous.
+#
+# Keep the PRIMARY in CIRCUITPY_WIFI_*: the firmware's web workflow — this
+# board's only console — reads only those keys, and when that SSID is absent
+# it leaves the radio OFF (code.py re-enables it before scanning).
+#
+# Each entry may carry its own WIFI_<n>_SERVER (bare origin, like
+# MATRIX_LED_SERVER). Omit it away from home: led-visualsgen's VIP only
+# exists on the home LAN, and its public name sits behind Cloudflare Access,
+# which a board cannot answer — so no server key means server mode stays
+# off on that network instead of freezing the panel on dead polls.
+# WIFI_2_SSID = "replace-me"
+# WIFI_2_PASSWORD = "replace-me"
+# WIFI_2_SERVER = ""
+
+# Optional. Poll the bake server from OUTSIDE the home LAN, through
+# Cloudflare Access. Point the away-network's server at the public name and
+# provide an Access SERVICE TOKEN (Zero Trust -> Access -> Service Auth);
+# the token must be accepted by a policy on an application scoped to
+# visuals.example.com. Headers are only ever sent over https. Remote mode
+# is poll-only (one conditional GET / 45 s): the raw-socket /stream channel
+# does not ride through Cloudflare's idle-connection reaping.
+# WIFI_2_SERVER = "https://visuals.example.com"
+# CF_ACCESS_CLIENT_ID = "<token>.access"
+# CF_ACCESS_CLIENT_SECRET = "replace-me"

@@ -382,6 +382,16 @@ class Store:
         self.snapshot: Snapshot | None = None
         self.device: dict | None = None  # {"flash_free": int, "last_seen": iso}
         self._device_persisted = 0.0
+        # Carousel state and the remote-control relay, both under `change`:
+        # slots is the device's X-Slots report from its last /stream connect
+        # (in memory only; it is re-sent on every reconnect), ctl_queue holds
+        # command lines waiting for the next PING slot on the held stream,
+        # streams counts held /stream connections so POST /ctl can refuse
+        # honestly when nobody is listening.
+        self.slots: list[dict] | None = None
+        self.slots_at: str | None = None
+        self.ctl_queue: list[str] = []
+        self.streams = 0
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -439,6 +449,9 @@ class Store:
             "updated_at": None, "source": None,
         })
         out["device"] = self.device
+        out["slots"] = self.slots
+        out["slots_at"] = self.slots_at
+        out["streams"] = self.streams
         return out
 
     # ---- writes ------------------------------------------------------------
@@ -481,6 +494,39 @@ class Store:
                 self._device_persisted = now
                 _write_atomic(self.device_file,
                               json.dumps(self.device).encode() + b"\n")
+
+    def note_slots(self, header: str):
+        """Parse the device's X-Slots header, one `kind:index:name` word per
+        carousel slot (`black:0:black server:1:server gif:2:rain *fx:7:aurora`),
+        the `*` marking the slot the carousel is on. Kind is the word a
+        control command addresses the slot with (`fx NAME`, `gif NAME`,
+        `black`, `server`); the UI groups and labels buttons by it."""
+        slots = []
+        for word in header.split():
+            cur = word.startswith("*")
+            parts = word.lstrip("*").split(":", 2)
+            if len(parts) != 3 or not parts[1].isdigit() or not parts[2] \
+                    or parts[0] not in ("black", "server", "fx", "gif"):
+                continue
+            slots.append({"kind": parts[0], "index": int(parts[1]),
+                          "name": parts[2], "current": cur})
+        with self.change:
+            self.slots = slots or None
+            self.slots_at = _now_iso()
+
+    def control(self, line: str) -> dict:
+        """Queue one control line for the held /stream; the stream thread
+        writes it as `CTL <line>`. Refuses when no stream is held: the panel
+        is off, on USB (server mode is off there), or mid-reconnect — a
+        queued line would otherwise fire at an arbitrary later moment."""
+        with self.change:
+            if self.streams == 0:
+                raise ApiError(409, f"{self.panel.id} holds no /stream right "
+                                    f"now (off, on USB, or reconnecting); "
+                                    f"nothing to relay the command to")
+            self.ctl_queue.append(line)
+            self.change.notify_all()
+        return {"panel": self.panel.id, "queued": line, "streams": self.streams}
 
     def cap(self) -> tuple[int, str]:
         """Effective size limit and a human explanation of which bound it is.
@@ -771,7 +817,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._dispatch({"/pattern": self._post_pattern},
-                       {"pattern": self._post_pattern_scoped})
+                       {"pattern": self._post_pattern_scoped,
+                        "ctl": self._post_ctl})
 
     def do_PUT(self):
         self._dispatch({}, {"current.gif": self._put_gif})
@@ -819,15 +866,20 @@ class Handler(BaseHTTPRequestHandler):
         conntrack and the device's 60s liveness window), `NEW <etag>` when
         this panel's published snapshot stops matching the client's
         If-None-Match (then close — the client fetches its current.gif and
-        reconnects), `BYE` at the STREAM_MAX_S cap. A client that connects
-        already-stale gets its NEW immediately: wait_for evaluates the
-        predicate before first waiting, so a reconnect after a missed bake
-        degenerates to exactly one poll.
+        reconnects), `CTL <words>` for each command queued by POST /ctl (the
+        device resolves it and reconnects with a fresh X-Slots), `BYE` at
+        the STREAM_MAX_S cap. A client that connects already-stale gets its
+        NEW immediately: wait_for evaluates the predicate before first
+        waiting, so a reconnect after a missed bake degenerates to exactly
+        one poll.
 
         Everything after end_headers() is hand-written body bytes: no _json
         error paths from here on — a send failure just means the peer is gone.
         """
         self._note_flash_header(store)
+        slots = self.headers.get("X-Slots")
+        if slots is not None:
+            store.note_slots(slots)
         client_etag = self.headers.get("If-None-Match")
         self.send_response(200)
         self.send_header("Content-Type", "text/x-led-stream")
@@ -838,29 +890,98 @@ class Handler(BaseHTTPRequestHandler):
         # A peer that vanished mid-hold must fail the next write instead of
         # parking this thread on a full TCP buffer forever.
         self.connection.settimeout(STREAM_SEND_TIMEOUT_S)
+        # The device never sends on a held stream, so a blocking recv here
+        # returns only at EOF/reset: this watcher turns "peer closed" into a
+        # condition wake-up within milliseconds. Without it the hold would
+        # discover the close at its next PING (up to STREAM_PING_S later), and
+        # in that window the device's reconnect would make two holds compete
+        # for one ctl_queue - the ghost would drain and discard a command
+        # (the device closes after every CTL it acts on, so the window is
+        # exactly when the next click arrives).
+        gone = threading.Event()
+        done = threading.Event()  # handler finished: lets the watcher exit
+        sock = self.connection
 
-        def fresher():
+        def watch():
+            try:
+                while not done.is_set():
+                    try:
+                        if not sock.recv(64):
+                            break
+                    except TimeoutError:
+                        continue  # STREAM_SEND_TIMEOUT_S applies to recv too
+            except OSError:
+                pass
+            gone.set()
+            with store.change:
+                store.change.notify_all()
+
+        threading.Thread(target=watch, daemon=True,
+                         name=f"stream-watch-{store.panel.id}").start()
+
+        def pending():
+            if gone.is_set():
+                return gone
             snap = store.snapshot
-            if snap is None or etag_matches(client_etag, snap.etag):
-                return None
-            return snap
+            if snap is not None and not etag_matches(client_etag, snap.etag):
+                return snap
+            if store.ctl_queue:
+                lines, store.ctl_queue[:] = list(store.ctl_queue), []
+                return lines
+            return None
 
         deadline = time.monotonic() + STREAM_MAX_S
+        with store.change:
+            store.streams += 1
         try:
             while True:
                 with store.change:
-                    snap = store.change.wait_for(fresher, timeout=STREAM_PING_S)
-                if snap is not None:
-                    self.wfile.write(b"NEW %s\n" % snap.etag.encode())
+                    got = store.change.wait_for(pending, timeout=STREAM_PING_S)
+                if got is gone:
                     log(f"[stream:{store.panel.id}] {self.address_string()} "
-                        f"<- NEW {snap.etag}")
+                        f"closed by peer")
                     return
+                if isinstance(got, Snapshot):
+                    self.wfile.write(b"NEW %s\n" % got.etag.encode())
+                    log(f"[stream:{store.panel.id}] {self.address_string()} "
+                        f"<- NEW {got.etag}")
+                    return
+                if got:
+                    for line in got:
+                        self.wfile.write(b"CTL %s\n" % line.encode())
+                        log(f"[stream:{store.panel.id}] "
+                            f"{self.address_string()} <- CTL {line}")
+                    continue
                 if time.monotonic() >= deadline:
                     self.wfile.write(b"BYE\n")
                     return
                 self.wfile.write(b"PING\n")
         except OSError as exc:
             log(f"[stream:{store.panel.id}] {self.address_string()} gone ({exc})")
+        finally:
+            done.set()
+            with store.change:
+                store.streams -= 1
+
+    def _post_ctl(self, store: Store):
+        """Relay one control-port command to the panel over its held stream.
+
+        Body: {"cmd": "fx aurora"} — the same grammar as the device's TCP
+        :5002 port (list|status|next|prev|slot N|fx NAME|gif NAME|black|
+        server); the device resolves it, so an unknown name fails there (on
+        its console), not here. 202: queued on a live stream. 409: no stream
+        held, nothing to relay to."""
+        try:
+            body = json.loads(self._read_body(MAX_JSON_BYTES))
+        except ValueError as exc:
+            raise ApiError(400, "body is not JSON") from exc
+        cmd = body.get("cmd") if isinstance(body, dict) else None
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ApiError(400, 'body wants {"cmd": "fx NAME"}')
+        cmd = " ".join(cmd.split())
+        if len(cmd) > 96 or not all(32 <= ord(c) < 127 for c in cmd):
+            raise ApiError(400, "cmd must be printable ASCII, at most 96 chars")
+        self._json(202, store.control(cmd))
 
     def _get_gif(self, store: Store):
         self._note_flash_header(store)
