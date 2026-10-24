@@ -733,3 +733,128 @@ def test_catalog_s3_only_upload(server):
     assert jcall(server, "POST", "/p/m4/show", {"kind": "catalog", "name": "square-only",
                                                  "wait": 0})[0] == 400
     assert jcall(server, "DELETE", "/catalog/square-only")[0] == 200
+
+
+# ---- stream kind: live frames to a fake frame port ---------------------------
+
+class FakeFramePort:
+    """The S3's :5001 as the firmware presents it: a listener that reads
+    MAGIC-framed RGB565 frames. Counts frames; nothing else."""
+
+    def __init__(self):
+        self.srv = socket.socket()
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(1)
+        self.port = self.srv.getsockname()[1]
+        self.frames = 0
+        self.bytes = 0
+        self.stop = threading.Event()
+        self.t = threading.Thread(target=self._serve, daemon=True)
+        self.t.start()
+
+    def _serve(self):
+        self.srv.settimeout(0.2)
+        conn = None
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.srv.accept()
+                break
+            except socket.timeout:
+                continue
+        if conn is None:
+            return
+        conn.settimeout(0.2)
+        buf = b""
+        magic = srv_mod.geometry.MAGIC
+        while not self.stop.is_set():
+            try:
+                chunk = conn.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            self.bytes += len(chunk)
+            buf += chunk
+            while True:
+                i = buf.find(magic)
+                if i < 0 or len(buf) < i + 8:
+                    buf = buf[-3:] if i < 0 else buf[i:]
+                    break
+                n = int.from_bytes(buf[i + 4:i + 6], "little")
+                if len(buf) < i + 8 + n:
+                    buf = buf[i:]
+                    break
+                self.frames += 1
+                buf = buf[i + 8 + n:]
+        conn.close()
+
+    def close(self):
+        self.stop.set()
+        self.t.join(timeout=2)
+        self.srv.close()
+
+
+srv_mod = None
+
+
+@pytest.fixture
+def frame_port(server, monkeypatch):
+    global srv_mod
+    srv_mod = server.mod
+    port = FakeFramePort()
+    panel = server.mod.PANEL_INDEX["s3"]
+    monkeypatch.setattr(panel, "stream_host", "127.0.0.1")
+    monkeypatch.setattr(server.mod.geometry, "STREAM_PORT", port.port)
+    yield port
+    server.bakery.stores["s3"].streamer.stop()
+    port.close()
+
+
+def test_stream_show_sends_frames_and_stop_returns(server, frame_port):
+    shows = jcall(server, "GET", "/p/s3/shows")[2]["shows"]
+    assert any(s["kind"] == "stream" and s["name"] == "particles" for s in shows)
+    assert any(s["kind"] == "stream" and s["name"] == "stop" for s in shows)
+
+    status, _, body = jcall(server, "POST", "/p/s3/show",
+                            {"kind": "stream", "name": "sweep", "knobs": {"fps": 30, "cap": 0.5},
+                             "wait": 5})
+    assert status == 200, body
+    assert body["landed"] and body["stream"]["sent"] >= 10
+    assert body["knobs"] == {"fps": 30.0, "cap": 0.5}
+    st = jcall(server, "GET", "/p/s3/status")[2]
+    assert st["now"]["kind"] == "stream" and st["now"]["name"] == "sweep"
+    assert st["stream"]["connected"] is True
+    hdrs = call(server, "GET", "/p/s3/now.gif")[1]
+    assert hdrs["X-Now"] == "stream sweep"
+    time.sleep(0.5)
+    assert frame_port.frames >= 10
+    # one frame is header + 64*64*2 bytes
+    assert frame_port.bytes >= frame_port.frames * (8 + 64 * 64 * 2) * 0.9
+
+    # another stream replaces it; a non-stream show stops it
+    status, _, body = jcall(server, "POST", "/p/s3/show",
+                            {"kind": "stream", "name": "text", "knobs": {"text": "hi"}, "wait": 5})
+    assert status == 200 and body["stream"]["name"] == "text"
+    status, _, body = jcall(server, "POST", "/p/s3/show", {"kind": "stream", "name": "stop"})
+    assert status == 200 and body["stopped"]["name"] == "text"
+    assert jcall(server, "GET", "/p/s3/status")[2]["stream"] is None
+    assert jcall(server, "GET", "/p/s3/status")[2]["now"]["kind"] != "stream"
+
+
+def test_stream_validation_and_no_listener(server, frame_port):
+    for bad in ({"kind": "stream", "name": "disco"},
+                {"kind": "stream", "name": "text"},                      # needs text
+                {"kind": "stream", "name": "plasma", "knobs": {"fps": "x"}},
+                {"kind": "stream", "name": "plasma", "knobs": {"nope": 1}}):
+        assert jcall(server, "POST", "/p/s3/show", bad)[0] == 400, bad
+    # the M4 has no frame port
+    assert jcall(server, "POST", "/p/m4/show", {"kind": "stream", "name": "plasma"})[0] == 400
+    assert not any(s["kind"] == "stream" for s in jcall(server, "GET", "/p/m4/shows")[2]["shows"])
+    # nobody listening: 409, nothing left running
+    frame_port.close()
+    status, _, body = jcall(server, "POST", "/p/s3/show", {"kind": "stream", "name": "plasma"})
+    assert status == 409, body
+    assert jcall(server, "GET", "/p/s3/status")[2]["stream"] is None

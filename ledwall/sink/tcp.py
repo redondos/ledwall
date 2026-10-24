@@ -1,6 +1,5 @@
 """The MatrixPortal S3's TCP frame port (:5001). The board listens; we connect."""
 import socket
-import sys
 import time
 
 class TcpSink:
@@ -25,12 +24,10 @@ class TcpSink:
         self.reconnects = 0
         self._down_since = 0.0
         self._next_try = 0.0
-        try:
-            self._open()
-        except OSError as err:
-            sys.exit(f"[tcp] cannot reach {self.name}: {err}\n"
-                     f"[tcp] is the board up and listening? "
-                     f"curl -m 4 -s http://{host}/cp/version.json")
+        # Raises OSError when the board is not listening; the CLI turns that
+        # into its exit message, the server into a 409 — a library must not
+        # sys.exit() a long-running process.
+        self._open()
 
     def _open(self) -> None:
         sk = socket.create_connection((self.host, self.port), timeout=5)

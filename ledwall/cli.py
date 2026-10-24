@@ -193,7 +193,12 @@ def main():
 
     if args.tcp:
         _host, _, _port = args.tcp.partition(":")
-        sink = TcpSink(_host, int(_port or STREAM_PORT))
+        try:
+            sink = TcpSink(_host, int(_port or STREAM_PORT))
+        except OSError as err:
+            sys.exit(f"[tcp] cannot reach {_host}:{_port or STREAM_PORT}: {err}\n"
+                     f"[tcp] is the board up and listening? "
+                     f"curl -m 4 -s http://{_host}/cp/version.json")
     else:
         sink = SerialSink(find_data_port(args.port))
     print(f"[{sink.transport}] streaming to {sink.name}")

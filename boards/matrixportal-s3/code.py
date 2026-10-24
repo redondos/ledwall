@@ -387,9 +387,14 @@ def status_line():
         ro = storage.getmount("/").readonly
     except Exception:  # noqa: BLE001 - diagnostics must never raise
         ro = "?"
-    return ("status ssid=%s url=%s srv_state=%s wifi_state=%s usb=%s "
+    try:
+        import wifi
+        link = "rssi=%s pm=%s" % (wifi.radio.ap_info.rssi, wifi.radio.power_management)
+    except Exception as err:  # noqa: BLE001
+        link = "rssi=? pm=?(%s)" % (err,)
+    return ("status ssid=%s %s url=%s srv_state=%s wifi_state=%s usb=%s "
             "flash_ro=%s etag=%s gif=%s err=%s\n"
-            % (wifi_joined, srv_url, srv_state, wifi_state,
+            % (wifi_joined, link, srv_url, srv_state, wifi_state,
                supervisor.runtime.usb_connected, ro, srv_etag,
                srv_gif_present(), srv_last_err or "none"))
 
@@ -494,6 +499,15 @@ def wifi_up():
                 break
         wifi_joined = joined
         srv_set_server(server)
+        # Modem power save (the default, MIN) makes every TCP ACK wait for a
+        # DTIM wake: 8 KB stream frames took 110 ms of socket reads each
+        # (8 fps) at -49 dBm (§0b, 2026-10-24). Wall power here, so trade
+        # the milliwatts for latency. Set here, not in wifi_join: at home
+        # the supervisor has already associated us before code.py runs.
+        try:
+            wifi.radio.power_management = wifi.PowerManagement.NONE
+        except Exception as err:  # noqa: BLE001 - older firmware: keep going
+            print("net: cannot turn wifi power save off (%r)" % (err,))
         print("net: wifi %s, ip %s, server %s"
               % (joined, wifi.radio.ipv4_address, server or "none"))
     except Exception as err:  # noqa: BLE001 - wrong credentials or a missing
@@ -1298,8 +1312,8 @@ def ctl_apply(line):
             "%s%d:%s" % ("*" if i == selected else "", i, slot_name(p))
             for i, p in enumerate(slots))
     if cmd == "status":
-        return "ok slot %d %s | %s" % (selected, slot_name(slots[selected % len(slots)]),
-                                        status_line().strip())
+        return "ok slot %d %s | %s | stream %s" % (selected, slot_name(slots[selected % len(slots)]),
+                                                    status_line().strip(), stream_report)
     if cmd == "set":
         if len(words) != 4:
             return "err set wants FX KEY VALUE"
@@ -1501,16 +1515,23 @@ def resync():
             return False
 
 
+stream_report = "none yet"  # last rx line; `status` on :5002 carries it, so the
+#   intake rate can be read without a console (which itself halves it)
+
+
 def stream_until_idle():
     """Live mode: blit frames until the stream goes silent."""
     label = "tcp" if stream_src else "usb"
     print("stream: live (%s)" % label)
     frames = 0
     t0 = time.monotonic()
+    t_hdr = t_body = t_blit = 0.0  # where a frame's time goes; `status` reports it
     while True:
+        a = time.monotonic()
         if not read_exact(hmv):
             print("stream: idle, back to gif")
             break
+        b = time.monotonic()
         length = parse_len(header)
         if length < 0:
             if not resync():
@@ -1523,13 +1544,23 @@ def stream_until_idle():
             continue
         if not read_exact(rxmv):
             break
+        c = time.monotonic()
         fb[:] = rxbuf
         matrix.refresh()
+        d = time.monotonic()
+        t_hdr += b - a
+        t_body += c - b
+        t_blit += d - c
         frames += 1
         now = time.monotonic()
         if now - t0 >= 5:
-            print("rx %.1f fps (%s)" % (frames / (now - t0), label))
+            global stream_report
+            stream_report = ("rx %.1f fps (%s) hdr %.0f body %.0f blit %.0f ms/frame"
+                             % (frames / (now - t0), label, 1000 * t_hdr / frames,
+                                1000 * t_body / frames, 1000 * t_blit / frames))
+            print(stream_report)
             frames = 0
+            t_hdr = t_body = t_blit = 0.0
             t0 = now
     # Hand the panel back to the carousel with no client attached: the next
     # connect then starts from a clean frame boundary instead of inheriting

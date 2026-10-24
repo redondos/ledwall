@@ -89,6 +89,7 @@ from PIL import Image, ImageSequence
 # no path to resolve.
 import ledwall
 from ledwall import fxsim, gen, geometry
+from ledwall.sink import TcpSink, rgb888_to_frame
 
 PATTERNS = gen.PATTERNS
 BACKGROUNDS = gen.BACKGROUNDS
@@ -100,7 +101,7 @@ UI_FILE = Path(__file__).resolve().parent / "ui.html"
 class Panel:
     """One physical display: routing id, geometry, and its own size budget."""
 
-    __slots__ = ("id", "label", "width", "height", "cap", "aliases", "geo")
+    __slots__ = ("id", "label", "width", "height", "cap", "aliases", "geo", "stream_host")
 
     def __init__(self, id: str, label: str, width: int, height: int, cap: int,
                  aliases: tuple[str, ...]):
@@ -111,6 +112,10 @@ class Panel:
         self.cap = cap
         self.aliases = aliases
         self.geo = geometry.Geometry(width, height)
+        # Where this board listens for live frames (its TCP frame port), if
+        # the server has a leg onto its network: env STREAM_HOST_<ID>. Unset
+        # = no `stream` kind for this panel. The M4 has no frame port.
+        self.stream_host = os.environ.get("STREAM_HOST_" + id.upper()) or None
 
     @property
     def geometry(self) -> str:
@@ -126,6 +131,7 @@ class Panel:
             "geometry": self.geometry,
             "cap_bytes": self.cap,
             "aliases": list(self.aliases),
+            "stream": self.stream_host is not None,
         }
 
 
@@ -736,6 +742,133 @@ def validate_gif(data: bytes, panel: Panel, cap: int) -> tuple[float, int]:
     return round(millis / 1000.0, 3), frames
 
 
+STREAM_FPS_DEFAULT = 25.0
+STREAM_IDLE_S = 3.0  # boards/matrixportal-s3/code.py IDLE_S: silence this long hands the panel back
+
+
+def stream_knob_schema() -> dict:
+    return {
+        "fps": {"type": "float", "default": STREAM_FPS_DEFAULT, "min": 5.0, "max": 30.0,
+                "step": 1.0, "scope": "frame", "help": "frames per second sent to the board"},
+        "cap": {"type": "float", "default": 1.0, "min": 0.1, "max": 1.0, "step": 0.05,
+                "scope": "frame", "help": "brightness cap; 1 = as rendered"},
+        "text": {"type": "str", "max": MAX_TEXT_CHARS, "help": "the message (text pattern)"},
+        "bg": {"type": "enum", "default": "plasma", "options": list(BACKGROUNDS),
+               "help": "what runs behind the text"},
+    }
+
+
+class Streamer:
+    """Live frames to one board's TCP frame port — modality 1, from the pod.
+
+    One thread renders a `ledwall.gen` pattern at the panel's geometry and
+    writes RGB565 frames through `ledwall.sink.TcpSink`; the board shows
+    whatever arrives on :5001 the moment it arrives and hands the panel back
+    to its carousel STREAM_IDLE_S after the last frame. So "stop" is just
+    closing the socket. One streamer per panel; starting another replaces
+    the running one. The board's own slot report is not evidence here (it
+    does not report "streaming"); the socket's acceptance of frames is."""
+
+    def __init__(self, panel: Panel):
+        self.panel = panel
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self.state: dict | None = None  # name, knobs, started_at, sent, dropped, fps, …
+
+    def status(self) -> dict | None:
+        with self._lock:
+            return dict(self.state) if self.state else None
+
+    def start(self, name: str, knobs: dict) -> dict:
+        if self.panel.stream_host is None:
+            raise ApiError(400, f"{self.panel.id} has no stream host configured "
+                                f"(env STREAM_HOST_{self.panel.id.upper()})")
+        self.stop()
+        try:
+            sink = TcpSink(self.panel.stream_host, geometry.STREAM_PORT)
+        except OSError as exc:
+            raise ApiError(409, f"{self.panel.id} is not listening on "
+                                f"{self.panel.stream_host}:{geometry.STREAM_PORT} ({exc}); "
+                                f"on USB the frame port is off") from exc
+        fps = float(knobs.get("fps", STREAM_FPS_DEFAULT))
+        cap = float(knobs.get("cap", 1.0))
+        render, _ = gen.make_test_renderer(name, knobs.get("text", ""),
+                                           knobs.get("bg", "plasma"), self.panel.geo)
+        self._stop = threading.Event()
+        self.state = {"name": name, "knobs": knobs, "started_at": _now_iso(),
+                      "sent": 0, "dropped": 0, "fps": 0.0, "connected": True}
+        self._thread = threading.Thread(
+            target=self._run, args=(sink, render, fps, cap, self._stop),
+            daemon=True, name=f"stream-{self.panel.id}")
+        self._thread.start()
+        log(f"[stream:{self.panel.id}] {name} -> {sink.name} at {fps:g} fps")
+        return self.status()
+
+    def _run(self, sink, render, fps: float, cap: float, stop: threading.Event):
+        period = 1.0 / fps
+        t0 = time.monotonic()
+        next_t = t0
+        window_t, window_n = t0, 0
+        geo = self.panel.geo
+        header = geo.frame_header  # MAGIC + length + ~length, as ledwall.cli sends
+        try:
+            while not stop.is_set():
+                now = time.monotonic()
+                px = render(now - t0)
+                frame, _duty = rgb888_to_frame(px.tobytes(), geo, cap)
+                ok = sink.write(header + frame)
+                with self._lock:
+                    if self.state is None:
+                        break
+                    self.state["sent" if ok else "dropped"] += 1
+                    self.state["connected"] = sink.sock is not None
+                    window_n += ok
+                    if now - window_t >= 1.0:
+                        self.state["fps"] = round(window_n / (now - window_t), 1)
+                        window_t, window_n = now, 0
+                next_t += period
+                delay = next_t - time.monotonic()
+                if delay < -period:  # fell behind: resync rather than burst
+                    next_t = time.monotonic()
+                elif delay > 0:
+                    stop.wait(delay)
+        except ConnectionError as exc:
+            log(f"[stream:{self.panel.id}] gave up: {exc}")
+            with self._lock:
+                if self.state is not None:
+                    self.state["connected"] = False
+                    self.state["error"] = str(exc)
+        finally:
+            sink.close()
+
+    def stop(self) -> dict | None:
+        with self._lock:
+            state = self.state
+            thread = self._thread
+            self.state = None
+            self._thread = None
+        if thread is not None:
+            self._stop.set()
+            thread.join(timeout=5)
+            log(f"[stream:{self.panel.id}] stopped after {state['sent'] if state else 0} frames")
+        return state
+
+    def wait_frames(self, n: int, timeout: float) -> bool:
+        """Landing evidence: the board's socket took n frames."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                st = self.state
+                if st is None or st.get("error"):
+                    return False
+                if st["sent"] >= n:
+                    return True
+            time.sleep(0.05)
+        with self._lock:
+            return bool(self.state and self.state["sent"] >= n)
+
+
 class Snapshot:
     """Immutable view of one panel's currently published GIF."""
 
@@ -802,6 +935,7 @@ class Store:
         # fresh report from the one it started with).
         self.fetched: dict | None = None
         self.slots_seq = 0
+        self.streamer = Streamer(panel)
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -866,6 +1000,7 @@ class Store:
         out["fetched"] = self.fetched
         out["current"] = self.current()
         out["now"] = self.now()
+        out["stream"] = self.streamer.status()
         return out
 
     # ---- writes ------------------------------------------------------------
@@ -951,6 +1086,11 @@ class Store:
         server put there. `key` changes whenever the picture would, so the
         UI refetches now.gif only then. None = nothing known (never baked,
         never reported)."""
+        live = self.streamer.status()
+        if live and live.get("connected"):
+            # Frames on :5001 preempt whatever slot the board reported.
+            return {"kind": "stream", "name": live["name"], "knobs": live["knobs"],
+                    "fps": live["fps"], "key": "stream:%s:%s" % (live["name"], live["started_at"])}
         cur = self.current()
         snap = self.snapshot
         if cur is None:
@@ -1268,7 +1408,7 @@ def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
     return params, raw.get("targets")
 
 
-SHOW_KINDS = ("black", "server", "gif", "fx", "pattern", "catalog")
+SHOW_KINDS = ("black", "server", "gif", "fx", "pattern", "catalog", "stream")
 
 
 def shows_for(store: Store, fx_catalog: dict, catalog: Catalog) -> list[dict]:
@@ -1313,6 +1453,12 @@ def shows_for(store: Store, fx_catalog: dict, catalog: Catalog) -> list[dict]:
                          current=bool(on_server and live_id == it["id"])))
     for name in PATTERNS:
         out.append(entry("pattern", name, knobs=pattern_knob_schema(name)))
+    if store.panel.stream_host:
+        live = store.streamer.status()
+        for name in PATTERNS:
+            out.append(entry("stream", name, knobs=stream_knob_schema(),
+                             current=bool(live and live.get("connected") and live["name"] == name)))
+        out.append(entry("stream", "stop", knobs={}, current=False))
     return out
 
 
@@ -1357,6 +1503,31 @@ def validate_show_spec(spec, fx_catalog: dict, catalog: Catalog) -> dict:
             raise ApiError(400, f"no catalog entry {name!r}; GET /catalog lists them")
         if knobs:
             raise ApiError(400, "catalog takes no knobs")
+    elif kind == "stream":
+        if name != "stop" and name not in PATTERNS:
+            raise ApiError(400, f"stream wants one of {', '.join(PATTERNS)}, or stop")
+        schema = stream_knob_schema()
+        for key, value in knobs.items():
+            spec = schema.get(key)
+            if spec is None:
+                raise ApiError(400, f"stream has no knob {key!r}; it has {', '.join(schema)}")
+            if spec["type"] == "str":
+                if not isinstance(value, str) or len(value) > spec["max"]:
+                    raise ApiError(400, f"{key}: a string of at most {spec['max']} chars")
+                out["knobs"][key] = value.strip()
+            elif spec["type"] == "enum":
+                if value not in spec["options"]:
+                    raise ApiError(400, f"{key} must be one of {', '.join(spec['options'])}")
+                out["knobs"][key] = value
+            else:
+                if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                    raise ApiError(400, f"{key}: value must be a number")
+                try:
+                    out["knobs"][key] = fxsim.knob_coerce(spec, value)
+                except ValueError as exc:
+                    raise ApiError(400, f"{key}: {exc}") from exc
+        if name == "text" and not out["knobs"].get("text"):
+            raise ApiError(400, "stream text wants knobs.text")
     elif knobs:
         raise ApiError(400, f"{kind} takes no knobs")
     panel = spec.get("panel")
@@ -1383,6 +1554,37 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog) -> tuple
     result = {"panel": store.panel.id, "kind": kind, "name": name, "knobs": knobs}
     with store.change:
         seq0 = store.slots_seq
+    if kind == "stream":
+        if store.panel.stream_host is None:
+            raise ApiError(400, f"{store.panel.id} has no frame port the server can reach")
+        if name == "stop":
+            before = store.streamer.stop()
+            result.update({"landed": True, "stopped": before,
+                           "evidence": {"waited_s": 0.0, "note": "the socket is closed; the "
+                                        f"board hands the panel back after {STREAM_IDLE_S:g} s"}})
+            return 200, result
+        live = store.streamer.start(name, knobs)
+        # Evidence: the board's socket took real frames — a listening port
+        # that accepts bytes is the board in stream mode (its frame loop is
+        # what reads them); a dead board refuses the connect (409 above) or
+        # stalls the writes (dropped climbs, sent does not).
+        ok = store.streamer.wait_frames(10, max(0.0, wait_s))
+        with store.change:
+            store.change.notify_all()
+        st = store.streamer.status() or live
+        result.update({"landed": ok, "stream": st,
+                       "evidence": {"waited_s": round(time.monotonic() - t0, 2),
+                                    "frames_sent": st.get("sent", 0),
+                                    "frames_dropped": st.get("dropped", 0)}})
+        if not ok:
+            result["note"] = (f"the board accepted the connection but took "
+                              f"{st.get('sent', 0)} frames in {wait_s:g} s; poll "
+                              f"GET /p/{store.panel.id}/status (stream)")
+        return (200 if ok else 202), result
+    # Anything else replaces a running stream: frames on :5001 would keep
+    # preempting the slot the caller just asked for.
+    if store.streamer.status() is not None:
+        result["stopped_stream"] = store.streamer.stop()
     if kind in ("pattern", "catalog"):
         if kind == "pattern":
             params = dict(knobs)
@@ -1941,6 +2143,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, f"{store.panel.id} runs effect {name!r}, which "
                                     f"fx/ here does not have; no preview")
             data = self.previewer.render(name, store.knobs.get(name, {}))
+        elif kind == "stream":
+            if name not in PATTERNS:
+                raise ApiError(404, f"no preview for stream {name!r}")
+            data = self.previewer.render_pattern(name, store.panel, self.bakery.bake_lock,
+                                                 self.bakery.dir)
         elif kind == "gif":
             path = self.catalog.flash_gif(name, store.panel.id)
             if path is None:
