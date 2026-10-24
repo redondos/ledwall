@@ -467,18 +467,18 @@ in one buffered read would claw some back; not attempted, because 30 fps at
 64×64 already exceeds what Chromatik is asked to produce here and it would
 touch the framing path both transports share.
 
-**2026-10-24: the same path takes ~8 fps.** Measured three ways with
-the board's own `status` line (which now carries the last `rx` split, RSSI
-and the modem power-save state): header 2 / body 110 / blit 7 ms per 8 KB
-frame — the socket intake is the cost, not the loop. 75–85 KB/s from the
-Mac, from the node's `wlp6s0` leg (the pod's path) and with `probe_tcp.py`
-in place of `code.py` (84 KB/s raw, no framing, no display); board → host
-still moves 383 KB/s; -49 dBm; the same with `wifi.PowerManagement.NONE`
-(now set in `wifi_up`) and with the server pod scaled to zero. So the
-AP → board direction is slow for every sender and it is not `code.py`.
-What is left is RF: the mesh backhaul, the AP's rate control for this
-client, 2.4 GHz congestion. Until that is found, live streaming works at
-~8 fps.
+**2026-10-24: ~8 fps for a day, then 30 again — it was the link.** The
+board's `status` line now ends with the last `rx N fps (tcp) hdr/body/blit
+ms/frame`, its RSSI and its power-management state, which is the instrument
+that settled it: `body` (the socket reads) was 110 of 120 ms per 8 KB frame,
+identically from the Mac, from the node's own `wlp6s0` and from
+`probe_tcp.py` run in place of `code.py` (84 KB/s raw, no framing, no
+display) — so not firmware, not the sender, not modem power save (off since
+this day: `wifi.PowerManagement.NONE` in `wifi_up`), not the held server
+stream. After the panel was repositioned and the WiFi side dropped and
+recovered, the same code did 30 fps with `body` at 25 ms. The AP/mesh path
+was the whole story. `pm`, `rssi` and that `rx` line stay in `status` because
+they are what distinguishes a slow link from slow firmware in one command.
 
 **Measure with the console closed.** An open web-workflow console costs a
 large fraction of throughput: the same stream read 13.6 fps device-side with
