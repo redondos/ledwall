@@ -5,7 +5,7 @@ import sys
 import numpy as np
 from PIL import Image
 
-from ledwall import geometry as G
+from ledwall.geometry import Geometry
 from ledwall.gen.patterns import make_test_renderer
 from ledwall.gen.video import VideoSource
 
@@ -33,7 +33,7 @@ def _write_gif(path: str, px: list, fps: float, colors: int, wrap: str):
 
 
 def export_gif(path: str, pattern: str, text: str, bg: str, fps: float,
-               seconds: float | None, crossfade: float = 0.5,
+               seconds: float | None, geo: Geometry, crossfade: float = 0.5,
                colors: int = 256):
     """Render one loop of a test pattern to an animated GIF.
 
@@ -42,7 +42,7 @@ def export_gif(path: str, pattern: str, text: str, bg: str, fps: float,
     `seconds` and crossfade the tail into pre-roll frames that lead into
     frame 0, which hides the seam in the motion.
     """
-    render, loop_s = make_test_renderer(pattern, text, bg)
+    render, loop_s = make_test_renderer(pattern, text, bg, geo)
     exact = seconds is None and loop_s is not None
     total_s = seconds or loop_s or 6.0
     n = max(1, round(total_s * fps))
@@ -60,7 +60,7 @@ def export_gif(path: str, pattern: str, text: str, bg: str, fps: float,
 
 
 def export_video_gif(path: str, source: VideoSource, fps: float, seconds: float,
-                     crossfade: float = 0.5, colors: int = 256):
+                     geo: Geometry, crossfade: float = 0.5, colors: int = 256):
     """Bake `seconds` of a video into a GIF for the device's flash playlist.
 
     Footage has no natural loop, so the tail fades into the opening frames —
@@ -70,7 +70,7 @@ def export_video_gif(path: str, source: VideoSource, fps: float, seconds: float,
     raw = []
     for frame in source.frames():
         raw.append(np.frombuffer(frame, dtype=np.uint8)
-                   .reshape(G.HEIGHT, G.WIDTH, 3).astype(np.float32))
+                   .reshape(geo.height, geo.width, 3).astype(np.float32))
         if len(raw) >= limit:
             break
     source.close()

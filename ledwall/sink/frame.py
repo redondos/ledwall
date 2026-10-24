@@ -6,9 +6,9 @@ import threading
 import numpy as np
 from PIL import Image
 
-from ledwall import geometry as G
+from ledwall.geometry import Geometry
 
-def rgb888_to_frame(payload: bytes, cap: float = 1.0) -> tuple:
+def rgb888_to_frame(payload: bytes, geo: Geometry, cap: float = 1.0) -> tuple:
     """OPC RGB888 payload -> (native RGB565-LE frame, duty).
 
     `duty` is the frame's mean subpixel level, 0..1 — a linear proxy for panel
@@ -21,7 +21,7 @@ def rgb888_to_frame(payload: bytes, cap: float = 1.0) -> tuple:
     Returns (None, 0.0) for a payload whose pixel count is not a known size.
     """
     n = len(payload) // 3
-    size = G.SIZES.get(n)
+    size = geo.sizes.get(n)
     if size is None:
         return None, 0.0
     w, h, scale = size
@@ -32,7 +32,7 @@ def rgb888_to_frame(payload: bytes, cap: float = 1.0) -> tuple:
         # read as Lego on a 64x64 panel. Bilinear cannot add detail that the
         # 1,000-pixel Free cap denied us, but these patterns are glows and
         # gradients, and those reconstruct far better smoothed than blocked.
-        px = np.asarray(Image.fromarray(px).resize((G.WIDTH, G.HEIGHT),
+        px = np.asarray(Image.fromarray(px).resize((geo.width, geo.height),
                                                    Image.BILINEAR))
     duty = float(px.mean()) / 255.0
     if cap < 1.0 and duty > cap:

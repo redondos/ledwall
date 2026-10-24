@@ -57,9 +57,10 @@ self-report. Writes are tmp-file + os.replace, so a reader never sees a
 half-written GIF. A pre-0.3.0 flat layout is migrated into `m4/` on startup.
 
 Concurrency: ThreadingHTTPServer, but ONE lock serializes every bake across
-both panels. That is not conservatism — `geometry.configure_panel()` mutates
-module-global geometry, so two concurrent bakes at different sizes would race
-on `geometry.WIDTH`. A bake is ~0.2s, the only writers are hermes and a human,
+both panels. Geometry is a per-panel `Geometry` object now, so sizes cannot
+race; the lock is kept because a bake is CPU-heavy (one render at a time
+keeps the pod responsive) and because the panels' bakes share a scratch file
+path convention. A bake is ~0.2s, the only writers are hermes and a human,
 and a `targets: both` request bakes twice in sequence under that one lock.
 Reads never take it (served bytes are an immutable in-memory snapshot), and
 /stream waiters sit in a per-panel Condition the publish path notifies.
@@ -99,7 +100,7 @@ UI_FILE = Path(__file__).resolve().parent / "ui.html"
 class Panel:
     """One physical display: routing id, geometry, and its own size budget."""
 
-    __slots__ = ("id", "label", "width", "height", "cap", "aliases")
+    __slots__ = ("id", "label", "width", "height", "cap", "aliases", "geo")
 
     def __init__(self, id: str, label: str, width: int, height: int, cap: int,
                  aliases: tuple[str, ...]):
@@ -109,11 +110,12 @@ class Panel:
         self.height = height
         self.cap = cap
         self.aliases = aliases
+        self.geo = geometry.Geometry(width, height)
 
     @property
     def geometry(self) -> str:
         """The key geometry.PANELS uses — the same string in both codebases."""
-        return "%dx%d" % (self.width, self.height)
+        return self.geo.name
 
     def info(self) -> dict:
         return {
@@ -285,13 +287,12 @@ class Previewer:
             hit = self._cache.get(key)
         if hit is not None:
             return hit
-        with bake_lock:  # geometry is process-global; same lock as bake()
-            geometry.configure_panel(panel.geometry)
+        with bake_lock:  # one CPU-heavy render at a time; same lock as bake()
             scratch_dir.mkdir(parents=True, exist_ok=True)
             path = scratch_dir / f"preview-{panel.id}-{name}.scratch.gif"
             try:
                 gen.export_gif(str(path), name, "Hello" if name == "text" else "",
-                               "plasma", 12.0, 2.0, colors=32)
+                               "plasma", 12.0, 2.0, panel.geo, colors=32)
                 data = path.read_bytes()
             finally:
                 path.unlink(missing_ok=True)
@@ -776,7 +777,7 @@ class Store:
         self.meta = data_dir / "current.json"
         self.scratch = data_dir / "bake.scratch.gif"
         self.device_file = data_dir / "device.json"
-        # Shared across panels: ledwall's geometry is process-global.
+        # Shared across panels: one CPU-heavy render at a time.
         self._bake_lock = bake_lock
         self._device_lock = threading.Lock()
         self.change = threading.Condition()  # this panel's /stream waiters
@@ -1042,9 +1043,6 @@ class Store:
         with self._bake_lock:
             t0 = time.monotonic()
             try:
-                # Process-global geometry, so it is set inside the lock and
-                # immediately before the render that reads it.
-                geometry.configure_panel(self.panel.geometry)
                 gen.export_gif(
                     str(self.scratch),
                     params["test"],
@@ -1052,6 +1050,7 @@ class Store:
                     params["bg"],
                     params["fps"],
                     params["seconds"],
+                    self.panel.geo,
                     colors=params["colors"],
                 )
                 data = self.scratch.read_bytes()

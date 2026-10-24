@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ledwall import geometry
+from ledwall.geometry import Geometry
 from ledwall.sink import LatestFrame, opc_reader
 
 REPO = str(Path(__file__).resolve().parent.parent.parent)
@@ -42,12 +42,12 @@ def load(name, path):
 opc_out = load("opc_out", f"{REPO}/integrations/td/opc_out.py")
 
 PORT = 7899
-geometry.configure_panel("64x32")
+geo = Geometry.of("64x32")
 mailbox = LatestFrame()
 stats = {"rx": 0, "bad": 0}
 threading.Thread(
     target=opc_reader,
-    args=("127.0.0.1", PORT, mailbox, stats),
+    args=("127.0.0.1", PORT, mailbox, stats, geo),
     daemon=True,
 ).start()
 time.sleep(0.3)
@@ -81,7 +81,7 @@ s = socket.create_connection(("127.0.0.1", PORT), timeout=2)
 s.sendall(packet)
 frame = mailbox.take(timeout=2.0)
 assert frame is not None, "bridge produced no frame"
-assert len(frame) == geometry.FRAME_BYTES == 4096, len(frame)
+assert len(frame) == geo.frame_bytes == 4096, len(frame)
 
 got = np.frombuffer(frame, dtype="<u2").reshape(h, w)
 

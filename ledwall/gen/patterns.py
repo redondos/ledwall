@@ -1,6 +1,6 @@
 """Test patterns: plasma, sweep, fire, particles and captioned text.
 
-`make_test_renderer(pattern, text, bg)` -> (render(t) -> HxWx3 uint8,
+`make_test_renderer(pattern, text, bg, geo)` -> (render(t) -> HxWx3 uint8,
 loop_seconds | None). Periodic patterns report the exact period after which
 they repeat so the GIF export can loop them without a crossfade.
 """
@@ -10,7 +10,7 @@ from fractions import Fraction
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from ledwall import geometry as G
+from ledwall.geometry import Geometry
 
 PATTERNS = ("plasma", "sweep", "fire", "particles", "text")
 BACKGROUNDS = ("plasma", "sweep", "fire", "particles")
@@ -74,10 +74,10 @@ def _measure(font, text: str) -> tuple[int, int, tuple]:
     return bbox[2] - bbox[0], bbox[3] - bbox[1], bbox
 
 
-def _build_text_levels(text: str) -> tuple[np.ndarray, int, bool]:
+def _build_text_levels(text: str, geo: Geometry) -> tuple[np.ndarray, int, bool]:
     """Render text once at every blur level.
 
-    Returns (levels[L, G.HEIGHT, strip_w] float32 0..1, strip_w, static).
+    Returns (levels[L, geo.height, strip_w] float32 0..1, strip_w, static).
     Static & centered when it fits the panel; otherwise a marquee strip
     with a half-panel gap before the wrap.
     """
@@ -86,17 +86,17 @@ def _build_text_levels(text: str) -> tuple[np.ndarray, int, bool]:
     for size in range(20, 9, -1):
         candidate = _find_font(size)
         tw, th, bbox = _measure(candidate, text)
-        if tw <= G.WIDTH - 2 and th <= G.HEIGHT - 2:
+        if tw <= geo.width - 2 and th <= geo.height - 2:
             font, static = candidate, True
             break
     if font is None:
         font = _find_font(14)
         tw, th, bbox = _measure(font, text)
-    strip_w = G.WIDTH if static else tw + G.WIDTH // 2
-    img = Image.new("L", (strip_w, G.HEIGHT), 0)
+    strip_w = geo.width if static else tw + geo.width // 2
+    img = Image.new("L", (strip_w, geo.height), 0)
     draw = ImageDraw.Draw(img)
     x = ((strip_w - tw) // 2 if static else 0) - bbox[0]
-    y = (G.HEIGHT - th) // 2 - bbox[1]
+    y = (geo.height - th) // 2 - bbox[1]
     draw.text((x, y), text, fill=255, font=font)
     levels = []
     for radius in BLUR_RADII:
@@ -136,17 +136,21 @@ def _loop_lcm(a: float, b: float) -> float:
 
 
 SWEEP_PX_PER_S = 32  # crosses the 64px panel in exactly 2s
-SWEEP_PERIOD = G.WIDTH / SWEEP_PX_PER_S  # divides the 6s text cycle -> exact loop
 
 
-def _make_sweep(level: float, trail: float):
+def sweep_period(geo: Geometry) -> float:
+    """One full crossing; divides the 6s text cycle -> exact loop."""
+    return geo.width / SWEEP_PX_PER_S
+
+
+def _make_sweep(level: float, trail: float, geo: Geometry):
     """Single bright column marching right, with a dim one-pixel trail."""
 
     def render(t):
-        col = int(t * SWEEP_PX_PER_S) % G.WIDTH
-        px = np.zeros((G.HEIGHT, G.WIDTH, 3), dtype=np.float32)
+        col = int(t * SWEEP_PX_PER_S) % geo.width
+        px = np.zeros((geo.height, geo.width, 3), dtype=np.float32)
         px[:, col] = level
-        px[:, (col - 1) % G.WIDTH] = trail
+        px[:, (col - 1) % geo.width] = trail
         return px
 
     return render
@@ -167,7 +171,7 @@ PARTICLE_CORE = np.array([255.0, 246.0, 228.0], dtype=np.float32)
 PARTICLE_GLOW = np.array([255.0, 138.0, 40.0], dtype=np.float32)
 
 
-def _make_particles(level: float = 1.0):
+def _make_particles(geo: Geometry, level: float = 1.0):
     """Drifting particle swarm: (render(t) -> HxWx3 float32 0..255, period).
 
     Positions wrap on the panel torus, so a particle leaving the right edge
@@ -175,11 +179,11 @@ def _make_particles(level: float = 1.0):
     """
     rng = np.random.default_rng(7)
     n = PARTICLE_COUNT
-    x0 = rng.uniform(0, G.WIDTH, n).astype(np.float32)
-    y0 = rng.uniform(0, G.HEIGHT, n).astype(np.float32)
+    x0 = rng.uniform(0, geo.width, n).astype(np.float32)
+    y0 = rng.uniform(0, geo.height, n).astype(np.float32)
     # Whole-panel crossings per loop: integer counts keep the wrap seamless.
-    vx = (rng.choice([-2, -1, 1, 2], n) * G.WIDTH / PARTICLE_PERIOD).astype(np.float32)
-    vy = (rng.choice([-1, 0, 0, 1], n) * G.HEIGHT / PARTICLE_PERIOD).astype(np.float32)
+    vx = (rng.choice([-2, -1, 1, 2], n) * geo.width / PARTICLE_PERIOD).astype(np.float32)
+    vy = (rng.choice([-1, 0, 0, 1], n) * geo.height / PARTICLE_PERIOD).astype(np.float32)
     speed = np.hypot(vx, vy)
     ux, uy = vx / speed, vy / speed  # along travel
     nx, ny = -uy, ux  # across travel, also the wobble axis
@@ -193,17 +197,17 @@ def _make_particles(level: float = 1.0):
     inv_across = 1.0 / (2.0 * sigma * sigma)
     inv_along = inv_across / (stretch * stretch)
 
-    yy = np.arange(G.HEIGHT, dtype=np.float32)[:, None, None]
-    xx = np.arange(G.WIDTH, dtype=np.float32)[None, :, None]
+    yy = np.arange(geo.height, dtype=np.float32)[:, None, None]
+    xx = np.arange(geo.width, dtype=np.float32)[None, :, None]
 
     def render(t):
         w = np.sin(wobble_k * 2.0 * np.pi * t / PARTICLE_PERIOD + wobble_phase)
-        cx = (x0 + vx * t + PARTICLE_WOBBLE * w * nx) % G.WIDTH
-        cy = (y0 + vy * t + PARTICLE_WOBBLE * w * ny) % G.HEIGHT
+        cx = (x0 + vx * t + PARTICLE_WOBBLE * w * nx) % geo.width
+        cy = (y0 + vy * t + PARTICLE_WOBBLE * w * ny) % geo.height
         # Signed toroidal deltas: wrap on both axes so edge crossings stay
         # smooth and the streak keeps its orientation across the seam.
-        dx = (xx - cx + G.WIDTH * 0.5) % G.WIDTH - G.WIDTH * 0.5
-        dy = (yy - cy + G.HEIGHT * 0.5) % G.HEIGHT - G.HEIGHT * 0.5
+        dx = (xx - cx + geo.width * 0.5) % geo.width - geo.width * 0.5
+        dy = (yy - cy + geo.height * 0.5) % geo.height - geo.height * 0.5
         along = dx * ux + dy * uy
         across = dx * nx + dy * ny
         glow = np.exp(-(along * along * inv_along + across * across * inv_across))
@@ -220,7 +224,7 @@ def _make_particles(level: float = 1.0):
     return render, PARTICLE_PERIOD
 
 
-def _make_fire():
+def _make_fire(geo: Geometry):
     """Doom-style fire: heat propagates upward with random decay and lateral
     wander; palette runs black -> red -> orange -> yellow -> white.
 
@@ -228,7 +232,8 @@ def _make_fire():
     must be pulled in order (which both the streamer and the export do).
     """
     rng = np.random.default_rng()
-    heat = np.zeros((G.HEIGHT + 1, G.WIDTH), dtype=np.int16)
+    w, h = geo.width, geo.height
+    heat = np.zeros((h + 1, w), dtype=np.int16)
     stops = [0.0, 0.25, 0.55, 0.85, 1.0]
     ramp = np.linspace(0.0, 1.0, 256)
     palette = np.stack(
@@ -239,59 +244,59 @@ def _make_fire():
         ],
         axis=1,
     ).astype(np.uint8)
-    row_idx = np.arange(G.HEIGHT)[:, None]
-    col_base = np.arange(G.WIDTH)[None, :]
+    row_idx = np.arange(h)[:, None]
+    col_base = np.arange(w)[None, :]
 
     def render(t):
-        heat[G.HEIGHT] = rng.integers(170, 256, G.WIDTH)  # flickering fuel row
-        shift = rng.integers(-1, 2, (G.HEIGHT, G.WIDTH))
-        decay = rng.integers(0, 14, (G.HEIGHT, G.WIDTH), dtype=np.int16)
-        src = heat[1:][row_idx, (col_base + shift) % G.WIDTH]
-        np.clip(src - decay, 0, 255, out=heat[:G.HEIGHT])
-        return palette[heat[:G.HEIGHT].astype(np.uint8)]
+        heat[h] = rng.integers(170, 256, w)  # flickering fuel row
+        shift = rng.integers(-1, 2, (h, w))
+        decay = rng.integers(0, 14, (h, w), dtype=np.int16)
+        src = heat[1:][row_idx, (col_base + shift) % w]
+        np.clip(src - decay, 0, 255, out=heat[:h])
+        return palette[heat[:h].astype(np.uint8)]
 
     return render
 
 
-def _make_background(bg: str, xx, yy):
+def _make_background(bg: str, xx, yy, geo: Geometry):
     """Text backdrop: (render(t) -> HxWx3 float32, loop_seconds or None).
 
     Dimmed so the caption stays legible on top.
     """
     if bg == "sweep":
-        return _make_sweep(110.0, 30.0), SWEEP_PERIOD
+        return _make_sweep(110.0, 30.0, geo), sweep_period(geo)
     if bg == "fire":
-        fire = _make_fire()
+        fire = _make_fire(geo)
         return lambda t: fire(t).astype(np.float32) * 0.5, None
     if bg == "particles":
-        return _make_particles(0.75)
+        return _make_particles(geo, 0.75)
     return lambda t: _plasma(xx, yy, t) * 0.35, PLASMA_PERIOD
 
 
-def make_test_renderer(pattern: str, text: str = "", bg: str = "plasma"):
+def make_test_renderer(pattern: str, text: str, bg: str, geo: Geometry):
     """Build a frame renderer: (render(t) -> HxWx3 uint8, loop_seconds).
 
     loop_seconds is the exact period after which the animation repeats
     seamlessly, or None for stochastic/aperiodic patterns (fire, marquee
     text), which the GIF export instead wraps with a crossfade.
     """
-    yy, xx = np.mgrid[0:G.HEIGHT, 0:G.WIDTH].astype(np.float32)
+    yy, xx = np.mgrid[0:geo.height, 0:geo.width].astype(np.float32)
 
     if pattern == "sweep":
-        sweep = _make_sweep(255.0, 60.0)
-        return lambda t: sweep(t).astype(np.uint8), SWEEP_PERIOD
+        sweep = _make_sweep(255.0, 60.0, geo)
+        return lambda t: sweep(t).astype(np.uint8), sweep_period(geo)
 
     if pattern == "fire":
-        return _make_fire(), None
+        return _make_fire(geo), None
 
     if pattern == "particles":
-        particles, period = _make_particles()
+        particles, period = _make_particles(geo)
         return lambda t: particles(t).astype(np.uint8), period
 
     if pattern == "text":
-        text_levels, text_strip_w, text_static = _build_text_levels(text)
-        text_cols = np.arange(G.WIDTH)
-        backdrop, bg_period = _make_background(bg, xx, yy)
+        text_levels, text_strip_w, text_static = _build_text_levels(text, geo)
+        text_cols = np.arange(geo.width)
+        backdrop, bg_period = _make_background(bg, xx, yy, geo)
         print(
             "[test] text %r over %s: %s, strip %dpx"
             % (text, bg, "static" if text_static else "marquee", text_strip_w)

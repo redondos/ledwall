@@ -15,7 +15,7 @@ import sys
 import threading
 from collections import deque
 
-from ledwall import geometry as G
+from ledwall.geometry import Geometry
 
 # ---- video -----------------------------------------------------------------
 # ffmpeg owns the hard parts: container, codec, frame-rate conversion and the
@@ -134,15 +134,16 @@ def _punch_chain() -> list[str]:
     return chain
 
 
-def _video_filter(fps: float, fit: str, punch: bool) -> str:
+def _video_filter(fps: float, fit: str, punch: bool, geo: Geometry) -> str:
+    w, h = geo.width, geo.height
     if fit == "cover":
-        fitter = (f"scale={G.WIDTH}:{G.HEIGHT}:force_original_aspect_ratio=increase"
-                  f":flags=area,crop={G.WIDTH}:{G.HEIGHT}")
+        fitter = (f"scale={w}:{h}:force_original_aspect_ratio=increase"
+                  f":flags=area,crop={w}:{h}")
     elif fit == "stretch":
-        fitter = f"scale={G.WIDTH}:{G.HEIGHT}:flags=area"
+        fitter = f"scale={w}:{h}:flags=area"
     else:
-        fitter = (f"scale={G.WIDTH}:{G.HEIGHT}:force_original_aspect_ratio=decrease"
-                  f":flags=area,pad={G.WIDTH}:{G.HEIGHT}:(ow-iw)/2:(oh-ih)/2")
+        fitter = (f"scale={w}:{h}:force_original_aspect_ratio=decrease"
+                  f":flags=area,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
     chain = [f"fps={fps:g}", fitter]
     if punch:
         # Four-bit matrix output makes mid-tones muddy; contrast, saturation,
@@ -220,7 +221,8 @@ class VideoSource:
     it keeps `-stream_loop`); zero frames from it falls back to the pipe.
     """
 
-    def __init__(self, src: str, fps: float, fit: str = "contain",
+    def __init__(self, src: str, fps: float, geo: Geometry,
+                 fit: str = "contain",
                  punch: bool = False, start: float = 0.0, loop: bool = False,
                  fmt: str | None = None, ytdlp: str | None = None,
                  direct: bool = False):
@@ -232,13 +234,14 @@ class VideoSource:
         # both, and PATH order differs between a shell and a launched service.
         print(f"[video] {binary} {_ffmpeg_version()}")
         self.src = src
-        self.filter = _video_filter(fps, fit, punch)
+        self.geo = geo
+        self.filter = _video_filter(fps, fit, punch, geo)
         self.start = start
         self.loop = loop
         self.fmt = fmt or _ytdlp_format()
         self.ytdlp = shlex.split(ytdlp) if ytdlp else None
         self.direct = direct
-        self._buf = bytearray(G.VIDEO_BYTES)
+        self._buf = bytearray(geo.video_bytes)
         self.headers: list[str] = []
         self.base: list[str] | None = None
         self.feed_cmd: list[str] | None = None
@@ -384,7 +387,7 @@ class VideoSource:
         view = memoryview(self._buf)
         budget = STALL_S if self.delivered else FIRST_FRAME_S
         got = 0
-        while got < G.VIDEO_BYTES:
+        while got < self.geo.video_bytes:
             if not select.select([out], [], [], budget)[0]:
                 self.stalled = True
                 print(f"[video] no frame for {budget:g}s; abandoning this "

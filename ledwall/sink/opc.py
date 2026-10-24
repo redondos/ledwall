@@ -1,10 +1,11 @@
 """Open Pixel Control server: Chromatik's native "opc"/"tcp" output."""
 import socket
 
+from ledwall.geometry import Geometry
 from ledwall.sink.frame import LatestFrame, recv_exact, rgb888_to_frame
 
 def opc_reader(listen: str, port: int, mailbox: LatestFrame, stats: dict,
-               cap: float = 1.0):
+               geo: Geometry, cap: float = 1.0):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((listen, port))
@@ -26,7 +27,7 @@ def opc_reader(listen: str, port: int, mailbox: LatestFrame, stats: dict,
                     break
                 if command != 0:  # only SET_PIXEL_COLORS
                     continue
-                frame, duty = rgb888_to_frame(payload, cap)
+                frame, duty = rgb888_to_frame(payload, geo, cap)
                 if frame is None:
                     stats["badsize"] = length // 3
                     continue

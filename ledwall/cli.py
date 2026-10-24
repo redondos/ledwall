@@ -29,16 +29,16 @@ import time
 
 import serial
 
-from ledwall import geometry as G
-from ledwall.geometry import PANELS, STREAM_PORT, configure_panel
+from ledwall.geometry import PANELS, STREAM_PORT, Geometry
 from ledwall.gen import (BACKGROUNDS, PATTERNS, YTDLP_FALLBACK, VideoSource,
                          export_gif, export_video_gif, make_test_renderer)
 from ledwall.sink import (LatestFrame, SerialSink, TcpSink, find_data_port,
                           opc_reader, rgb888_to_frame)
 
 def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict,
-                   text: str = "", bg: str = "plasma", cap: float = 1.0):
-    render, _ = make_test_renderer(pattern, text, bg)
+                   geo: Geometry, text: str = "", bg: str = "plasma",
+                   cap: float = 1.0):
+    render, _ = make_test_renderer(pattern, text, bg, geo)
     print(f"[test] generating '{pattern}' at {fps} fps")
     t0 = time.monotonic()
     period = 1.0 / fps
@@ -46,7 +46,7 @@ def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict,
     while True:
         t = time.monotonic() - t0
         px = render(t)
-        frame, duty = rgb888_to_frame(px.tobytes(), cap)
+        frame, duty = rgb888_to_frame(px.tobytes(), geo, cap)
         stats["rx"] += 1
         stats["duty"] = duty
         mailbox.put(frame)
@@ -59,7 +59,8 @@ def test_generator(pattern: str, fps: float, mailbox: LatestFrame, stats: dict,
 
 
 def video_generator(source: VideoSource, fps: float, mailbox: LatestFrame,
-                    stats: dict, done: threading.Event, cap: float = 1.0):
+                    stats: dict, done: threading.Event, geo: Geometry,
+                    cap: float = 1.0):
     """Pace decoded frames into the mailbox at fps.
 
     Pacing here instead of with ffmpeg's -re makes the OS pipe the flow
@@ -69,7 +70,7 @@ def video_generator(source: VideoSource, fps: float, mailbox: LatestFrame,
     period = 1.0 / fps
     next_t = time.monotonic()
     for frame in source.frames():
-        frame, duty = rgb888_to_frame(frame, cap)
+        frame, duty = rgb888_to_frame(frame, geo, cap)
         stats["rx"] += 1
         stats["played"] += 1
         stats["duty"] = duty
@@ -152,7 +153,7 @@ def main():
                     metavar="N", help="palette size per frame; lower shrinks "
                                       "the file stored on the device")
     args = ap.parse_args()
-    configure_panel(args.panel)
+    geo = Geometry.of(args.panel)
 
     if args.video and args.test:
         ap.error("--video and --test are different sources; pick one")
@@ -163,29 +164,29 @@ def main():
         if args.video:
             export_video_gif(
                 args.gif,
-                VideoSource(args.video, args.gif_fps, args.video_fit,
+                VideoSource(args.video, args.gif_fps, geo, args.video_fit,
                             args.video_punch, args.video_start, loop=False,
                             fmt=args.video_format, ytdlp=args.video_ytdlp,
                             direct=args.video_direct),
-                args.gif_fps, args.seconds or 6.0, args.gif_crossfade,
+                args.gif_fps, args.seconds or 6.0, geo, args.gif_crossfade,
                 args.gif_colors,
             )
             return
         if not args.test:
             sys.exit("--gif requires --test <pattern> or --video <src>")
         export_gif(args.gif, args.test, args.text, args.bg, args.gif_fps,
-                   args.seconds, args.gif_crossfade, args.gif_colors)
+                   args.seconds, geo, args.gif_crossfade, args.gif_colors)
         return
 
     # Built before the port is touched: a bad path or a yt-dlp failure should
     # exit before the device is put into stream mode.
     source = None
     if args.video:
-        source = VideoSource(args.video, args.fps, args.video_fit,
+        source = VideoSource(args.video, args.fps, geo, args.video_fit,
                              args.video_punch, args.video_start, args.video_loop,
                              args.video_format, args.video_ytdlp,
                              args.video_direct)
-        print(f"[video] {args.video} -> {G.WIDTH}x{G.HEIGHT} @ {args.fps:g} fps, "
+        print(f"[video] {args.video} -> {geo.width}x{geo.height} @ {args.fps:g} fps, "
               f"fit {args.video_fit}"
               + (", looping" if args.video_loop else "")
               + ("" if source.seekable else ", piped from yt-dlp"))
@@ -205,25 +206,25 @@ def main():
     if source is not None:
         src = threading.Thread(
             target=video_generator,
-            args=(source, args.fps, mailbox, stats, done, args.max_duty),
+            args=(source, args.fps, mailbox, stats, done, geo, args.max_duty),
             daemon=True,
         )
     elif args.test:
         src = threading.Thread(
             target=test_generator,
-            args=(args.test, args.fps, mailbox, stats, args.text, args.bg,
+            args=(args.test, args.fps, mailbox, stats, geo, args.text, args.bg,
                   args.max_duty),
             daemon=True
         )
     else:
         src = threading.Thread(
             target=opc_reader,
-            args=(args.listen, args.opc_port, mailbox, stats, args.max_duty),
+            args=(args.listen, args.opc_port, mailbox, stats, geo, args.max_duty),
             daemon=True,
         )
     src.start()
 
-    header = G.FRAME_HEADER
+    header = geo.frame_header
     last_report = time.monotonic()
     lost = False
     try:
@@ -248,7 +249,7 @@ def main():
                 if stats["badsize"] is not None:
                     msg += (
                         f" | UNSUPPORTED pixel count {stats['badsize']}"
-                        f" (expected one of {sorted(G.SIZES)})"
+                        f" (expected one of {sorted(geo.sizes)})"
                     )
                     stats["badsize"] = None
                 print(msg)

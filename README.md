@@ -191,7 +191,7 @@ function, not a closure.
 | `boards/matrixportal-s3/probe_socket.py` | MatrixPortal **S3** | Semantics probe: what do `accept`/`recv_into`/close actually *do* on this build? Every branch in `src_read` cites its measured answers rather than guessing errnos. |
 | `boards/matrixportal-s3/settings.toml.example` | MatrixPortal **S3** | Template: WiFi keys, web API password, optional 64×64 server URL, optional `MATRIX_STREAM_PORT`, optional `WIFI_<n>_*` fallback networks (scan once, join the strongest known SSID; per-network server, none = server mode off — the home VIP does not exist elsewhere and the public name is behind Cloudflare Access, which boards cannot answer). |
 | `boards/matrixportal-s3/deploy.sh` | Mac | Flashes the pinned S3 UF2, deploys code/libs to a verified S3 volume over USB, **pushes** `code.py`/`fx/*.py` over WiFi with readback when the board is wall-powered, and restarts it over WiFi (delegating to `s3-console.py reset`, which verifies). Refuses any volume that is not a MatrixPortal S3. |
-| `ledwall/` | Mac + k8s | The Python package: `ledwall.gen` (pattern renderers, `VideoSource`, GIF baking — pure, no board), `ledwall.sink` (USB serial, the S3's TCP port, the OPC server), `ledwall.geometry` (panel profiles, the process-wide frame geometry) and `ledwall.cli` — the `ledwall` command: OPC/TCP server → RGB565 conversion/upscale → frame sink, plus two other frame sources: built-in test animations and `--video` (ffmpeg-decoded file/stream/page URL, see [Playing video](#playing-video)). The sink is USB serial by default or `--tcp HOST[:PORT]` for the S3's fast path. `pyproject.toml` pins the deps (pyserial, numpy, pillow); `uv run ledwall …`; `--video` also needs ffmpeg, and yt-dlp for page URLs. |
+| `ledwall/` | Mac + k8s | The Python package: `ledwall.gen` (pattern renderers, `VideoSource`, GIF baking — pure, no board), `ledwall.sink` (USB serial, the S3's TCP port, the OPC server), `ledwall.geometry` (panel profiles and the `Geometry` frame descriptor every renderer, source and sink takes as an argument) and `ledwall.cli` — the `ledwall` command: OPC/TCP server → RGB565 conversion/upscale → frame sink, plus two other frame sources: built-in test animations and `--video` (ffmpeg-decoded file/stream/page URL, see [Playing video](#playing-video)). The sink is USB serial by default or `--tcp HOST[:PORT]` for the S3's fast path. `pyproject.toml` pins the deps (pyserial, numpy, pillow); `uv run ledwall …`; `--video` also needs ffmpeg, and yt-dlp for page URLs. |
 | `ledwall/fxsim.py`, `tests/` | Mac | The effects simulator (ulab→numpy shim, virtual clock; see [Simulating off-board](#simulating-off-board)) and the test suite: `tests/test_fx.py` checks every `fx/*.py` against the module contract, `tests/test_visualsgen.py` runs `server.py` in-process against a fake board holding `/stream` — bakes at each geometry, 422 on the wrong one, `X-Slots`/`X-Knobs` → `/status`, `/ctl` and `/knob` 409/202/400 and the `CTL` lines on the wire, previews, `NEW` on bake, `PING`, the ghost-hold reconnect. `uv run pytest`, ~2 s. |
 | `boards/matrixportal-s3/tcp-blast.py` | Mac | Drives the two probes above: `--runs 4` for the throughput sweep, `--semantics` for the socket questions. Diagnostics only; not in the frame path. |
 | `visualsgen/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery for **both** panels: imports `ledwall.gen`, bakes each target at its own geometry on `POST /pattern {targets}`, serves `GET /p/<panel>/current.gif` with a strong ETag and pushes `NEW` over a held `GET /p/<panel>/stream` the moment that panel's bake lands. 0.4.0: `POST /p/<panel>/ctl` relays the S3's control-port grammar down the same stream as `CTL` lines, and `/status` carries the board's reported carousel. 0.5.0: `GET /fx` (every effect's `KNOBS` schema), `POST /p/<panel>/knob` (validated, relayed as `set`/`unset`), `GET /fx/<name>/preview.gif` (simulator render), `X-Knobs` mirrored into `/status`. See [Server (led-visualsgen)](#server-led-visualsgen). |
@@ -1585,10 +1585,10 @@ MetalLB VIP, and `192.0.2.159` was the *last free address* in
 `local-addresspool` (150-159, audited live 2026-08-16). There is no second VIP
 to give a second Deployment, so both panels are served from one address on
 panel-scoped paths, out of one PVC with a subdirectory each. One lock
-serializes every bake across both: `bridge.configure_panel()` mutates
-module-global geometry, so two concurrent bakes at different sizes would race
-on `bridge.WIDTH`. A `targets: both` request bakes twice in sequence, ~0.2 s
-each.
+serializes every bake across both: geometry is a per-panel
+`ledwall.geometry.Geometry` object (no process-global state), but a bake is
+CPU-heavy and one render at a time keeps the pod responsive. A `targets:
+both` request bakes twice in sequence, ~0.2 s each.
 
 ### Who writes to it, and from where
 
@@ -1739,8 +1739,9 @@ returned instead.
   reboots with a stored etag still gets its `304`. A pre-0.3.0 flat layout
   (`current.gif` at the root) is moved into `m4/` once, on startup, so an
   upgrade does not blank the wall.
-- One bake at a time across *both* panels (a single lock, because
-  `bridge.configure_panel()` is process-global), ~0.2 s for a 150-frame loop
+- One bake at a time across *both* panels (a single lock, because a render is
+  CPU-heavy — geometry itself is a per-panel `Geometry` object and never
+  shared), ~0.2 s for a 150-frame loop
   in-cluster. Reads never take that lock, and each panel's held `/stream`s
   wait on their own Condition that only their own publish notifies — verified
   by holding both and baking one: the other stayed silent.

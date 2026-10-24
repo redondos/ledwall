@@ -1,6 +1,6 @@
 """ledwall — everything that puts pictures on the two HUB75 panels.
 
-    ledwall.geometry   panel profiles and the process-wide frame geometry
+    ledwall.geometry   panel profiles and the Geometry frame descriptor
     ledwall.gen        pattern renderers, video decode, GIF baking (pure: frames out)
     ledwall.sink       transports that take frames to a board: USB serial, TCP, OPC in
     ledwall.cli        the `ledwall` command (Chromatik/OPC bridge, test patterns, bakes)
