@@ -81,6 +81,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote
 
+import numpy as np
 from PIL import Image, ImageSequence
 
 # ledwall.gen is the pattern source of truth: same generators, same exact-loop
@@ -88,7 +89,7 @@ from PIL import Image, ImageSequence
 # installed into the image (and into uv's project env locally), so there is
 # no path to resolve.
 import ledwall
-from ledwall import fxsim, gen, geometry
+from ledwall import fxsim, gen, geometry, live
 from ledwall.sink import TcpSink, rgb888_to_frame
 
 PATTERNS = gen.PATTERNS
@@ -279,6 +280,34 @@ class Previewer:
             while len(self._cache) > PREVIEW_CACHE:
                 del self._cache[next(iter(self._cache))]
             return data
+
+    def render_live(self, path: Path, geo: geometry.Geometry, knobs: dict) -> bytes:
+        """A few seconds of a live script with these knob values, from a
+        worker that is started and stopped for the purpose."""
+        key = ("live", str(path), path.stat().st_mtime_ns, tuple(sorted(knobs.items())))
+        with self._lock:
+            hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        src = live.ScriptSource(path, geo)
+        try:
+            for k, v in knobs.items():
+                if k in src.knobs:
+                    src.set(k, v)
+            fps = min(12.0, max(1.0, src.fps))
+            n = int(min(PREVIEW_FRAMES, max(4, fps * 4)))
+            frames = [Image.fromarray(src.frame(i / fps), "RGB") for i in range(n)]
+        finally:
+            src.close()
+        buf = io.BytesIO()
+        frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:],
+                       duration=round(1000 / fps), loop=0)
+        data = buf.getvalue()
+        with self._lock:
+            self._cache[key] = data
+            while len(self._cache) > PREVIEW_CACHE:
+                del self._cache[next(iter(self._cache))]
+        return data
 
     def render_pattern(self, name: str, panel: Panel, bake_lock: threading.Lock,
                        scratch_dir: Path) -> bytes:
@@ -656,10 +685,11 @@ def _write_atomic(path: Path, data: bytes):
 class ApiError(Exception):
     """Client-visible failure: HTTP status + message, no traceback."""
 
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, detail: str = ""):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.detail = detail  # e.g. a live script's traceback, for its author
 
 
 def resolve_panel(name: str) -> Panel:
@@ -745,42 +775,147 @@ def validate_gif(data: bytes, panel: Panel, cap: int) -> tuple[float, int]:
 STREAM_FPS_DEFAULT = 25.0
 STREAM_IDLE_S = 3.0  # boards/matrixportal-s3/code.py IDLE_S: silence this long hands the panel back
 
+# Knobs every stream has, whatever its source; the source adds its own.
+STREAM_BASE_KNOBS = {
+    "fps": {"type": "float", "default": STREAM_FPS_DEFAULT, "min": 1.0, "max": 30.0,
+            "step": 1.0, "scope": "frame", "help": "frames per second sent to the board"},
+    "cap": {"type": "float", "default": 1.0, "min": 0.1, "max": 1.0, "step": 0.05,
+            "scope": "frame", "help": "brightness cap; 1 = as rendered"},
+}
+
 
 def stream_knob_schema() -> dict:
+    """A `stream` (pattern) entry's knobs: the base pair plus text/bg."""
     return {
-        "fps": {"type": "float", "default": STREAM_FPS_DEFAULT, "min": 5.0, "max": 30.0,
-                "step": 1.0, "scope": "frame", "help": "frames per second sent to the board"},
-        "cap": {"type": "float", "default": 1.0, "min": 0.1, "max": 1.0, "step": 0.05,
-                "scope": "frame", "help": "brightness cap; 1 = as rendered"},
-        "text": {"type": "str", "max": MAX_TEXT_CHARS, "help": "the message (text pattern)"},
+        **STREAM_BASE_KNOBS,
+        "text": {"type": "str", "default": "", "max": MAX_TEXT_CHARS,
+                 "help": "the message (text pattern)"},
         "bg": {"type": "enum", "default": "plasma", "options": list(BACKGROUNDS),
                "help": "what runs behind the text"},
     }
 
 
+class LiveLibrary:
+    """Live scripts (live/README.md): the seed set baked into the image and
+    the writable set on the PVC, like Catalog. Each entry is described by
+    running it once in a worker (doc, knobs, fps), at PUT time and at load."""
+
+    def __init__(self, seed: Path, user: Path | None, geo: geometry.Geometry):
+        self.seed = seed
+        self.user = user
+        self.geo = geo  # the geometry scripts are checked at (the streaming panel's)
+        self._lock = threading.Lock()
+        self.items: dict[str, dict] = {}
+
+    def load(self):
+        for root, origin in ((self.seed, "seed"), (self.user, "user")):
+            if root is None or not root.exists():
+                continue
+            for path in sorted(root.glob("*.py")):
+                if not live.LIVE_ID.fullmatch(path.stem):
+                    continue
+                try:
+                    info = live.describe_script(path, self.geo)
+                except live.ScriptError as exc:
+                    log(f"[live] {path}: {exc}; not listed")
+                    continue
+                self.items[path.stem] = {"id": path.stem, "origin": origin, **info}
+        log(f"[live] {len(self.items)} scripts: {', '.join(sorted(self.items)) or 'none'}")
+
+    def public(self) -> list[dict]:
+        return [dict(v) for _, v in sorted(self.items.items())]
+
+    def get(self, item_id: str) -> dict | None:
+        return self.items.get(item_id)
+
+    def path(self, item_id: str) -> Path | None:
+        for root in (self.user, self.seed):
+            if root is not None and (root / f"{item_id}.py").exists():
+                return root / f"{item_id}.py"
+        return None
+
+    def put(self, item_id: str, text: bytes) -> dict:
+        if not live.LIVE_ID.fullmatch(item_id):
+            raise ApiError(400, "live ids are 1-48 chars of a-z, 0-9, dash")
+        if len(text) > live.SCRIPT_MAX_BYTES:
+            raise ApiError(413, f"script over {live.SCRIPT_MAX_BYTES // 1024} KB")
+        if self.user is None:
+            raise ApiError(503, "this server has no writable live/ (no DATA_DIR)")
+        with self._lock:
+            self.user.mkdir(parents=True, exist_ok=True)
+            tmp = self.user / f".{item_id}.candidate.py"
+            tmp.write_bytes(text)
+            try:
+                info = live.describe_script(tmp, self.geo)
+            except live.ScriptError as exc:
+                tmp.unlink(missing_ok=True)
+                raise ApiError(422, f"{exc}", detail=exc.detail) from exc
+            os.replace(tmp, self.user / f"{item_id}.py")
+            self.items[item_id] = {"id": item_id, "origin": "user", **info}
+            log(f"[live] {item_id}: {info['doc']!r}, {len(info['knobs'])} knobs")
+            return self.items[item_id]
+
+    def delete(self, item_id: str):
+        with self._lock:
+            it = self.items.get(item_id)
+            if it is None:
+                raise ApiError(404, f"no live script {item_id!r}")
+            if it["origin"] == "seed":
+                raise ApiError(409, f"{item_id!r} is part of the seed set baked into the "
+                                    f"image; it cannot be deleted here")
+            (self.user / f"{item_id}.py").unlink(missing_ok=True)
+            del self.items[item_id]
+            if (self.seed / f"{item_id}.py").exists():  # a shadowed seed resurfaces
+                try:
+                    self.items[item_id] = {"id": item_id, "origin": "seed",
+                                           **live.describe_script(self.seed / f"{item_id}.py", self.geo)}
+                except live.ScriptError:
+                    pass
+
+
 class Streamer:
     """Live frames to one board's TCP frame port — modality 1, from the pod.
 
-    One thread renders a `ledwall.gen` pattern at the panel's geometry and
-    writes RGB565 frames through `ledwall.sink.TcpSink`; the board shows
-    whatever arrives on :5001 the moment it arrives and hands the panel back
-    to its carousel STREAM_IDLE_S after the last frame. So "stop" is just
-    closing the socket. One streamer per panel; starting another replaces
-    the running one. The board's own slot report is not evidence here (it
-    does not report "streaming"); the socket's acceptance of frames is."""
+    One thread pulls frames from a source (ledwall.live: a pattern, an
+    effect under the simulator, or a live script in a worker process) at the
+    panel's geometry and writes RGB565 frames through ledwall.sink.TcpSink;
+    the board shows whatever arrives on :5001 the moment it arrives and hands
+    the panel back to its carousel STREAM_IDLE_S after the last frame. So
+    "stop" is just closing the socket. One streamer per panel; starting
+    another replaces the running one; knobs change in place (set()) without
+    a restart. The board's own slot report is not evidence here (it does
+    not report "streaming"); the socket's acceptance of frames is."""
 
     def __init__(self, panel: Panel):
         self.panel = panel
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
-        self.state: dict | None = None  # name, knobs, started_at, sent, dropped, fps, …
+        self._source = None
+        self._pace = {"fps": STREAM_FPS_DEFAULT, "cap": 1.0}
+        self.state: dict | None = None  # kind, name, knobs, started_at, sent, dropped, fps, …
 
     def status(self) -> dict | None:
         with self._lock:
             return dict(self.state) if self.state else None
 
-    def start(self, name: str, knobs: dict) -> dict:
+    def running(self, kind: str, name: str) -> bool:
+        st = self.status()
+        return bool(st and st["kind"] == kind and st["name"] == name and not st.get("error"))
+
+    def schema(self) -> dict | None:
+        """The running stream's full knob schema (base + source)."""
+        with self._lock:
+            src = self._source
+        if src is None:
+            return None
+        return {**STREAM_BASE_KNOBS, **getattr(src, "knobs", stream_knob_schema() if
+                                               self.state and self.state["kind"] == "stream"
+                                               else {})}
+
+    def start(self, kind: str, name: str, knobs: dict, source) -> dict:
+        """`source` is a ready ledwall.live source; knobs are already coerced
+        (validate_show_spec) and the source's own ones already applied."""
         if self.panel.stream_host is None:
             raise ApiError(400, f"{self.panel.id} has no stream host configured "
                                 f"(env STREAM_HOST_{self.panel.id.upper()})")
@@ -788,25 +923,48 @@ class Streamer:
         try:
             sink = TcpSink(self.panel.stream_host, geometry.STREAM_PORT)
         except OSError as exc:
+            source.close()
             raise ApiError(409, f"{self.panel.id} is not listening on "
                                 f"{self.panel.stream_host}:{geometry.STREAM_PORT} ({exc}); "
                                 f"on USB the frame port is off") from exc
-        fps = float(knobs.get("fps", STREAM_FPS_DEFAULT))
-        cap = float(knobs.get("cap", 1.0))
-        render, _ = gen.make_test_renderer(name, knobs.get("text", ""),
-                                           knobs.get("bg", "plasma"), self.panel.geo)
-        self._stop = threading.Event()
-        self.state = {"name": name, "knobs": knobs, "started_at": _now_iso(),
-                      "sent": 0, "dropped": 0, "fps": 0.0, "connected": True}
-        self._thread = threading.Thread(
-            target=self._run, args=(sink, render, fps, cap, self._stop),
-            daemon=True, name=f"stream-{self.panel.id}")
-        self._thread.start()
-        log(f"[stream:{self.panel.id}] {name} -> {sink.name} at {fps:g} fps")
+        fps = float(knobs.get("fps") or getattr(source, "fps", None) or STREAM_FPS_DEFAULT)
+        with self._lock:
+            self._source = source
+            self._pace = {"fps": fps, "cap": float(knobs.get("cap", 1.0))}
+            self._stop = threading.Event()
+            self.state = {"kind": kind, "name": name, "knobs": dict(knobs),
+                          "started_at": _now_iso(), "sent": 0, "dropped": 0, "fps": 0.0,
+                          "connected": True}
+            self._thread = threading.Thread(
+                target=self._run, args=(sink, source, self._stop),
+                daemon=True, name=f"stream-{self.panel.id}")
+            self._thread.start()
+        log(f"[stream:{self.panel.id}] {kind} {name} -> {sink.name} at {fps:g} fps")
         return self.status()
 
-    def _run(self, sink, render, fps: float, cap: float, stop: threading.Event):
-        period = 1.0 / fps
+    def set(self, key: str, value):
+        """Change one knob on the running stream, in place. fps/cap are the
+        streamer's; everything else goes to the source. Returns the value."""
+        with self._lock:
+            src = self._source
+            if src is None or self.state is None:
+                raise ApiError(409, f"{self.panel.id} is not streaming")
+            if key in STREAM_BASE_KNOBS:
+                v = fxsim.knob_coerce(STREAM_BASE_KNOBS[key], value)
+                self._pace[key] = float(v)
+            else:
+                schema = getattr(src, "knobs", None) or stream_knob_schema()
+                if key not in schema:
+                    raise ApiError(400, f"the running stream has no knob {key!r}; it has "
+                                        f"{', '.join(list(STREAM_BASE_KNOBS) + list(schema))}")
+                try:
+                    v = src.set(key, live.coerce(schema[key], value))
+                except ValueError as exc:
+                    raise ApiError(400, f"{key}: {exc}") from exc
+            self.state["knobs"][key] = v
+            return v
+
+    def _run(self, sink, source, stop: threading.Event):
         t0 = time.monotonic()
         next_t = t0
         window_t, window_n = t0, 0
@@ -815,8 +973,10 @@ class Streamer:
         try:
             while not stop.is_set():
                 now = time.monotonic()
-                px = render(now - t0)
-                frame, _duty = rgb888_to_frame(px.tobytes(), geo, cap)
+                with self._lock:
+                    pace = dict(self._pace)
+                px = source.frame(now - t0)
+                frame, _duty = rgb888_to_frame(np.ascontiguousarray(px).tobytes(), geo, pace["cap"])
                 ok = sink.write(header + frame)
                 with self._lock:
                     if self.state is None:
@@ -827,20 +987,25 @@ class Streamer:
                     if now - window_t >= 1.0:
                         self.state["fps"] = round(window_n / (now - window_t), 1)
                         window_t, window_n = now, 0
+                period = 1.0 / pace["fps"]
                 next_t += period
                 delay = next_t - time.monotonic()
                 if delay < -period:  # fell behind: resync rather than burst
                     next_t = time.monotonic()
                 elif delay > 0:
                     stop.wait(delay)
-        except ConnectionError as exc:
-            log(f"[stream:{self.panel.id}] gave up: {exc}")
+        except (ConnectionError, live.ScriptError, ValueError) as exc:
+            detail = getattr(exc, "detail", "")
+            log(f"[stream:{self.panel.id}] ended: {exc}" + (f"\n{detail}" if detail else ""))
             with self._lock:
                 if self.state is not None:
                     self.state["connected"] = False
                     self.state["error"] = str(exc)
+                    if detail:
+                        self.state["traceback"] = detail
         finally:
             sink.close()
+            source.close()
 
     def stop(self) -> dict | None:
         with self._lock:
@@ -848,6 +1013,7 @@ class Streamer:
             thread = self._thread
             self.state = None
             self._thread = None
+            self._source = None
         if thread is not None:
             self._stop.set()
             thread.join(timeout=5)
@@ -1086,11 +1252,12 @@ class Store:
         server put there. `key` changes whenever the picture would, so the
         UI refetches now.gif only then. None = nothing known (never baked,
         never reported)."""
-        live = self.streamer.status()
-        if live and live.get("connected"):
+        run = self.streamer.status()
+        if run and run.get("connected") and not run.get("error"):
             # Frames on :5001 preempt whatever slot the board reported.
-            return {"kind": "stream", "name": live["name"], "knobs": live["knobs"],
-                    "fps": live["fps"], "key": "stream:%s:%s" % (live["name"], live["started_at"])}
+            return {"kind": run["kind"], "name": run["name"], "knobs": run["knobs"],
+                    "fps": run["fps"],
+                    "key": "%s:%s:%s" % (run["kind"], run["name"], run["started_at"])}
         cur = self.current()
         snap = self.snapshot
         if cur is None:
@@ -1408,10 +1575,12 @@ def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
     return params, raw.get("targets")
 
 
-SHOW_KINDS = ("black", "server", "gif", "fx", "pattern", "catalog", "stream")
+SHOW_KINDS = ("black", "server", "gif", "fx", "pattern", "catalog", "stream", "live")
+STREAMED_KINDS = ("stream", "live")  # kinds the Streamer serves (frames over :5001)
 
 
-def shows_for(store: Store, fx_catalog: dict, catalog: Catalog) -> list[dict]:
+def shows_for(store: Store, fx_catalog: dict, catalog: Catalog,
+              scripts: "LiveLibrary") -> list[dict]:
     """Everything this panel can be asked to show, one entry per (kind, name):
     the slots the board reported (black, its gifs, its effects — enriched
     with the KNOBS schema and the current overrides when fx/ knows the
@@ -1454,15 +1623,33 @@ def shows_for(store: Store, fx_catalog: dict, catalog: Catalog) -> list[dict]:
     for name in PATTERNS:
         out.append(entry("pattern", name, knobs=pattern_knob_schema(name)))
     if store.panel.stream_host:
-        live = store.streamer.status()
+        run = store.streamer.status()
+        if run and (not run.get("connected") or run.get("error")):
+            run = None
+
+        def is_running(kind, name):
+            return bool(run and run["kind"] == kind and run["name"] == name)
+
+        # Streamed kinds: the patterns live, the effects under the simulator
+        # (every knob live, no board budget), the live scripts. `stop` ends
+        # whichever runs. All S3-only: the M4 has no frame port.
         for name in PATTERNS:
             out.append(entry("stream", name, knobs=stream_knob_schema(),
-                             current=bool(live and live.get("connected") and live["name"] == name)))
+                             current=is_running("stream", name)))
+        for name, info in fx_catalog.items():
+            out.append(entry("stream", "fx:" + name, doc=info["doc"],
+                             knobs={**STREAM_BASE_KNOBS, **info["knobs"]},
+                             current=is_running("stream", "fx:" + name)))
+        for it in scripts.public():
+            out.append(entry("live", it["id"], doc=it["doc"], origin=it["origin"],
+                             knobs={**STREAM_BASE_KNOBS, **it["knobs"]},
+                             fps=it["fps"], current=is_running("live", it["id"])))
         out.append(entry("stream", "stop", knobs={}, current=False))
     return out
 
 
-def validate_show_spec(spec, fx_catalog: dict, catalog: Catalog) -> dict:
+def validate_show_spec(spec, fx_catalog: dict, catalog: Catalog,
+                       scripts: "LiveLibrary") -> dict:
     """Shape-check a show request / preset body without touching a board:
     kind, name, knobs (coerced for fx; parsed for pattern), optional panel.
     Returns the normalized spec; raises ApiError 400."""
@@ -1503,30 +1690,31 @@ def validate_show_spec(spec, fx_catalog: dict, catalog: Catalog) -> dict:
             raise ApiError(400, f"no catalog entry {name!r}; GET /catalog lists them")
         if knobs:
             raise ApiError(400, "catalog takes no knobs")
-    elif kind == "stream":
-        if name != "stop" and name not in PATTERNS:
-            raise ApiError(400, f"stream wants one of {', '.join(PATTERNS)}, or stop")
-        schema = stream_knob_schema()
-        for key, value in knobs.items():
-            spec = schema.get(key)
-            if spec is None:
-                raise ApiError(400, f"stream has no knob {key!r}; it has {', '.join(schema)}")
-            if spec["type"] == "str":
-                if not isinstance(value, str) or len(value) > spec["max"]:
-                    raise ApiError(400, f"{key}: a string of at most {spec['max']} chars")
-                out["knobs"][key] = value.strip()
-            elif spec["type"] == "enum":
-                if value not in spec["options"]:
-                    raise ApiError(400, f"{key} must be one of {', '.join(spec['options'])}")
-                out["knobs"][key] = value
+    elif kind in STREAMED_KINDS:
+        if kind == "stream":
+            if name == "stop":
+                schema = {}
+            elif name in PATTERNS:
+                schema = stream_knob_schema()
+            elif name.startswith("fx:") and name[3:] in fx_catalog:
+                schema = {**STREAM_BASE_KNOBS, **fx_catalog[name[3:]]["knobs"]}
             else:
-                if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-                    raise ApiError(400, f"{key}: value must be a number")
-                try:
-                    out["knobs"][key] = fxsim.knob_coerce(spec, value)
-                except ValueError as exc:
-                    raise ApiError(400, f"{key}: {exc}") from exc
-        if name == "text" and not out["knobs"].get("text"):
+                raise ApiError(400, f"stream wants one of {', '.join(PATTERNS)}, "
+                                    f"{', '.join('fx:' + n for n in fx_catalog)}, or stop")
+        else:
+            info = scripts.get(name)
+            if info is None:
+                raise ApiError(400, f"no live script {name!r}; GET /live lists them")
+            schema = {**STREAM_BASE_KNOBS, **info["knobs"]}
+        for key, value in knobs.items():
+            if key not in schema:
+                raise ApiError(400, f"{kind} {name} has no knob {key!r}; it has "
+                                    f"{', '.join(schema) or 'none'}")
+            try:
+                out["knobs"][key] = live.coerce(schema[key], value)
+            except ValueError as exc:
+                raise ApiError(400, f"{key}: {exc}") from exc
+        if kind == "stream" and name == "text" and not out["knobs"].get("text"):
             raise ApiError(400, "stream text wants knobs.text")
     elif knobs:
         raise ApiError(400, f"{kind} takes no knobs")
@@ -1536,7 +1724,8 @@ def validate_show_spec(spec, fx_catalog: dict, catalog: Catalog) -> dict:
     return out
 
 
-def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog) -> tuple[int, dict]:
+def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
+             scripts: "LiveLibrary") -> tuple[int, dict]:
     """Put one thing on the panel and wait up to wait_s for evidence that it
     landed. `spec` comes from validate_show_spec.
 
@@ -1554,16 +1743,41 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog) -> tuple
     result = {"panel": store.panel.id, "kind": kind, "name": name, "knobs": knobs}
     with store.change:
         seq0 = store.slots_seq
-    if kind == "stream":
+    if kind in STREAMED_KINDS:
         if store.panel.stream_host is None:
             raise ApiError(400, f"{store.panel.id} has no frame port the server can reach")
-        if name == "stop":
+        if kind == "stream" and name == "stop":
             before = store.streamer.stop()
             result.update({"landed": True, "stopped": before,
                            "evidence": {"waited_s": 0.0, "note": "the socket is closed; the "
                                         f"board hands the panel back after {STREAM_IDLE_S:g} s"}})
             return 200, result
-        live = store.streamer.start(name, knobs)
+        if store.streamer.running(kind, name):
+            # Same thing already on the wire: apply the knobs in place and
+            # report the running stream — no restart, no black gap.
+            for key, value in knobs.items():
+                store.streamer.set(key, value)
+            st = store.streamer.status()
+            result.update({"landed": True, "stream": st, "updated": True,
+                           "evidence": {"waited_s": 0.0, "frames_sent": st["sent"],
+                                        "frames_dropped": st["dropped"]}})
+            return 200, result
+        source_knobs = {k: v for k, v in knobs.items() if k not in STREAM_BASE_KNOBS}
+        try:
+            if kind == "live":
+                source = live.ScriptSource(scripts.path(name), store.panel.geo, source_knobs)
+            elif name.startswith("fx:"):
+                source = live.FxSource(name[3:], store.panel.geo,
+                                       float(knobs.get("fps", STREAM_FPS_DEFAULT)), source_knobs)
+            else:
+                source = live.PatternSource(gen.make_test_renderer, name, store.panel.geo,
+                                            source_knobs.get("text", ""),
+                                            source_knobs.get("bg", "plasma"))
+        except live.ScriptError as exc:
+            raise ApiError(422, f"{name}: {exc}", detail=exc.detail) from exc
+        except ValueError as exc:
+            raise ApiError(400, f"{name}: {exc}") from exc
+        run = store.streamer.start(kind, name, knobs, source)
         # Evidence: the board's socket took real frames — a listening port
         # that accepts bytes is the board in stream mode (its frame loop is
         # what reads them); a dead board refuses the connect (409 above) or
@@ -1571,11 +1785,16 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog) -> tuple
         ok = store.streamer.wait_frames(10, max(0.0, wait_s))
         with store.change:
             store.change.notify_all()
-        st = store.streamer.status() or live
+        st = store.streamer.status() or run
         result.update({"landed": ok, "stream": st,
                        "evidence": {"waited_s": round(time.monotonic() - t0, 2),
                                     "frames_sent": st.get("sent", 0),
                                     "frames_dropped": st.get("dropped", 0)}})
+        if st.get("error"):
+            result["note"] = st["error"]
+            if st.get("traceback"):
+                result["traceback"] = st["traceback"]
+            return 422, result
         if not ok:
             result["note"] = (f"the board accepted the connection but took "
                               f"{st.get('sent', 0)} frames in {wait_s:g} s; poll "
@@ -1668,6 +1887,7 @@ class Handler(BaseHTTPRequestHandler):
     previewer: Previewer
     presets: Presets
     catalog: Catalog
+    scripts: LiveLibrary
 
     # ---- plumbing ----------------------------------------------------------
 
@@ -1690,7 +1910,10 @@ class Handler(BaseHTTPRequestHandler):
                       "application/json", headers)
 
     def _error(self, exc: ApiError):
-        self._json(exc.status, {"error": exc.message})
+        body = {"error": exc.message}
+        if exc.detail:
+            body["traceback"] = exc.detail
+        self._json(exc.status, body)
 
     def _read_body(self, limit: int) -> bytes:
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
@@ -1742,6 +1965,13 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 2 and parts[0] == "catalog":
                 self._catalog_item(unquote(parts[1]))
                 return
+            if len(parts) == 2 and parts[0] == "live":
+                self._live_item(unquote(parts[1]))
+                return
+            if len(parts) == 3 and parts[0] == "live" and parts[2] == "preview.gif" \
+                    and self.command == "GET":
+                self._live_preview(unquote(parts[1]))
+                return
             if len(parts) == 3 and parts[0] == "pattern" and parts[2] == "preview.gif" \
                     and self.command == "GET":
                 self._pattern_preview(unquote(parts[1]))
@@ -1766,6 +1996,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/shows": self._shows_all,
                 "/presets": self._presets_list,
                 "/catalog": self._catalog,
+                "/live": self._live_list,
                 "/icon.png": self._icon,
                 # The M4's deployed firmware predates panel-scoped paths and
                 # the board has no OTA path: same handlers, one hop earlier.
@@ -1987,6 +2218,20 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "body is not JSON") from exc
         if not isinstance(body, dict):
             raise ApiError(400, 'body wants {"fx": NAME, "knob": KEY, "value": V}')
+        if "fx" not in body and ("stream" in body or "live" in body):
+            # The running stream's knobs, in place: {"stream": "fx:aurora" | "live": "ticker",
+            # "knob": K, "value": V}. 409 when that is not what is running.
+            kind = "live" if "live" in body else "stream"
+            name = body.get(kind)
+            if not store.streamer.running(kind, str(name)):
+                raise ApiError(409, f"{store.panel.id} is not streaming {kind} {name!r}")
+            key = body.get("knob")
+            if not isinstance(key, str):
+                raise ApiError(400, 'body wants {"knob": KEY, "value": V}')
+            value = store.streamer.set(key, body.get("value"))
+            self._json(202, {"panel": store.panel.id, kind: name, "knob": key, "value": value,
+                             "stream": store.streamer.status()})
+            return
         name = body.get("fx")
         if name not in self.fx:
             raise ApiError(400, f"fx must be one of {', '.join(self.fx)}")
@@ -2008,12 +2253,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(202, store.set_knob(name, key, value))
 
     def _shows_all(self):
-        self._json(200, {"panels": {p.id: shows_for(self.bakery.stores[p.id], self.fx, self.catalog)
+        self._json(200, {"panels": {p.id: shows_for(self.bakery.stores[p.id], self.fx, self.catalog, self.scripts)
                                     for p in PANELS},
                          "presets": self.presets.list()})
 
     def _shows_one(self, store: Store):
-        self._json(200, {"panel": store.panel.id, "shows": shows_for(store, self.fx, self.catalog),
+        self._json(200, {"panel": store.panel.id, "shows": shows_for(store, self.fx, self.catalog, self.scripts),
                          "presets": self.presets.list()})
 
     def _post_show(self, store: Store):
@@ -2034,10 +2279,10 @@ class Handler(BaseHTTPRequestHandler):
             if spec.get("panel") not in (None, store.panel.id):
                 raise ApiError(400, f"preset {body['preset']!r} is pinned to "
                                     f"{spec['panel']}, not {store.panel.id}")
-            spec = validate_show_spec(spec, self.fx, self.catalog)  # re-check: fx/ may have changed
+            spec = validate_show_spec(spec, self.fx, self.catalog, self.scripts)  # re-check
         else:
-            spec = validate_show_spec(body, self.fx, self.catalog)
-        status, result = run_show(store, spec, float(wait), self.catalog)
+            spec = validate_show_spec(body, self.fx, self.catalog, self.scripts)
+        status, result = run_show(store, spec, float(wait), self.catalog, self.scripts)
         if "preset" in body:
             result["preset"] = body["preset"]
         self._json(status, result)
@@ -2143,11 +2388,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, f"{store.panel.id} runs effect {name!r}, which "
                                     f"fx/ here does not have; no preview")
             data = self.previewer.render(name, store.knobs.get(name, {}))
+        elif kind == "stream" and name.startswith("fx:"):
+            data = self.previewer.render(name[3:], {k: v for k, v in (now.get("knobs") or {}).items()
+                                                    if k not in STREAM_BASE_KNOBS})
         elif kind == "stream":
             if name not in PATTERNS:
                 raise ApiError(404, f"no preview for stream {name!r}")
             data = self.previewer.render_pattern(name, store.panel, self.bakery.bake_lock,
                                                  self.bakery.dir)
+        elif kind == "live":
+            data = self.previewer.render_live(self.scripts.path(name), store.panel.geo,
+                                              {k: v for k, v in (now.get("knobs") or {}).items()
+                                               if k not in STREAM_BASE_KNOBS})
         elif kind == "gif":
             path = self.catalog.flash_gif(name, store.panel.id)
             if path is None:
@@ -2174,6 +2426,51 @@ class Handler(BaseHTTPRequestHandler):
                       (("Cache-Control", "max-age=86400"),))
 
 
+    def _live_list(self):
+        self._json(200, {"scripts": self.scripts.public()})
+
+    def _live_item(self, leaf: str):
+        """/live/<id>.py (GET the source, PUT a script — validated by running
+        it once, 422 with the traceback when it does not render) and
+        /live/<id> (GET the entry, DELETE it)."""
+        if leaf.endswith(".py"):
+            item_id = leaf[:-3]
+            if self.command == "GET":
+                path = self.scripts.path(item_id)
+                if path is None:
+                    raise ApiError(404, f"no live script {item_id!r}")
+                self._respond(200, path.read_bytes(), "text/x-python; charset=utf-8")
+            elif self.command == "PUT":
+                info = self.scripts.put(item_id, self._read_body(live.SCRIPT_MAX_BYTES))
+                self._json(200, info)
+            else:
+                raise ApiError(405, "live scripts take GET and PUT")
+        else:
+            if self.command == "GET":
+                info = self.scripts.get(leaf)
+                if info is None:
+                    raise ApiError(404, f"no live script {leaf!r}")
+                self._json(200, info)
+            elif self.command == "DELETE":
+                self.scripts.delete(leaf)
+                self._json(200, {"id": leaf, "deleted": True})
+            else:
+                raise ApiError(405, "live entries take GET and DELETE")
+
+    def _live_preview(self, name: str):
+        path = self.scripts.path(name)
+        if path is None:
+            raise ApiError(404, f"no live script {name!r}")
+        panel = resolve_panel(self._query().get("panel", "s3"))
+        knobs = self._query()
+        knobs.pop("panel", None)
+        try:
+            data = self.previewer.render_live(path, panel.geo, knobs)
+        except live.ScriptError as exc:
+            raise ApiError(422, f"{name}: {exc}", detail=exc.detail) from exc
+        self._send_gif(data, "max-age=60")
+
+
     def _presets_list(self):
         self._json(200, {"presets": self.presets.list()})
 
@@ -2188,7 +2485,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self._read_body(MAX_JSON_BYTES))
             except ValueError as exc:
                 raise ApiError(400, "body is not JSON") from exc
-            spec = validate_show_spec(body, self.fx, self.catalog)
+            spec = validate_show_spec(body, self.fx, self.catalog, self.scripts)
             self._json(200, {"name": name, "preset": self.presets.put(name, spec)})
         elif self.command == "DELETE":
             self.presets.delete(name)
@@ -2314,6 +2611,9 @@ def main():
     Handler.presets.load()
     Handler.catalog = Catalog(SEED_CATALOG_DIR, data_dir / "catalog")
     Handler.catalog.load()
+    streaming = [p for p in PANELS if p.stream_host] or [PANEL_INDEX["s3"]]
+    Handler.scripts = LiveLibrary(live.SEED_LIVE_DIR, data_dir / "live", streaming[0].geo)
+    Handler.scripts.load()
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     log("[serve] led-visualsgen on http://%s:%d (data %s, ui %d bytes)"

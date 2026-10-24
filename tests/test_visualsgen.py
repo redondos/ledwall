@@ -50,6 +50,9 @@ def server(tmp_path_factory):
     srv.Handler.presets.load()
     srv.Handler.catalog = srv.Catalog(srv.SEED_CATALOG_DIR, data / "catalog")
     srv.Handler.catalog.load()
+    srv.Handler.scripts = srv.LiveLibrary(srv.live.SEED_LIVE_DIR, data / "live",
+                                          srv.PANEL_INDEX["s3"].geo)
+    srv.Handler.scripts.load()
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
     httpd.daemon_threads = True
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -858,3 +861,149 @@ def test_stream_validation_and_no_listener(server, frame_port):
     status, _, body = jcall(server, "POST", "/p/s3/show", {"kind": "stream", "name": "plasma"})
     assert status == 409, body
     assert jcall(server, "GET", "/p/s3/status")[2]["stream"] is None
+
+
+# ---- live knobs, fx under the simulator, live scripts -----------------------
+
+def test_stream_knobs_change_in_place(server, frame_port):
+    status, _, body = jcall(server, "POST", "/p/s3/show",
+                            {"kind": "stream", "name": "text", "knobs": {"text": "one", "fps": 20},
+                             "wait": 5})
+    assert status == 200 and body["stream"]["knobs"]["text"] == "one"
+    started = body["stream"]["started_at"]
+    sent0 = body["stream"]["sent"]
+    # same stream again with new knobs: updated in place, not restarted
+    status, _, body = jcall(server, "POST", "/p/s3/show",
+                            {"kind": "stream", "name": "text", "knobs": {"text": "two", "fps": 10}})
+    assert status == 200 and body.get("updated") is True
+    assert body["stream"]["started_at"] == started and body["stream"]["knobs"]["text"] == "two"
+    # /knob on the running stream
+    status, _, body = jcall(server, "POST", "/p/s3/knob",
+                            {"stream": "text", "knob": "cap", "value": 0.33})
+    assert status == 202 and body["value"] == pytest.approx(0.35)
+    assert body["stream"]["knobs"]["cap"] == pytest.approx(0.35)
+    assert jcall(server, "POST", "/p/s3/knob", {"stream": "text", "knob": "nope", "value": 1})[0] == 400
+    assert jcall(server, "POST", "/p/s3/knob", {"stream": "plasma", "knob": "cap", "value": 1})[0] == 409
+    time.sleep(0.6)
+    assert jcall(server, "GET", "/p/s3/status")[2]["stream"]["sent"] > sent0
+    jcall(server, "POST", "/p/s3/show", {"kind": "stream", "name": "stop"})
+
+
+def test_fx_stream_runs_the_effect_on_the_server(server, frame_port):
+    shows = jcall(server, "GET", "/p/s3/shows")[2]["shows"]
+    fxs = [s for s in shows if s["kind"] == "stream" and s["name"].startswith("fx:")]
+    assert {s["name"] for s in fxs} >= {"fx:aurora", "fx:ripples", "fx:gray_scott"}
+    aurora = next(s for s in fxs if s["name"] == "fx:aurora")
+    assert "PEAK" in aurora["knobs"] and "fps" in aurora["knobs"]
+    status, _, body = jcall(server, "POST", "/p/s3/show",
+                            {"kind": "stream", "name": "fx:aurora",
+                             "knobs": {"PEAK": 203, "fps": 30}, "wait": 5})
+    assert status == 200, body
+    assert body["landed"] and body["knobs"]["PEAK"] == 205
+    hdrs = call(server, "GET", "/p/s3/now.gif")[1]
+    assert hdrs["X-Now"] == "stream fx:aurora"
+    status, _, body = jcall(server, "POST", "/p/s3/knob",
+                            {"stream": "fx:aurora", "knob": "SPEED", "value": 3})
+    assert status == 202 and body["value"] == 3.0
+    assert jcall(server, "POST", "/p/s3/show", {"kind": "stream", "name": "fx:nope"})[0] == 400
+    jcall(server, "POST", "/p/s3/show", {"kind": "stream", "name": "stop"})
+
+
+GOOD_SCRIPT = b'''"""Dot: one pixel walking right."""
+import numpy as np
+FPS = 8
+SPEED = 2.0
+WORD = "x"
+MODE = "a"
+KNOBS = {"SPEED": (0.5, 10.0, 0.5, "frame", "px per second"),
+         "WORD": (20, "str", "a word"), "MODE": (["a", "b"], "enum", "a mode")}
+class S:
+    def __init__(self, geo): self.geo = geo
+    def frame(self, t):
+        px = np.zeros((self.geo.height, self.geo.width, 3), dtype=np.uint8)
+        px[self.geo.height // 2, int(t * SPEED) % self.geo.width] = (200, 100, 0)
+        return px
+def start(geo): return S(geo)
+'''
+
+
+def test_live_script_library_and_show(server, frame_port):
+    # seed scripts are listed with their schema, from a real run
+    scripts = {s["id"]: s for s in jcall(server, "GET", "/live")[2]["scripts"]}
+    assert {"clock", "ticker"} <= set(scripts)
+    assert scripts["ticker"]["knobs"]["MESSAGE"]["type"] == "str"
+    assert scripts["ticker"]["knobs"]["COLOR"]["type"] == "enum"
+    assert scripts["clock"]["fps"] == 2 and scripts["clock"]["origin"] == "seed"
+    live_shows = [s for s in jcall(server, "GET", "/p/s3/shows")[2]["shows"] if s["kind"] == "live"]
+    assert {s["name"] for s in live_shows} >= {"clock", "ticker"}
+    assert "fps" in next(s for s in live_shows if s["name"] == "ticker")["knobs"]
+
+    # PUT a new one: validated by running it
+    status, _, body = call(server, "PUT", "/live/dot.py", GOOD_SCRIPT, {"Content-Type": "text/x-python"})
+    body = json.loads(body)
+    assert status == 200, body
+    assert body["doc"].startswith("Dot") and body["fps"] == 8 and body["origin"] == "user"
+    assert call(server, "GET", "/live/dot.py")[2] == GOOD_SCRIPT
+    st, _, gif = call(server, "GET", "/live/dot/preview.gif?panel=s3&SPEED=4")
+    assert st == 200 and Image.open(io.BytesIO(gif)).size == (64, 64)
+
+    # show it, tune it live, stop it
+    status, _, body = jcall(server, "POST", "/p/s3/show",
+                            {"kind": "live", "name": "dot", "knobs": {"WORD": "hi", "MODE": "b"},
+                             "wait": 5})
+    assert status == 200, body
+    assert body["landed"] and body["stream"]["kind"] == "live"
+    assert jcall(server, "GET", "/p/s3/status")[2]["now"]["kind"] == "live"
+    assert call(server, "GET", "/p/s3/now.gif")[1]["X-Now"] == "live dot"
+    status, _, body = jcall(server, "POST", "/p/s3/knob", {"live": "dot", "knob": "SPEED", "value": 9.7})
+    assert status == 202 and body["value"] == 9.5
+    assert jcall(server, "POST", "/p/s3/knob", {"live": "dot", "knob": "MODE", "value": "zzz"})[0] == 400
+    assert jcall(server, "POST", "/p/s3/show", {"kind": "live", "name": "dot",
+                                                 "knobs": {"NOPE": 1}})[0] == 400
+    time.sleep(0.5)
+    assert jcall(server, "GET", "/p/s3/status")[2]["stream"]["sent"] >= 10
+    jcall(server, "POST", "/p/s3/show", {"kind": "stream", "name": "stop"})
+
+    # persisted; a fresh library sees it; seed cannot be deleted, user can
+    lib2 = server.mod.LiveLibrary(server.mod.live.SEED_LIVE_DIR, server.presets_path.parent / "live",
+                                  server.mod.PANEL_INDEX["s3"].geo)
+    lib2.load()
+    assert lib2.get("dot")["origin"] == "user"
+    assert jcall(server, "DELETE", "/live/clock")[0] == 409
+    assert jcall(server, "DELETE", "/live/dot")[0] == 200
+    assert jcall(server, "GET", "/live/dot")[0] == 404
+
+
+def test_live_script_validation_rejects_broken_scripts_with_traceback(server):
+    bad = b"def start(geo):\n    return 1 / 0\n"
+    status, _, body = call(server, "PUT", "/live/broken.py", bad, {"Content-Type": "text/x-python"})
+    body = json.loads(body)
+    assert status == 422 and "ZeroDivisionError" in body["traceback"]
+    assert jcall(server, "GET", "/live/broken")[0] == 404
+    wrong_shape = b"import numpy as np\nclass S:\n    def frame(self, t): return np.zeros((3, 3, 3), dtype=np.uint8)\ndef start(geo): return S()\n"
+    status, _, body = call(server, "PUT", "/live/shape.py", wrong_shape, {"Content-Type": "text/x-python"})
+    assert status == 422 and b"want (64, 64, 3)" in body
+    assert call(server, "PUT", "/live/Bad_Id.py", GOOD_SCRIPT, {"Content-Type": "text/x-python"})[0] == 400
+    no_start = b"X = 1\n"
+    assert call(server, "PUT", "/live/nostart.py", no_start, {"Content-Type": "text/x-python"})[0] == 422
+
+
+def test_live_script_that_hangs_is_killed(server, frame_port, monkeypatch):
+    monkeypatch.setattr(server.mod.live, "FRAME_DEADLINE_S", 0.5)
+    hang = (b"import numpy as np, time\nN = 0\nclass S:\n    def __init__(self, geo): self.geo = geo\n"
+            b"    def frame(self, t):\n        if t > 0.2: time.sleep(5)\n"
+            b"        return np.zeros((self.geo.height, self.geo.width, 3), dtype=np.uint8)\n"
+            b"def start(geo): return S(geo)\n")
+    status, _, body = call(server, "PUT", "/live/hang.py", hang, {"Content-Type": "text/x-python"})
+    assert status == 200, body  # frame 0 is fine; it hangs later
+    status, _, body = jcall(server, "POST", "/p/s3/show", {"kind": "live", "name": "hang",
+                                                            "knobs": {"fps": 20}, "wait": 3})
+    assert status in (200, 422), body
+    time.sleep(2.0)
+    st = jcall(server, "GET", "/p/s3/status")[2]["stream"]
+    assert st is not None and st.get("error") and "longer than" in st["error"]
+    assert st["connected"] is False
+    # the worker is gone (no zombie hold on the frame port either)
+    assert jcall(server, "GET", "/p/s3/status")[2]["now"]["kind"] != "live"
+    jcall(server, "POST", "/p/s3/show", {"kind": "stream", "name": "stop"})
+    assert jcall(server, "DELETE", "/live/hang")[0] == 200
