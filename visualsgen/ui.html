@@ -411,6 +411,111 @@
   .slots .said { margin: 0; font-size: 12px; color: var(--ink-faint); }
   .slots .said.bad { color: var(--bad); }
 
+  /* A slot button and its knob opener travel together: wrapping them keeps
+     the pair from being split across lines by the row's flex wrap. */
+  .slots .pair { display: inline-flex; gap: 3px; }
+  .slots button.tune {
+    padding: 6px 7px;
+    color: var(--ink-faint);
+    font-size: 11px;
+    letter-spacing: .08em;
+  }
+  .slots button.tune:hover { color: var(--amber); }
+
+  /* ------------------------------------------------------------ knob sheet */
+  /* A bottom sheet, not a centred modal: this console is driven one-handed
+     from a phone and the sliders have to sit inside thumb reach. */
+  .sheet {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+  }
+  .sheet .back { position: absolute; inset: 0; background: rgba(8, 6, 4, .68); }
+  .sheet .body {
+    position: relative;
+    width: 100%;
+    max-width: 520px;
+    margin: 0 auto;
+    /* Never taller than the viewport: three knobs plus a preview already
+       overflow a 390x844 phone in landscape. */
+    max-height: 88vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    background: var(--bg-2);
+    border: 1px solid var(--line);
+    border-bottom: none;
+    border-radius: var(--r-md) var(--r-md) 0 0;
+    padding: 14px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+  .sheet .shead {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 4px;
+  }
+  .sheet .shead .eyebrow { flex: 1 1 auto; }
+  .sheet h2 { font-size: 18px; font-family: var(--mono); font-weight: 600; }
+  .sheet .doc {
+    margin: 4px 0 12px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--ink-dim);
+  }
+  /* 3x of a 64px render (192px) at phone width, 4x (256px) once there is
+     room. Integer scales only, same reason as the card previews. */
+  #knob-preview { --px: 3; margin: 0 auto 4px; }
+  /* The GIF for the values just posted takes 100-300ms to render server
+     side; dimming the stale frame says "catching up" without collapsing the
+     box and shoving every slider up the screen. */
+  #knob-preview[data-busy="1"] img { opacity: .4; }
+
+  .knob { margin-top: 14px; }
+  .knob .top { display: flex; align-items: baseline; gap: 8px; }
+  .knob .key {
+    font: 600 12px/1 var(--mono);
+    letter-spacing: .08em;
+    color: var(--ink-dim);
+  }
+  .knob .val {
+    margin-left: auto;
+    font: 600 13px/1 var(--mono);
+    color: var(--amber);
+  }
+  .knob .hint {
+    display: block;
+    margin-top: 3px;
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--ink-faint);
+  }
+  /* Undo the text-input chrome inherited from `input, select`; a range with a
+     1px border and 9px of padding draws a box around its own track. */
+  .knob input[type="range"] {
+    display: block;
+    width: 100%;
+    height: 30px;            /* thumb target, not track height */
+    margin: 2px 0 0;
+    padding: 0;
+    background: transparent;
+    border: none;
+    accent-color: var(--amber);
+  }
+
+  .sheet .sfoot {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 18px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line-soft);
+  }
+  .sheet .said { margin: 0; flex: 1 1 160px; font-size: 12px; color: var(--ink-faint); }
+  .sheet .said.bad { color: var(--bad); }
+
   /* ------------------------------------------------------------------ form */
   section.panelbox {
     margin: 26px 0 0;
@@ -595,6 +700,12 @@
     .seg { grid-template-columns: 1fr; }
   }
 
+  /* The sheet is 520px at most, so 4x (256px) only fits once the phone is
+     out of its narrowest class. */
+  @media (min-width: 421px) {
+    #knob-preview { --px: 4; }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     * { transition: none !important; }
   }
@@ -733,6 +844,31 @@
   </main>
 </div>
 
+<!-- One instance, reused by every (panel, effect) pair: the sheet is built
+     from whatever KNOBS the server reports, so nothing in this markup names
+     an effect or a knob. Outside .wrap because it is position: fixed. -->
+<div id="knob-sheet" class="sheet" hidden>
+  <div class="back" id="knob-back"></div>
+  <div class="body" role="dialog" aria-modal="true" aria-labelledby="knob-title">
+    <div class="shead">
+      <span class="eyebrow" id="knob-panel"></span>
+      <button id="knob-close" class="ghost" type="button">Close</button>
+    </div>
+    <h2 id="knob-title"></h2>
+    <p class="doc" id="knob-doc"></p>
+    <div class="preview" id="knob-preview" data-state="empty">
+      <img id="knob-img" alt="" decoding="async">
+      <span class="grid"></span>
+      <span class="empty"><b></b><span></span></span>
+    </div>
+    <div id="knob-rows"></div>
+    <div class="sfoot">
+      <button id="knob-reset" class="ghost" type="button">Reset to defaults</button>
+      <p class="said" id="knob-said" role="status" aria-live="polite"></p>
+    </div>
+  </div>
+</div>
+
 <script>
 "use strict";
 (() => {
@@ -752,6 +888,13 @@
     particles: 6, fire: 6, text: 6, plasma: 12, sweep: 2,
   };
 
+  /* A knob post is cheap (one line down the board's held stream) but the
+     slider fires on every pixel of a drag, so each knob coalesces its own
+     posts; the preview is a 100-300ms server-side render and coalesces
+     across all of them. */
+  const KNOB_DEBOUNCE_MS = 250;
+  const PREVIEW_DEBOUNCE_MS = 400;
+
   const state = {
     registry: [],      // normalised, in registry order
     byId: new Map(),   // id -> registry entry
@@ -761,6 +904,8 @@
     baking: false,
     timer: 0,
     inflight: false,
+    fx: {},            // name -> {size, fps, doc, knobs}; {} on an older server
+    sheet: null,       // the open knob sheet, see openKnobs()
   };
 
   async function api(path, opts, timeoutMs) {
@@ -902,6 +1047,8 @@
 
   function buildCards() {
     const host = $("cards");
+    /* Every element the sheet was opened from is about to be discarded. */
+    closeKnobs();
     host.textContent = "";
     state.cards.clear();
     state.registry.forEach((p) => {
@@ -931,7 +1078,7 @@
         bytes: q(".v-bytes"), meter: q(".meter"), fill: q(".meter i"),
         seconds: q(".v-seconds"), source: q(".v-source"),
         updated: q(".v-updated"), etag: q(".v-etag"), device: q(".device"),
-        slots: q(".slots"), slotsKey: "",
+        slots: q(".slots"), slotsKey: "", knobs: {},
       });
     });
   }
@@ -988,6 +1135,10 @@
       c.device.title = "";
     }
 
+    /* The board's live overrides, kept per card so the sheet can read them
+       both when it opens and on every poll while it is open. */
+    c.knobs = (st && st.knobs && typeof st.knobs === "object") ? st.knobs : {};
+
     paintSlots(p, c, st && st.slots);
   }
 
@@ -1022,6 +1173,24 @@
         b.dataset.cmd = s.kind === "fx" || s.kind === "gif"
           ? s.kind + " " + s.name : s.kind;
         b.addEventListener("click", () => onSlot(p, c, b));
+        /* Only effects the server reports knobs for get an opener: a slot the
+           board carries but this server has no module for (or one with an
+           empty KNOBS) has nothing to put on a slider. */
+        if (s.kind === "fx" && knobSpecs(s.name).length) {
+          const pair = document.createElement("span");
+          pair.className = "pair";
+          const t = document.createElement("button");
+          t.type = "button";
+          t.className = "tune";
+          t.textContent = "tune";
+          t.title = "tune " + s.name + " on " + p.label;
+          t.setAttribute("aria-label", "Tune " + s.name);
+          t.addEventListener("click", () => openKnobs(p, s.name, t));
+          pair.appendChild(b);
+          pair.appendChild(t);
+          row.appendChild(pair);
+          return;
+        }
         row.appendChild(b);
       });
       c.slots.appendChild(eye);
@@ -1053,6 +1222,351 @@
       said.textContent = "HTTP " + r.status + ": " + (r.body.error || "failed");
     }
     buttons.forEach((x) => { x.disabled = false; });
+  }
+
+  /* ----------------------------------------------------------------- knobs */
+
+  /* GET /fx is the only source of truth for what a slider is: the key order
+     of each effect's "knobs" object is the display order, types and ranges
+     come from the module's own KNOBS, and an effect that declares none never
+     grows an opener. Nothing below names an effect or a knob. A 404 is an
+     older server: state.fx stays {} and the page is exactly what it was. */
+  async function loadFx() {
+    try {
+      const r = await api("/fx", null, STATUS_TIMEOUT_MS);
+      const fx = r.ok && r.body && r.body.fx;
+      state.fx = fx && typeof fx === "object" ? fx : {};
+    } catch (_) {
+      state.fx = {};
+    }
+  }
+
+  /* [[KEY, spec], ...] in declaration order; [] for an unknown effect. */
+  function knobSpecs(name) {
+    const fx = state.fx[name];
+    const knobs = fx && fx.knobs;
+    if (!knobs || typeof knobs !== "object") return [];
+    return Object.keys(knobs).map((k) => [k, knobs[k] || {}]);
+  }
+
+  /* The step carries the precision: DAMP stepping by 0.001 printed to one
+     decimal is three dead-looking slider positions, and an int PEAK shown as
+     "180.0" is a decimal that can never be anything but zero. */
+  function stepDecimals(step) {
+    if (!isFinite(step) || step <= 0) return 0;
+    const s = String(step);
+    const dot = s.indexOf(".");
+    return dot === -1 ? 0 : s.length - dot - 1;
+  }
+
+  /* The board's current overrides for one effect, as last reported by
+     /status. A missing key means the module default is in force. */
+  function boardKnobs(panelId, name) {
+    const c = state.cards.get(panelId);
+    return (c && c.knobs && c.knobs[name]) || {};
+  }
+
+  const KNOB_HTML = `
+    <div class="knob">
+      <div class="top">
+        <label class="key"></label>
+        <span class="val"></span>
+      </div>
+      <input type="range">
+      <span class="hint"></span>
+    </div>`;
+
+  function buildKnobRow(key, spec) {
+    const el = frag(KNOB_HTML);
+    const input = el.querySelector("input");
+    const step = Number(spec.step);
+    const row = {
+      key: key,
+      el: el,
+      input: input,
+      out: el.querySelector(".val"),
+      def: Number(spec.default),
+      dec: stepDecimals(step),
+      good: Number(spec.default),  // last value the server confirmed
+      held: false,                 // pointer is on the thumb right now
+      focused: false,              // keyboard owns it right now
+      timer: 0,                    // debounce before the next POST
+      posting: false,
+      queued: false,               // at most one follow-up, latest wins
+    };
+    const id = "knob-f-" + key;
+    input.id = id;
+    input.min = String(spec.min);
+    input.max = String(spec.max);
+    /* An absent or nonsense step would otherwise become the HTML default of
+       1, which quantises a 0.95..0.999 float knob down to one position. */
+    input.step = isFinite(step) && step > 0 ? String(step) : "any";
+    const label = el.querySelector(".key");
+    label.textContent = key;
+    label.htmlFor = id;
+    const hint = el.querySelector(".hint");
+    if (spec.help) {
+      hint.id = id + "-hint";
+      hint.textContent = spec.help;
+      input.setAttribute("aria-describedby", hint.id);
+    } else {
+      hint.remove();
+    }
+    input.title = spec.min + " to " + spec.max
+      + (spec.scope ? " (" + spec.scope + " scope)" : "");
+
+    /* The 5 s poll may repaint a slider, but never one the operator has a
+       thumb or the caret on, and never one with a post still settling. */
+    input.addEventListener("pointerdown", () => { row.held = true; });
+    input.addEventListener("focus", () => { row.focused = true; });
+    input.addEventListener("blur", () => { row.focused = false; });
+    input.addEventListener("input", () => {
+      row.out.textContent = knobText(row, input.value);
+      clearTimeout(row.timer);
+      row.timer = setTimeout(() => { row.timer = 0; sendKnob(row); },
+        KNOB_DEBOUNCE_MS);
+      schedulePreview();
+    });
+    return row;
+  }
+
+  function knobText(row, v) {
+    const n = Number(v);
+    return isFinite(n) ? n.toFixed(row.dec) : String(v);
+  }
+
+  function setKnobValue(row, v) {
+    row.input.value = String(v);
+    row.out.textContent = knobText(row, row.input.value);
+  }
+
+  function knobSaid(text, bad) {
+    const said = $("knob-said");
+    said.className = bad ? "said bad" : "said";
+    said.textContent = text;
+  }
+
+  function openKnobs(p, name, origin) {
+    const specs = knobSpecs(name);
+    if (!specs.length) return;
+    closeKnobs();                      // one sheet, one (panel, effect) pair
+    const fx = state.fx[name] || {};
+    const sheet = {
+      panel: p.id, fx: name, origin: origin || null,
+      rows: new Map(), previewTimer: 0, onKey: null,
+    };
+
+    $("knob-panel").textContent = p.label;
+    $("knob-title").textContent = name;
+    $("knob-doc").textContent = fx.doc || "";
+    const host = $("knob-rows");
+    host.textContent = "";
+    const board = boardKnobs(p.id, name);
+    specs.forEach(([key, spec]) => {
+      const row = buildKnobRow(key, spec);
+      /* An absent override is the module default, which is what the board is
+         actually running - not a null to render as a blank slider. */
+      const v = typeof board[key] === "number" ? board[key] : row.def;
+      setKnobValue(row, v);
+      row.good = Number(row.input.value);
+      sheet.rows.set(key, row);
+      host.appendChild(row.el);
+    });
+
+    /* The simulator renders the effect's own grid; everything but 64x64 is
+       hypothetical today, which is exactly why it is read and not assumed. */
+    const size = Number(fx.size) || 64;
+    const pv = $("knob-preview");
+    pv.style.setProperty("--pw", size);
+    pv.style.setProperty("--ph", size);
+    $("knob-img").alt = name + " preview at the current knob values";
+    setEmpty(pv, "Rendering", "Asking the simulator for " + name + ".");
+    pv.dataset.state = "empty";
+    $("knob-reset").disabled = false;
+    knobSaid("");
+
+    state.sheet = sheet;
+    $("knob-sheet").hidden = false;
+    loadPreview();
+
+    sheet.onKey = (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeKnobs();
+      }
+    };
+    /* Capture: a range input eats Escape on some engines before it bubbles. */
+    document.addEventListener("keydown", sheet.onKey, true);
+    const first = host.querySelector("input");
+    (first || $("knob-close")).focus();
+  }
+
+  function closeKnobs() {
+    const s = state.sheet;
+    if (!s) return;
+    state.sheet = null;
+    clearTimeout(s.previewTimer);
+    s.rows.forEach((row) => clearTimeout(row.timer));
+    document.removeEventListener("keydown", s.onKey, true);
+    $("knob-sheet").hidden = true;
+    $("knob-rows").textContent = "";
+    /* Drop the src so a reopen cannot flash the previous effect's loop, and
+       so a still-downloading GIF stops costing the phone anything. */
+    $("knob-img").removeAttribute("src");
+    $("knob-preview").dataset.state = "empty";
+    $("knob-preview").dataset.busy = "0";
+    if (s.origin && s.origin.isConnected) s.origin.focus();
+  }
+
+  /* Called from the status poll: the board is the authority, but it must not
+     yank a control out from under the hand that is moving it. */
+  function syncKnobSheet() {
+    const s = state.sheet;
+    if (!s) return;
+    if (!state.cards.has(s.panel)) {
+      closeKnobs();                    // its card is gone; so is its context
+      return;
+    }
+    const board = boardKnobs(s.panel, s.fx);
+    let moved = false;
+    s.rows.forEach((row, key) => {
+      if (row.held || row.focused || row.timer || row.posting) return;
+      const v = typeof board[key] === "number" ? board[key] : row.def;
+      if (Number(row.input.value) === v) return;
+      setKnobValue(row, v);
+      row.good = v;
+      moved = true;
+    });
+    if (moved) schedulePreview();
+  }
+
+  async function sendKnob(row) {
+    const s = state.sheet;
+    if (!s) return;
+    if (row.posting) {
+      /* One slot, no queue: a drag can outrun the network by dozens of
+         values and only the last one is worth sending. */
+      row.queued = true;
+      return;
+    }
+    row.posting = true;
+    row.queued = false;
+    const value = Number(row.input.value);
+    knobSaid("setting " + row.key + " " + knobText(row, value) + " ...");
+    let r = null;
+    try {
+      r = await api("/p/" + encodeURIComponent(s.panel) + "/knob", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fx: s.fx, knob: row.key, value: value }),
+      }, 10000);
+    } catch (_) {
+      r = null;
+    }
+    row.posting = false;
+    if (state.sheet !== s) return;     // closed mid-flight; nothing to paint
+
+    if (!r) {
+      knobSaid("no reply from the server; " + row.key + " may not be set", true);
+    } else if (r.ok) {
+      /* The server clamps and rounds to the KNOBS grid, so its echo is the
+         value the board got. Snapping the thumb to it is honest - but not
+         while the operator is still dragging past it. */
+      const got = typeof r.body.value === "number" ? r.body.value : value;
+      row.good = got;
+      if (!row.held && !row.focused && !row.queued && !row.timer) {
+        setKnobValue(row, got);
+      } else {
+        row.out.textContent = knobText(row, row.input.value);
+      }
+      knobSaid(r.body.queued || (row.key + " = " + knobText(row, got)));
+    } else if (r.status === 409) {
+      /* No board holds the stream. The value is still what the operator
+         wants, so the slider stays put and the next poll will not fight it:
+         /status has no override to report either. */
+      knobSaid(r.body.error || "no board is connected", true);
+    } else {
+      /* 400 is the server refusing the value itself - out of range, unknown
+         knob. Leaving the thumb there would claim a setting that is not on
+         the board. */
+      setKnobValue(row, row.good);
+      knobSaid("HTTP " + r.status + ": " + (r.body.error || "rejected"), true);
+      schedulePreview();
+    }
+    if (row.queued) sendKnob(row);
+  }
+
+  async function resetKnobs() {
+    const s = state.sheet;
+    if (!s) return;
+    const btn = $("knob-reset");
+    btn.disabled = true;
+    knobSaid("restoring " + s.fx + " defaults ...");
+    let r = null;
+    try {
+      r = await api("/p/" + encodeURIComponent(s.panel) + "/knob", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fx: s.fx, reset: true }),
+      }, 10000);
+    } catch (_) {
+      r = null;
+    }
+    if (state.sheet !== s) return;
+    btn.disabled = false;
+    if (!r) {
+      knobSaid("no reply from the server; defaults not restored", true);
+      return;
+    }
+    if (!r.ok) {
+      knobSaid("HTTP " + r.status + ": " + (r.body.error || "failed"), true);
+      return;
+    }
+    s.rows.forEach((row) => {
+      clearTimeout(row.timer);
+      row.timer = 0;
+      setKnobValue(row, row.def);
+      row.good = row.def;
+    });
+    knobSaid(r.body.queued || "defaults restored");
+    clearTimeout(s.previewTimer);
+    s.previewTimer = 0;
+    loadPreview();
+  }
+
+  /* Every slider, not just the one that moved: the GIF is one render of the
+     whole effect and the omitted knobs would silently fall back to defaults. */
+  function previewUrl(s) {
+    const q = [];
+    s.rows.forEach((row, key) => {
+      q.push(encodeURIComponent(key) + "=" + encodeURIComponent(row.input.value));
+    });
+    return "/fx/" + encodeURIComponent(s.fx) + "/preview.gif"
+      + (q.length ? "?" + q.join("&") : "");
+  }
+
+  /* One render is 100-300ms of numpy on the same single-threaded server that
+     answers /status, so a drag must not queue one per pixel. */
+  function schedulePreview() {
+    const s = state.sheet;
+    if (!s) return;
+    clearTimeout(s.previewTimer);
+    s.previewTimer = setTimeout(() => {
+      s.previewTimer = 0;
+      if (state.sheet === s) loadPreview();
+    }, PREVIEW_DEBOUNCE_MS);
+  }
+
+  function loadPreview() {
+    const s = state.sheet;
+    if (!s) return;
+    const want = previewUrl(s);
+    const img = $("knob-img");
+    /* The query string is the cache key, so an unchanged src is already the
+       right frames and refetching it would only cost a render. */
+    if (img.getAttribute("src") === want) return;
+    $("knob-preview").dataset.busy = "1";
+    img.setAttribute("src", want);
   }
 
   /* -------------------------------------------------------------- selector */
@@ -1103,6 +1617,9 @@
   }
 
   function setTarget(value) {
+    /* A sheet is scoped to one panel; after a retarget it would be pointing
+       at a card that just receded to 38% opacity behind the backdrop. */
+    closeKnobs();
     state.target = value;
     const ids = targetIds();
     state.cards.forEach((c, id) => {
@@ -1165,6 +1682,7 @@
       const panels = (r.body && r.body.panels) || {};
       state.registry.forEach((p) => paintCard(p, panels[p.id] || null));
       paintTimes();
+      syncKnobSheet();
       setConn(true, state.paused ? "paused" : "live");
     } catch (_) {
       /* Timeout, pod restart, laptop asleep, WiFi gone. Say so in the page,
@@ -1497,6 +2015,9 @@
       }
       state.registry = registry;
       state.byId = new Map(registry.map((p) => [p.id, p]));
+      /* Before the first paintSlots: it needs to know which effects declare
+         knobs. Failing is survivable, so it is never a boot failure. */
+      await loadFx();
       buildSelector();
       buildCards();
       setTarget(state.target);
@@ -1520,6 +2041,33 @@
   $("f-test").addEventListener("change", syncFormEnable);
   $("bake").addEventListener("submit", onBake);
   $("up").addEventListener("submit", onUpload);
+
+  $("knob-close").addEventListener("click", closeKnobs);
+  $("knob-back").addEventListener("click", closeKnobs);
+  $("knob-reset").addEventListener("click", resetKnobs);
+
+  /* A pointerup anywhere ends a drag: releasing outside the track is how a
+     thumb leaves a 30px-tall control on a phone, and the slider would
+     otherwise stay "held" forever and never accept a poll again. */
+  ["pointerup", "pointercancel"].forEach((ev) => {
+    window.addEventListener(ev, () => {
+      const s = state.sheet;
+      if (s) s.rows.forEach((row) => { row.held = false; });
+    });
+  });
+
+  $("knob-img").addEventListener("load", () => {
+    $("knob-preview").dataset.busy = "0";
+    $("knob-preview").dataset.state = "live";
+  });
+  $("knob-img").addEventListener("error", () => {
+    const pv = $("knob-preview");
+    pv.dataset.busy = "0";
+    /* Only a render that failed gets here: the src is never set to a path
+       for an effect the server did not just describe. */
+    pv.dataset.state = "empty";
+    setEmpty(pv, "No preview", "The simulator did not render these values.");
+  });
 
   $("boot-retry").addEventListener("click", () => {
     $("boot").classList.remove("bad");

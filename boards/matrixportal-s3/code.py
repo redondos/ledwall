@@ -843,6 +843,9 @@ def stream_connect():
         # What the carousel offers and where it stands, so the server's UI
         # can show real buttons: "black:0:black server:1:server *fx:7:aurora".
         req += "X-Slots: %s\r\n" % slots_report()
+        # Sticky knob overrides (fx/README.md), empty after a reboot: the
+        # server's mirror follows this header, not its last relayed click.
+        req += "X-Knobs: %s\r\n" % knobs_report()
         if srv_etag and srv_gif_present():
             req += "If-None-Match: %s\r\n" % srv_etag
         sk.send(bytes(req + "\r\n", "utf-8"))
@@ -1168,6 +1171,100 @@ def slot_kind(path):
     return "fx" if is_fx(path) else "gif"
 
 
+# Knob overrides, sticky until reboot: {fx name: {KEY: value}}. Re-applied
+# every time the effect's slot opens (the module is reloaded fresh), changed
+# live by `set` while it runs, reported to the server as X-Knobs on every
+# stream connect so its UI mirrors this board rather than the last click.
+# Schema and scopes: fx/README.md "Knobs". fx_live is the running effect's
+# record (see open_fx) or None.
+fx_knobs = {}
+fx_live = None
+
+
+def knob_coerce(mod, key, raw):
+    """Clamp into the KNOBS range and cast to the default's type. Snapping
+    to the step is the server's job (ledwall.fxsim.knob_coerce): doing it
+    here in float32 turned `set SPEED 3` into 3.000001. KeyError /
+    AttributeError = no such knob; ValueError = not a number."""
+    lo, hi = mod.KNOBS[key][:2]
+    v = min(hi, max(lo, float(raw)))
+    if isinstance(getattr(mod, key), int):
+        return int(round(v))
+    return v
+
+
+def knob_apply(fx, key, value):
+    """Set a global on the running effect and do what its scope costs."""
+    mod = fx[4]
+    if key not in fx[7]:
+        fx[7][key] = getattr(mod, key)  # the default, for unset
+    setattr(mod, key, value)
+    scope = mod.KNOBS[key][3]
+    if scope == "palette":
+        mod.palette(fx[5])  # the live Palette: next refresh shows it
+    elif scope == "start":
+        fx[2] = None
+        gc.collect()
+        fx[2] = mod.start(fx[6])
+
+
+def knob_set(name, key, raw):
+    if name not in [slot_name(p) for p in build_slots() if is_fx(p)]:
+        return "err no such fx: %s" % name
+    if fx_live is not None and fx_live[0] == name:
+        try:
+            value = knob_coerce(fx_live[4], key, raw)
+        except (KeyError, AttributeError):
+            return "err %s has no knob %s" % (name, key)
+        except ValueError:
+            return "err %s is not a number" % raw
+        try:
+            knob_apply(fx_live, key, value)
+        except Exception as err:  # palette()/start() with this value: stays unset
+            return "err %s %s=%s failed: %r" % (name, key, value, err)
+        fx_knobs.setdefault(name, {})[key] = value
+        return "ok set %s %s %s" % (name, key, value)
+    # Not running: no module to validate against without importing it.
+    # Keep the text; open_fx coerces it (and drops it with a console line
+    # if the effect has no such knob).
+    fx_knobs.setdefault(name, {})[key] = raw
+    return "ok set %s %s %s (applies when it runs)" % (name, key, raw)
+
+
+def knob_unset(name, key):
+    ov = fx_knobs.get(name)
+    if ov is None:
+        return "ok %s at defaults" % name
+    keys = [key] if key else list(ov)
+    for k in keys:
+        ov.pop(k, None)
+        if fx_live is not None and fx_live[0] == name and k in fx_live[7]:
+            try:
+                knob_apply(fx_live, k, fx_live[7].pop(k))
+            except Exception as err:
+                return "err %s unset %s failed: %r" % (name, k, err)
+    if not ov:
+        del fx_knobs[name]
+    return "ok unset %s %s" % (name, key or "all")
+
+
+def knobs_line():
+    """The running effect's knobs as KEY=VALUE words, or `none`."""
+    if fx_live is None:
+        return "none running"
+    mod = fx_live[4]
+    keys = list(getattr(mod, "KNOBS", {}))
+    if not keys:
+        return "%s has no knobs" % fx_live[0]
+    return "%s %s" % (fx_live[0], " ".join("%s=%s" % (k, getattr(mod, k)) for k in keys))
+
+
+def knobs_report():
+    """Every sticky override as `fx.KEY=value` words: the X-Knobs header."""
+    return " ".join("%s.%s=%s" % (n, k, v)
+                    for n in fx_knobs for k, v in fx_knobs[n].items())
+
+
 def slots_report():
     """The carousel as one header line: `*kind:index:name` per slot, `*`
     marking the current one. The server's UI builds its buttons from this
@@ -1194,6 +1291,16 @@ def ctl_apply(line):
     if cmd == "status":
         return "ok slot %d %s | %s" % (selected, slot_name(slots[selected % len(slots)]),
                                         status_line().strip())
+    if cmd == "set":
+        if len(words) != 4:
+            return "err set wants FX KEY VALUE"
+        return knob_set(words[1], words[2], words[3])
+    if cmd == "unset":
+        if len(words) not in (2, 3):
+            return "err unset wants FX [KEY]"
+        return knob_unset(words[1], words[2] if len(words) == 3 else None)
+    if cmd == "knobs":
+        return "ok " + knobs_line()
     if cmd == "next":
         ctl_target = (selected + 1) % len(slots)
     elif cmd == "prev":
@@ -1218,7 +1325,8 @@ def ctl_apply(line):
         else:
             return "err no such %s: %s" % (cmd, want)
     else:
-        return "err unknown; try list|status|next|prev|slot N|fx NAME|gif NAME|black|server"
+        return ("err unknown; try list|status|next|prev|slot N|fx NAME|gif NAME|"
+                "black|server|set FX KEY VALUE|unset FX [KEY]|knobs")
     return "ok %d %s" % (ctl_target, slot_name(slots[ctl_target]))
 
 
@@ -1554,8 +1662,9 @@ sys.path.append(FX_DIR)
 
 def open_fx(path):
     """Import the effect and put its bitmap on the panel. Returns the fx
-    tuple, or None when it will not start (bad SIZE, import error, out of
-    memory): the carousel then skips it like an undecodable gif."""
+    record (see fx_live), or None when it will not start (bad SIZE, import
+    error, out of memory): the carousel then skips it like an undecodable gif."""
+    global fx_live
     fps_reset()
     name = path[len(FX_DIR) + 1:-3]
     try:
@@ -1564,6 +1673,21 @@ def open_fx(path):
         scale = WIDTH // size
         if size * scale != WIDTH or size * scale != HEIGHT:
             raise ValueError("SIZE %d does not tile %dx%d" % (size, WIDTH, HEIGHT))
+        defaults = {}  # of every knob overridden this run, for `unset`
+        ov = fx_knobs.get(name)
+        if ov:
+            # Sticky overrides, in the module before palette()/start() so
+            # every scope is built in; a `set` from before this run may
+            # still be raw text, so coerce (and drop what the module rejects).
+            for key in list(ov):
+                try:
+                    ov[key] = knob_coerce(mod, key, ov[key])
+                    defaults[key] = getattr(mod, key)
+                    setattr(mod, key, ov[key])
+                except (KeyError, AttributeError, ValueError) as err:
+                    print("fx: %s knob %s=%s dropped (%r)" % (name, key, ov[key], err))
+                    del ov[key]
+            print("fx: %s knobs %s" % (name, " ".join("%s=%s" % kv for kv in ov.items())))
         pal = displayio.Palette(256)
         mod.palette(pal)
         bmp = displayio.Bitmap(size, size, 256)
@@ -1579,11 +1703,17 @@ def open_fx(path):
     delay = 1.0 / mod.FPS if mod.FPS else 0.0
     print("fx: running %s (%dx%d x%d, %s fps target, %d B free)"
           % (name, size, size, scale, mod.FPS or "max", gc.mem_free()))
-    return (name, bmp, state, delay)
+
+    # A list, not a tuple: a start-scope knob replaces [2] while it runs.
+    # [7] holds the defaults of knobs `set` has touched, for `unset`.
+    fx_live = [name, bmp, state, delay, mod, pal, size, defaults]
+    return fx_live
 
 
 def close_fx(fx):
     """Detach the bitmap and unload the module so its heap comes back."""
+    global fx_live
+    fx_live = None
     display.root_group = displayio.Group()
     sys.modules.pop(fx[0], None)
     gc.collect()
@@ -1596,7 +1726,7 @@ def run_fx(fx):
     plus None when the effect raised mid-run: the caller then drops the slot
     the way it drops a gif that fails to open.
     """
-    name, bmp, state, delay = fx
+    name, bmp, delay = fx[0], fx[1], fx[3]
     next_t = time.monotonic()
     while True:
         if ser is not None and ser.in_waiting:
@@ -1612,7 +1742,7 @@ def run_fx(fx):
             return 2
         work_t = time.monotonic()
         try:
-            bitmaptools.arrayblit(bmp, state.frame())
+            bitmaptools.arrayblit(bmp, fx[2].frame())  # fx[2]: a start-scope knob rebuilds it
         except Exception as err:
             print("fx: %s failed mid-run (%r)" % (name, err))
             return None

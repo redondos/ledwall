@@ -78,7 +78,7 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote
 
 from PIL import Image, ImageSequence
 
@@ -86,7 +86,8 @@ from PIL import Image, ImageSequence
 # math, same GIF exporter the flash playlist was built with. The package is
 # installed into the image (and into uv's project env locally), so there is
 # no path to resolve.
-from ledwall import gen, geometry
+import ledwall
+from ledwall import fxsim, gen, geometry
 
 PATTERNS = gen.PATTERNS
 BACKGROUNDS = gen.BACKGROUNDS
@@ -196,6 +197,14 @@ STREAM_PING_S = 25.0
 STREAM_MAX_S = 600.0
 STREAM_SEND_TIMEOUT_S = 10.0
 
+# fx previews: the numpy simulator renders PREVIEW_FRAMES frames of an
+# effect with the requested knob values, panel-sized, so a slider can be
+# judged before the board hears about it. One render at a time (the
+# simulator swaps module globals), a small LRU keyed by the knob tuple.
+PREVIEW_FRAMES = 48
+PREVIEW_FPS = 12
+PREVIEW_CACHE = 64
+
 DEFAULT_FPS = 25          # GIF delays are centisecond-quantized; 25 is exact
 DEFAULT_COLORS = 32       # what the flash playlists are baked with
 MAX_SECONDS = 30.0
@@ -213,6 +222,55 @@ def _now_iso() -> str:
 def _etag(data: bytes) -> str:
     """Strong ETag: quoted sha256 prefix. The device persists this verbatim."""
     return '"%s"' % hashlib.sha256(data).hexdigest()[:32]
+
+
+def fmt_knob(value) -> str:
+    """A knob value as the control grammar carries it: `200`, `0.988`."""
+    return str(value) if isinstance(value, int) else repr(float(value))
+
+
+class Previewer:
+    """Renders `GET /fx/<name>/preview.gif?KEY=VALUE…` through the simulator."""
+
+    def __init__(self, catalog: dict):
+        self.catalog = catalog
+        self._lock = threading.Lock()
+        self._cache: dict[tuple, bytes] = {}
+
+    def knobs_from_query(self, name: str, query: str) -> dict:
+        """Coerce the query's knobs exactly as POST /knob would; unknown
+        keys are a 400, so a typo cannot silently preview the defaults."""
+        schema = self.catalog[name]["knobs"]
+        out = {}
+        for key, raw in parse_qsl(query, keep_blank_values=True):
+            if key not in schema:
+                raise ApiError(400, f"{name} has no knob {key!r}; it has "
+                                    f"{', '.join(schema) or 'none'}")
+            try:
+                out[key] = fxsim.knob_coerce(schema[key], raw)
+            except ValueError:
+                raise ApiError(400, f"{key}: {raw!r} is not a number")
+        return out
+
+    def render(self, name: str, knobs: dict) -> bytes:
+        key = (name, tuple(sorted(knobs.items())))
+        with self._lock:
+            hit = self._cache.pop(key, None)
+            if hit is not None:
+                self._cache[key] = hit  # most recently used last
+                return hit
+            sim = fxsim.Sim(name, seed=1, knobs=knobs)
+            for _ in range(30):  # warm-up: let drops land, curtains form
+                sim.frame()
+            buf = io.BytesIO()
+            frames = [Image.fromarray(sim.rgb(), "RGB") for _ in range(PREVIEW_FRAMES)]
+            frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:],
+                           duration=round(1000 / PREVIEW_FPS), loop=0)
+            data = buf.getvalue()
+            self._cache[key] = data
+            while len(self._cache) > PREVIEW_CACHE:
+                del self._cache[next(iter(self._cache))]
+            return data
 
 
 def _write_atomic(path: Path, data: bytes):
@@ -371,6 +429,9 @@ class Store:
         self.slots_at: str | None = None
         self.ctl_queue: list[str] = []
         self.streams = 0
+        # Knob overrides the board reports (X-Knobs) or we just relayed:
+        # {fx name: {KEY: value}}; absent key = the module's default.
+        self.knobs: dict[str, dict] = {}
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -431,6 +492,7 @@ class Store:
         out["slots"] = self.slots
         out["slots_at"] = self.slots_at
         out["streams"] = self.streams
+        out["knobs"] = self.knobs
         return out
 
     # ---- writes ------------------------------------------------------------
@@ -492,6 +554,42 @@ class Store:
         with self.change:
             self.slots = slots or None
             self.slots_at = _now_iso()
+
+    def note_knobs(self, header: str):
+        """Parse the device's X-Knobs header: one `fx.KEY=value` word per
+        override it holds (`aurora.PEAK=200 ripples.DAMP=0.99`). It is sent
+        on every connect, empty when the board runs defaults (fresh boot),
+        so the mirror follows the board rather than the last click."""
+        knobs: dict[str, dict] = {}
+        for word in header.split():
+            left, eq, raw = word.partition("=")
+            name, dot, key = left.partition(".")
+            if not (eq and dot and name and key):
+                continue
+            try:
+                value = int(raw) if re.fullmatch(r"-?\d+", raw) else float(raw)
+            except ValueError:
+                continue
+            knobs.setdefault(name, {})[key] = value
+        with self.change:
+            self.knobs = knobs
+
+    def set_knob(self, name: str, key: str, value) -> dict:
+        """Relay `set NAME KEY VALUE` and mirror it. The board applies
+        without reconnecting (no X-Knobs refresh follows), so the mirror is
+        updated here on the strength of the shared coercion."""
+        out = self.control(f"set {name} {key} {fmt_knob(value)}")
+        with self.change:
+            self.knobs.setdefault(name, {})[key] = value
+        out.update({"fx": name, "knob": key, "value": value})
+        return out
+
+    def reset_knobs(self, name: str) -> dict:
+        out = self.control(f"unset {name}")
+        with self.change:
+            self.knobs.pop(name, None)
+        out.update({"fx": name, "reset": True})
+        return out
 
     def control(self, line: str) -> dict:
         """Queue one control line for the held /stream; the stream thread
@@ -696,12 +794,14 @@ def etag_matches(header: str | None, etag: str) -> bool:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "led-visualsgen/0.3.0"
+    server_version = "led-visualsgen/" + ledwall.__version__
     sys_version = ""
 
     bakery: Bakery      # injected on the class by main()
     ui_body: bytes
     ui_etag: str
+    fx: dict            # fxsim.fx_catalog(): what GET /fx serves
+    previewer: Previewer
 
     # ---- plumbing ----------------------------------------------------------
 
@@ -766,6 +866,10 @@ class Handler(BaseHTTPRequestHandler):
                                            ", ".join(sorted(scoped))))
                 leaf(self.bakery.store(resolve_panel(unquote(parts[1]))))
                 return
+            if len(parts) == 3 and parts[0] == "fx" and parts[2] == "preview.gif" \
+                    and self.command == "GET":
+                self._fx_preview(unquote(parts[1]))
+                return
             self._json(404, {"error": f"no route for {self.command} {path}"})
         except ApiError as exc:
             self._error(exc)
@@ -782,6 +886,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/healthz": self._healthz,
                 "/panels": self._panels,
                 "/status": self._status_all,
+                "/fx": self._fx,
                 # The M4's deployed firmware predates panel-scoped paths and
                 # the board has no OTA path: same handlers, one hop earlier.
                 "/current.gif": lambda: self._get_gif(self._legacy_store()),
@@ -797,7 +902,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._dispatch({"/pattern": self._post_pattern},
                        {"pattern": self._post_pattern_scoped,
-                        "ctl": self._post_ctl})
+                        "ctl": self._post_ctl,
+                        "knob": self._post_knob})
 
     def do_PUT(self):
         self._dispatch({}, {"current.gif": self._put_gif})
@@ -859,6 +965,9 @@ class Handler(BaseHTTPRequestHandler):
         slots = self.headers.get("X-Slots")
         if slots is not None:
             store.note_slots(slots)
+        knobs = self.headers.get("X-Knobs")
+        if knobs is not None:  # absent (older firmware) leaves the mirror alone
+            store.note_knobs(knobs)
         client_etag = self.headers.get("If-None-Match")
         self.send_response(200)
         self.send_header("Content-Type", "text/x-led-stream")
@@ -962,6 +1071,56 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "cmd must be printable ASCII, at most 96 chars")
         self._json(202, store.control(cmd))
 
+    def _fx(self):
+        self._json(200, {"fx": self.fx})
+
+    def _fx_preview(self, name: str):
+        if name not in self.fx:
+            raise ApiError(404, f"no effect {name!r}; fx/ has "
+                                f"{', '.join(self.fx) or 'none'}")
+        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+        knobs = self.previewer.knobs_from_query(name, query)
+        data = self.previewer.render(name, knobs)
+        # The query string is the cache key on both ends; the UI changes it
+        # whenever a slider moves, so a long max-age is safe.
+        self._respond(200, data, "image/gif",
+                      (("Cache-Control", "max-age=3600"),))
+
+    def _post_knob(self, store: Store):
+        """Change one knob on an on-board effect, or reset them all.
+
+        Body: {"fx": "aurora", "knob": "PEAK", "value": 200} or
+        {"fx": "aurora", "reset": true}. The value is coerced here with the
+        same clamp/step/type rule the board applies (fxsim.knob_coerce), so
+        the 202 reports what the panel will actually run, and /status's
+        mirror can be updated without a round trip. 400 names the fault;
+        409 as /ctl: no stream held."""
+        try:
+            body = json.loads(self._read_body(MAX_JSON_BYTES))
+        except ValueError as exc:
+            raise ApiError(400, "body is not JSON") from exc
+        if not isinstance(body, dict):
+            raise ApiError(400, 'body wants {"fx": NAME, "knob": KEY, "value": V}')
+        name = body.get("fx")
+        if name not in self.fx:
+            raise ApiError(400, f"fx must be one of {', '.join(self.fx)}")
+        if body.get("reset"):
+            self._json(202, store.reset_knobs(name))
+            return
+        schema = self.fx[name]["knobs"]
+        key = body.get("knob")
+        if key not in schema:
+            raise ApiError(400, f"{name} has no knob {key!r}; it has "
+                                f"{', '.join(schema) or 'none'}")
+        value = body.get("value")
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise ApiError(400, "value must be a number")
+        try:
+            value = fxsim.knob_coerce(schema[key], value)
+        except ValueError as exc:
+            raise ApiError(400, f"value: {exc}") from exc
+        self._json(202, store.set_knob(name, key, value))
+
     def _get_gif(self, store: Store):
         self._note_flash_header(store)
         snap = store.snapshot
@@ -1060,9 +1219,18 @@ def main():
     bakery = Bakery(data_dir)
     bakery.load()
 
+    # Same posture as the UI: a bad KNOBS row in fx/ is a packaging error
+    # that fails at boot (fx_catalog validates), not a 500 on the first tap.
+    try:
+        fx_catalog = fxsim.fx_catalog()
+    except Exception as exc:
+        raise SystemExit(f"cannot load the effects in {fxsim.FX_DIR}: {exc}")
+
     Handler.bakery = bakery
     Handler.ui_body = ui_body
     Handler.ui_etag = _etag(ui_body)
+    Handler.fx = fx_catalog
+    Handler.previewer = Previewer(fx_catalog)
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     log("[serve] led-visualsgen on http://%s:%d (data %s, ui %d bytes)"
@@ -1071,6 +1239,9 @@ def main():
         log("[serve]   %-3s %-18s %-6s cap %4dKB  /p/%s/"
             % (panel.id, panel.label, panel.geometry, panel.cap // 1024,
                panel.id))
+    for name, info in fx_catalog.items():
+        log("[serve]   fx %-12s %dx%d  %d knobs" % (name, info["size"], info["size"],
+                                                    len(info["knobs"])))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

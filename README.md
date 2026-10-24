@@ -161,6 +161,7 @@ function, not a closure.
 | `boards/matrixportal-m4/code.py` | MatrixPortal **M4** | Tri-mode 64×32 build: loops the `/gifs/` playlist from flash when idle (standalone, no Mac needed; side buttons switch pattern); on wall power holds `led-visualsgen`'s `GET /stream` open and installs a fresh bake the second the server announces it (see [Server mode](#server-mode-k8s)); switches to live RGB565 streaming whenever bridge bytes arrive, and back after 3s of silence. |
 | `boards/matrixportal-s3/boot.py` | MatrixPortal **S3** | Same data channel, but the S3's USB endpoint budget forces `console=False` plus HID/MIDI off — see [the S3 section](#matrixportal-s3--6464-alongside-the-m4). |
 | `boards/matrixportal-s3/code.py` | MatrixPortal **S3** | The 64×64 twin of `boards/matrixportal-m4/code.py`: native `wifi.radio`/`socketpool` instead of ESP32SPI, 8,192-byte frames, five HUB75 address lines, 3MB GIF cap, a fresh board that boots to a picture rather than black, and live frames over **either** USB CDC or its TCP frame port (`src_read` picks the source). |
+| `fx/README.md` | — | **The contract for writing an effect** — what `code.py` calls, dark-by-construction, the allocation rules with numbers, the `KNOBS` schema and its three scopes, the control grammar, the simulate → test → push loop. Read it before generating a new `fx/*.py`; `tests/test_fx.py` enforces the checkable parts on every file. |
 | `fx/gray_scott.py` | MatrixPortal **S3** | First on-board generative effect and the reference for the `/fx` module contract (`SIZE`, `FPS`, `palette()`, `start().frame()`): Gray-Scott reaction-diffusion in ulab, 32×32 scaled ×2 in C, allocation-free hot loop. See [On-board effects](#on-board-generative-effects-fx). |
 | `fx/ripples.py` | MatrixPortal **S3** | Dark water at native 64×64: wave equation over three rotated buffers, raindrop rings and a relocating wave maker, slope-lit so only crests carry light. Its docstring holds the allocation rules every effect must follow (the `x[:] = ndarray` copy and `np.clip` each cost 300 ms at this size). |
 | `fx/aurora.py` | MatrixPortal **S3** | Separable aurora: 1-D curtain and ray rows (cheap sines) broadcast in place against fixed vertical profiles, soft-clamped in place (no `np.clip`); palette carries height as eight colour bands × 32 levels. v1 read as black — two squared floors multiplied; the docstring keeps the numbers. |
@@ -170,10 +171,10 @@ function, not a closure.
 | `boards/matrixportal-s3/settings.toml.example` | MatrixPortal **S3** | Template: WiFi keys, web API password, optional 64×64 server URL, optional `MATRIX_STREAM_PORT`, optional `WIFI_<n>_*` fallback networks (scan once, join the strongest known SSID; per-network server, none = server mode off — the home VIP does not exist elsewhere and the public name is behind Cloudflare Access, which boards cannot answer). |
 | `boards/matrixportal-s3/deploy.sh` | Mac | Flashes the pinned S3 UF2, deploys code/libs to a verified S3 volume over USB, **pushes** `code.py`/`fx/*.py` over WiFi with readback when the board is wall-powered, and restarts it over WiFi (delegating to `s3-console.py reset`, which verifies). Refuses any volume that is not a MatrixPortal S3. |
 | `ledwall/` | Mac + k8s | The Python package: `ledwall.gen` (pattern renderers, `VideoSource`, GIF baking — pure, no board), `ledwall.sink` (USB serial, the S3's TCP port, the OPC server), `ledwall.geometry` (panel profiles, the process-wide frame geometry) and `ledwall.cli` — the `ledwall` command: OPC/TCP server → RGB565 conversion/upscale → frame sink, plus two other frame sources: built-in test animations and `--video` (ffmpeg-decoded file/stream/page URL, see [Playing video](#playing-video)). The sink is USB serial by default or `--tcp HOST[:PORT]` for the S3's fast path. `pyproject.toml` pins the deps (pyserial, numpy, pillow); `uv run ledwall …`; `--video` also needs ffmpeg, and yt-dlp for page URLs. |
-| `ledwall/fxsim.py`, `tests/` | Mac | The effects simulator (ulab→numpy shim, virtual clock; see [Simulating off-board](#simulating-off-board)) and the test suite: `tests/test_fx.py` checks every `fx/*.py` against the module contract, `tests/test_visualsgen.py` runs `server.py` in-process against a fake board holding `/stream` — bakes at each geometry, 422 on the wrong one, `X-Slots` → `/status`, `/ctl` 409/202 and the `CTL` line on the wire, `NEW` on bake, `PING`, the ghost-hold reconnect. `uv run pytest`, ~2 s. |
+| `ledwall/fxsim.py`, `tests/` | Mac | The effects simulator (ulab→numpy shim, virtual clock; see [Simulating off-board](#simulating-off-board)) and the test suite: `tests/test_fx.py` checks every `fx/*.py` against the module contract, `tests/test_visualsgen.py` runs `server.py` in-process against a fake board holding `/stream` — bakes at each geometry, 422 on the wrong one, `X-Slots`/`X-Knobs` → `/status`, `/ctl` and `/knob` 409/202/400 and the `CTL` lines on the wire, previews, `NEW` on bake, `PING`, the ghost-hold reconnect. `uv run pytest`, ~2 s. |
 | `boards/matrixportal-s3/tcp-blast.py` | Mac | Drives the two probes above: `--runs 4` for the throughput sweep, `--semantics` for the socket questions. Diagnostics only; not in the frame path. |
-| `visualsgen/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery for **both** panels: imports `ledwall.gen`, bakes each target at its own geometry on `POST /pattern {targets}`, serves `GET /p/<panel>/current.gif` with a strong ETag and pushes `NEW` over a held `GET /p/<panel>/stream` the moment that panel's bake lands. 0.4.0: `POST /p/<panel>/ctl` relays the S3's control-port grammar down the same stream as `CTL` lines, and `/status` carries the board's reported carousel. See [Server (led-visualsgen)](#server-led-visualsgen). |
-| `visualsgen/ui.html` | k8s (`visuals/led-visualsgen`) | The web UI served at `GET /`: a card per panel with a pixel-scaled live preview, a Both/M4/S3 target selector, the bake form, an upload box and — once the board has reported — a row of buttons for its on-board effects and gifs. One self-contained file with no external asset — the pod's only egress is kube-dns, so anything remote would simply hang. |
+| `visualsgen/server.py` | k8s (`visuals/led-visualsgen`) | HTTP GIF bakery for **both** panels: imports `ledwall.gen`, bakes each target at its own geometry on `POST /pattern {targets}`, serves `GET /p/<panel>/current.gif` with a strong ETag and pushes `NEW` over a held `GET /p/<panel>/stream` the moment that panel's bake lands. 0.4.0: `POST /p/<panel>/ctl` relays the S3's control-port grammar down the same stream as `CTL` lines, and `/status` carries the board's reported carousel. 0.5.0: `GET /fx` (every effect's `KNOBS` schema), `POST /p/<panel>/knob` (validated, relayed as `set`/`unset`), `GET /fx/<name>/preview.gif` (simulator render), `X-Knobs` mirrored into `/status`. See [Server (led-visualsgen)](#server-led-visualsgen). |
+| `visualsgen/ui.html` | k8s (`visuals/led-visualsgen`) | The web UI served at `GET /`: a card per panel with a pixel-scaled live preview, a Both/M4/S3 target selector, the bake form, an upload box and — once the board has reported — a row of buttons for its on-board effects and gifs, each effect with a `tune` button that opens a bottom sheet built from its `KNOBS` schema (one slider per knob, simulator preview above, reset). One self-contained file with no external asset — the pod's only egress is kube-dns, so anything remote would simply hang. |
 | `visualsgen/Dockerfile` | — | `linux/amd64` image for the above. Built from the repo root, not from `visualsgen/` — it copies the `ledwall/` package in as well. |
 | `run-bridge.sh` | Mac | Launcher: pre-flight checks + auto-restart on device unplug. |
 | `scripts/sync-gifs.sh` | Mac | Copies `gifs/*.gif` to the device's `/gifs/` playlist, with a flash-space check. |
@@ -975,6 +976,44 @@ reconnect re-reports with the new `*`. Wall power only, like everything on
 the stream: on USB the board's server mode is off and the UI's row says so
 with the 409. The port stays the right tool with the cable in.
 
+### Knobs: tuning a running effect
+
+Each effect declares what it wants on a slider — `KNOBS = {KEY: (min,
+max, step, scope, help)}` over its module globals, see
+[`fx/README.md`](fx/README.md) — and nothing else knows anything about
+it: the board, the server, the simulator and the UI all read that one
+dict, so a new effect with a `KNOBS` block gets its sliders for free.
+
+```sh
+echo "set aurora PEAK 220"  | nc 198.51.100.195 5002   # ok set aurora PEAK 220
+echo "set ripples RAIN 2.5" | nc 198.51.100.195 5002   # ok … (applies when it runs)
+echo "knobs"                | nc 198.51.100.195 5002   # ok aurora PEAK=220 GAMMA=1.6 …
+echo "unset aurora"         | nc 198.51.100.195 5002   # back to the module's defaults
+```
+
+`scope` says what a change costs the board: `frame` globals are read every
+frame (nothing to do), `palette` ones re-run `palette()` on the live
+Palette, `start` ones rebuild the state. Overrides are sticky until reboot
+(`fx_knobs` in `code.py`; re-applied each time the slot opens) and ride
+the next `/stream` connect as `X-Knobs: aurora.PEAK=220 …`, so the server's
+mirror follows the board, not the last click. Over HTTP (server 0.5.0):
+
+```sh
+curl http://192.0.2.159:8080/fx                       # every effect's schema, in slider order
+curl -X POST http://192.0.2.159:8080/p/s3/knob -d '{"fx":"aurora","knob":"PEAK","value":203}'
+# 202 {"fx":"aurora","knob":"PEAK","value":205,"queued":"set aurora PEAK 205",…}
+curl -X POST http://192.0.2.159:8080/p/s3/knob -d '{"fx":"aurora","reset":true}'
+curl -o a.gif "http://192.0.2.159:8080/fx/aurora/preview.gif?PEAK=255&SPEED=2"
+```
+
+The server clamps, snaps to the step and casts before relaying (the
+board only clamps and casts — step snapping in float32 produced
+`3.000001`), so the `202` reports exactly what the panel runs. The
+preview is the numpy simulator rendering 4 s of the effect with those
+values, panel-sized; the UI's "tune" button beside each effect opens a
+bottom sheet with one slider per knob, the preview above them, and
+"Reset to defaults".
+
 ### Module contract
 
 `fx/gray_scott.py` is the reference. `code.py`'s `open_fx` imports
@@ -1554,8 +1593,11 @@ uv run visualsgen/server.py --port 8080 --data-dir ./data
 | `POST` | `/pattern` | Bake `{targets,test,text,bg,seconds,fps,colors}`. **`targets` is required** — `"both"`, an id, an alias, or a list. There is deliberately no default display: a bake with no target is a `400`, which is what stops one landing on the wrong panel. |
 | `POST` | `/p/<panel>/pattern` | The same bake for exactly one panel, target from the path. A `targets` field here is a `400` naming the conflict. |
 | `PUT` | `/p/<panel>/current.gif` | Upload a ready-made GIF for that panel. Single-panel by construction: one file cannot be 64×32 and 64×64. |
-| `GET` | `/p/<panel>/stream` | That panel's push channel. Held open; body is one line per event: `PING` every 25 s, `NEW <etag>` when *that panel's* published loop changes (then close — fetch its `current.gif` and reconnect), `CTL <words>` for each command queued by `POST /p/<panel>/ctl` (0.4.0), `BYE` at the 10-minute cap. `If-None-Match` makes an already-stale client get its `NEW` immediately, so a reconnect after a missed bake degenerates to one poll. The S3 sends `X-Slots` on connect — its carousel as `*kind:index:name` words — which is where `/status`'s `slots` comes from. `curl -sN $S/p/s3/stream` watches it live. |
+| `GET` | `/p/<panel>/stream` | That panel's push channel. Held open; body is one line per event: `PING` every 25 s, `NEW <etag>` when *that panel's* published loop changes (then close — fetch its `current.gif` and reconnect), `CTL <words>` for each command queued by `POST /p/<panel>/ctl` (0.4.0), `BYE` at the 10-minute cap. `If-None-Match` makes an already-stale client get its `NEW` immediately, so a reconnect after a missed bake degenerates to one poll. The S3 sends `X-Slots` and (0.5.0) `X-Knobs: aurora.PEAK=220 …` on connect — its carousel as `*kind:index:name` words — which is where `/status`'s `slots` comes from. `curl -sN $S/p/s3/stream` watches it live. |
 | `POST` | `/p/<panel>/ctl` | `{"cmd": "fx aurora"}` — relay one control-port command (the board's `:5002` grammar: `list|status|next|prev|slot N|fx NAME|gif NAME|black|server`) to that panel as a `CTL` line. `202` once queued on a live stream; `409` when no stream is held (board off, on USB — server mode is off there — or mid-reconnect), because a line queued for later would fire at an arbitrary moment. The board resolves names itself, so an unknown effect fails on its console, not here; it then drops the stream and reconnects with a fresh `X-Slots`, which moves the UI's highlight. A peer-close watcher thread per held stream keeps `streams` honest within milliseconds — without it a device reconnect would race its own ghost hold for the queue. |
+| `POST` | `/p/<panel>/knob` | `{"fx":"aurora","knob":"PEAK","value":203}` or `{"fx":"aurora","reset":true}` (0.5.0). Validates against the effect's `KNOBS` (unknown fx/knob/non-number → `400`), clamps + snaps to the step + casts, relays `set FX KEY VALUE` / `unset FX` as a `CTL` line (`409` as `/ctl` when no stream is held), and updates `status.knobs` optimistically — the board applies without reconnecting. `202` carries the coerced value. See [Knobs](#knobs-tuning-a-running-effect). |
+| `GET` | `/fx` | `{"fx":{"aurora":{"size","fps","doc","knobs":{KEY:{type,default,min,max,step,scope,help}}}}}` — every `fx/*.py`'s declaration, knobs in slider order. Loaded at boot; an invalid `KNOBS` row refuses to start. |
+| `GET` | `/fx/<name>/preview.gif?KEY=VALUE…` | 48 frames at 12 fps of the effect rendered by `ledwall.fxsim` with those knob values (omitted = defaults), 64×64. ~150 ms uncached, small LRU keyed by the query; unknown knob `400`, unknown effect `404`. |
 | `GET` | `/p/<panel>/current.gif` | The data plane: what that board fetches when its stream says `NEW`. Strong `ETag`, `304` on `If-None-Match`, `404` before that panel's first bake. |
 | `GET` | `/status` | `{"panels":{"m4":{…},"s3":{…}}}`. Each entry carries `etag, bytes, seconds, updated_at, source, width, height, geometry, cap_bytes, device, slots, slots_at, streams`; `source` is `pattern`, `upload`, or `unknown` after a restart with no sidecar; `device` is `{flash_free, last_seen}` from that board's `X-Flash-Free` header, or `null` if it has never checked in; `slots` is `[{kind, index, name, current}]` from its last `X-Slots` (null for the M4, which does not send one); `streams` is the number of `/stream` holds right now. |
 | `GET` | `/p/<panel>/status` | Just that panel's entry. |

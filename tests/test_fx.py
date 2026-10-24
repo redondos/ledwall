@@ -71,3 +71,92 @@ def test_seeded_runs_are_reproducible():
     for name in FX:
         x, y = run(name), run(name)
         assert all(np.array_equal(p, q) for p, q in zip(x, y)), name
+
+
+# ---- knobs (fx/README.md "Knobs") -------------------------------------------
+
+def _valid_frames(s, n=8):
+    for _ in range(n):
+        idx = np.asarray(s.frame())
+        assert idx.shape == (s.size, s.size) and idx.dtype == np.uint8
+
+
+def test_knobs_schema_is_well_formed(sim):
+    # knob_schema raises on a bad row; this pins the declared shape too.
+    schema = fxsim.knob_schema(sim.mod)
+    assert set(schema) == set(getattr(sim.mod, "KNOBS", {}))
+    for key, k in schema.items():
+        assert k["type"] in ("int", "float") and k["scope"] in fxsim.SCOPES
+        assert k["min"] <= k["default"] <= k["max"] and k["step"] > 0
+        assert k["help"], key
+        if k["type"] == "int":
+            assert all(float(k[f]).is_integer() for f in ("min", "max", "step")), key
+
+
+@pytest.mark.parametrize("name", FX)
+def test_every_knob_renders_at_both_ends(name):
+    """The whole slider range must keep producing frames: a palette that
+    divides by zero at min, or a gain that pushes indices past 255 (the
+    uint8 conversion range-checks on the board), fails here, not on the
+    panel."""
+    schema = fxsim.knob_schema(fxsim.load(name))
+    for key, k in schema.items():
+        for end in ("min", "max"):
+            s = fxsim.Sim(name, seed=1, knobs={key: k[end]})
+            _valid_frames(s, 12)
+            assert getattr(s.mod, key) == k[end]
+
+
+@pytest.mark.parametrize("name", FX)
+def test_set_applies_live_per_scope(name):
+    s = fxsim.Sim(name, seed=1)
+    for _ in range(30):
+        s.frame()
+    for key, k in s.knobs.items():
+        before_pal = s.pal.rgb.copy()
+        before_state = s.state
+        s.set(key, k["max"] if k["default"] != k["max"] else k["min"])
+        _valid_frames(s, 4)
+        if k["scope"] == "palette":
+            assert not np.array_equal(before_pal, s.pal.rgb), key
+            assert s.state is before_state
+        elif k["scope"] == "start":
+            assert s.state is not before_state
+        else:
+            assert s.state is before_state
+            assert np.array_equal(before_pal, s.pal.rgb)
+        s.set(key, k["default"])
+
+
+@pytest.mark.parametrize("name", FX)
+def test_frame_scope_knobs_are_read_each_frame(name):
+    """A knob declared `frame` but copied into self in __init__ would
+    silently ignore `set`: with everything else equal, moving it must
+    change what the next frames look like."""
+    schema = fxsim.knob_schema(fxsim.load(name))
+    for key, k in schema.items():
+        if k["scope"] != "frame":
+            continue
+        far = k["max"] if abs(k["max"] - k["default"]) >= abs(k["default"] - k["min"]) \
+            else k["min"]
+        a, b = fxsim.Sim(name, seed=3), fxsim.Sim(name, seed=3)
+        for _ in range(20):
+            a.frame(); b.frame()
+        b.set(key, far)
+        diff = any(not np.array_equal(np.asarray(a.frame()), np.asarray(b.frame()))
+                   for _ in range(60))
+        assert diff, f"{name}.{key} is declared frame-scope but set() changed nothing"
+
+
+def test_knob_coerce_clamps_snaps_and_types():
+    spec = {"type": "int", "min": 40, "max": 255, "step": 5}
+    assert fxsim.knob_coerce(spec, "203") == 205
+    assert fxsim.knob_coerce(spec, 9999) == 255
+    assert fxsim.knob_coerce(spec, -1) == 40
+    f = {"type": "float", "min": 0.95, "max": 0.998, "step": 0.001}
+    assert fxsim.knob_coerce(f, "0.9876") == pytest.approx(0.988)
+    assert fxsim.knob_coerce(f, 2) == 0.998
+    with pytest.raises(ValueError):
+        fxsim.knob_coerce(f, "nan")
+    with pytest.raises(ValueError):
+        fxsim.knob_coerce(f, "abc")

@@ -87,6 +87,68 @@ def load(name: str, fx_dir: Path = FX_DIR):
     return importlib.import_module(name)
 
 
+SCOPES = ("frame", "palette", "start")
+
+
+def knob_schema(mod) -> dict:
+    """`KNOBS` as the UI and the server see it: KEY -> {type, default, min,
+    max, step, scope, help}, in declaration order. Validates the dict the
+    way fx/README.md specifies; raises ValueError naming the offending row,
+    so a bad declaration fails in tests, not on the panel."""
+    out = {}
+    for key, row in getattr(mod, "KNOBS", {}).items():
+        try:
+            lo, hi, step, scope, help_ = row
+        except (TypeError, ValueError):
+            raise ValueError("%s.KNOBS[%r]: want (min, max, step, scope, help)"
+                             % (mod.__name__, key))
+        if not hasattr(mod, key):
+            raise ValueError("%s.KNOBS[%r]: no such global" % (mod.__name__, key))
+        default = getattr(mod, key)
+        if type(default) is int:
+            typ = "int"
+        elif type(default) is float:
+            typ = "float"
+        else:
+            raise ValueError("%s.%s is %s; knobs are int or float"
+                             % (mod.__name__, key, type(default).__name__))
+        if scope not in SCOPES:
+            raise ValueError("%s.KNOBS[%r]: scope %r not in %s"
+                             % (mod.__name__, key, scope, SCOPES))
+        if not (lo <= default <= hi) or step <= 0:
+            raise ValueError("%s.KNOBS[%r]: need min <= default <= max, step > 0"
+                             % (mod.__name__, key))
+        out[key] = {"type": typ, "default": default, "min": lo, "max": hi,
+                    "step": step, "scope": scope, "help": str(help_)}
+    return out
+
+
+def knob_coerce(spec: dict, value) -> int | float:
+    """Clamp into [min, max], snap to the step grid, cast to the knob's type.
+    The board (knob_coerce in code.py) clamps and casts the same way but
+    does not snap — float32 drift — so values reach it already on-grid."""
+    v = float(value)
+    if v != v:  # NaN
+        raise ValueError("not a number")
+    lo, hi, step = spec["min"], spec["max"], spec["step"]
+    v = min(hi, max(lo, v))
+    v = lo + round((v - lo) / step) * step
+    v = min(hi, max(lo, v))
+    if spec["type"] == "int":
+        return int(round(v))
+    return round(v, 6)
+
+
+def fx_catalog(fx_dir: Path = FX_DIR) -> dict:
+    """Every effect's static description for `GET /fx`."""
+    cat = {}
+    for name in fx_names(fx_dir):
+        mod = load(name, fx_dir)
+        doc = (mod.__doc__ or "").strip().splitlines()
+        cat[name] = {"size": int(mod.SIZE), "fps": int(mod.FPS),
+                     "doc": doc[0] if doc else "", "knobs": knob_schema(mod)}
+    return cat
+
 class Clock:
     """Replaces an effect's `time` module: monotonic() advances by 1/fps per
     frame instead of following the wall clock, so a simulation that renders
@@ -117,7 +179,7 @@ class Sim:
     far the virtual clock advances per frame."""
 
     def __init__(self, name: str, fx_dir: Path = FX_DIR, seed: int | None = None,
-                 default_fps: float = 12.0):
+                 default_fps: float = 12.0, knobs: dict | None = None):
         if seed is not None:
             import random
             random.seed(seed)
@@ -132,10 +194,27 @@ class Sim:
         self.clock = Clock(self.mod.FPS or default_fps)
         if hasattr(self.mod, "time"):
             self.mod.time = self.clock
+        self.knobs = knob_schema(self.mod)
+        # Knobs land before palette()/start() so start-scope values are
+        # built in, like the board re-applying its sticky overrides on open.
+        for key, value in (knobs or {}).items():
+            setattr(self.mod, key, knob_coerce(self.knobs[key], value))
         self.pal = Palette(256)
         self.mod.palette(self.pal)
         self.state = self.mod.start(self.size)
         self.frames = 0
+
+    def set(self, key: str, value) -> int | float:
+        """Change a knob on the running effect, doing what the board does
+        for its scope. Returns the coerced value."""
+        spec = self.knobs[key]
+        v = knob_coerce(spec, value)
+        setattr(self.mod, key, v)
+        if spec["scope"] == "palette":
+            self.mod.palette(self.pal)
+        elif spec["scope"] == "start":
+            self.state = self.mod.start(self.size)
+        return v
 
     def frame(self):
         idx = self.state.frame()
@@ -193,16 +272,33 @@ def main(argv=None) -> int:
                     help="frames to run before measuring")
     ap.add_argument("--gif", help="also write the measured frames as a GIF")
     ap.add_argument("--seed", type=int)
+    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                    help="knob override (repeatable); only with one fx")
+    ap.add_argument("--knobs", action="store_true",
+                    help="print each effect's KNOBS schema and exit")
     args = ap.parse_args(argv)
     names = [args.fx] if args.fx else fx_names()
+    if args.knobs:
+        for name, info in fx_catalog().items():
+            if name in names:
+                print("%s  %dx%d fps %s  %s" % (name, info["size"], info["size"],
+                                                info["fps"] or "max", info["doc"]))
+                for key, k in info["knobs"].items():
+                    print("  %-14s %-5s %8s  [%s..%s step %s]  %-7s %s"
+                          % (key, k["type"], k["default"], k["min"], k["max"],
+                             k["step"], k["scope"], k["help"]))
+        return 0
+    if args.set and len(names) != 1:
+        ap.error("--set needs an fx name")
+    knobs = dict(s.split("=", 1) for s in args.set)
     for name in names:
-        sim = Sim(name, seed=args.seed)
+        sim = Sim(name, seed=args.seed, knobs=knobs)
         for _ in range(args.warmup):
             sim.frame()
         if args.gif:
             write_gif(sim, args.gif, args.frames, fps=sim.mod.FPS or 20)
             print("wrote", args.gif)
-            sim = Sim(name, seed=args.seed)
+            sim = Sim(name, seed=args.seed, knobs=knobs)
         s = sim.stats(args.frames)
         print("%-12s %dx%d  lum mean %5.1f  min %5.1f  max %5.1f  peak %3d  "
               "moving %3.0f%%  sim %5.0f fps"

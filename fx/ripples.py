@@ -32,7 +32,8 @@ SIZE = 64
 FPS = 0  # flat out; code.py still yields a sliver per frame
 
 DAMP = 0.988  # energy kept per step: rings fade before they muddle the tank
-DROP_EVERY = (8, 36)  # frames between raindrops
+DROP_EVERY = (8, 36)  # frames between raindrops, before RAIN scales it
+RAIN = 1.0  # drop rate multiplier
 DROP_AMP = (0.5, 1.1)
 DROP_R = 2  # 5x5 impulse: the ring starts as a circle, not a dot
 SPLASH_CHANCE = 0.10  # heavier drop with satellites
@@ -42,6 +43,16 @@ WAVE_MOVE_S = 18.0  # wave maker relocates this often
 SLOPE_GAIN = 1.2  # slope scale before the soft clamp; higher = harder edges
 CALM = 128
 DEAD = 14  # |index - CALM| below this renders black
+
+KNOBS = {  # fx/README.md: KEY -> (min, max, step, scope, help)
+    "RAIN": (0.0, 4.0, 0.1, "frame", "raindrops per unit time; 0 = wave maker only"),
+    "SPLASH_CHANCE": (0.0, 0.6, 0.05, "frame", "share of drops that splash"),
+    "DAMP": (0.950, 0.998, 0.001, "frame", "energy kept per step; higher = longer rings"),
+    "WAVE_AMP": (0.0, 0.15, 0.01, "frame", "wave maker strength; 0 = rain only"),
+    "WAVE_PERIOD_F": (8, 60, 1, "frame", "frames per wave cycle; ring spacing"),
+    "SLOPE_GAIN": (0.4, 3.0, 0.1, "frame", "contrast of the crests"),
+    "DEAD": (0, 40, 1, "palette", "band around calm that renders black"),
+}
 
 
 def palette(pal):
@@ -58,7 +69,7 @@ def palette(pal):
     )
     for (i0, c0), (i1, c1) in zip(anchors, anchors[1:]):
         for i in range(i0, i1 + 1):
-            t = (i - i0) / (i1 - i0)
+            t = (i - i0) / (i1 - i0) if i1 > i0 else 0.0  # DEAD = 0: both anchors at CALM
             r = int(c0[0] + (c1[0] - c0[0]) * t)
             g = int(c0[1] + (c1[1] - c0[1]) * t)
             b = int(c0[2] + (c1[2] - c0[2]) * t)
@@ -100,7 +111,10 @@ class Ripples:
         self.until_drop -= 1
         if self.until_drop > 0:
             return
-        self.until_drop = random.randrange(*DROP_EVERY)
+        if RAIN <= 0.0:
+            self.until_drop = DROP_EVERY[1]  # look again later; no drop
+            return
+        self.until_drop = max(1, int(random.randrange(*DROP_EVERY) / RAIN))
         n = self.n
         x = random.randrange(3, n - 3)
         y = random.randrange(3, n - 3)

@@ -11,10 +11,10 @@ the shimmer. All the trigonometry runs on 64-element rows (256-byte
 allocations, harmless); the full 64x64 work is eight in-place broadcasts.
 
 Colour needs height as well as intensity, and one palette index carries
-both: index = 64 * band(y) + level, four vertical bands of 64 levels each.
-Bottom band leans yellow-green, then green, teal, and a faint violet top.
-Levels follow a gamma curve (GAMMA), so the floor is black and the mean
-stays low.
+both: index = LEVELS * band(y) + level, BANDS vertical bands of LEVELS
+levels each (8 x 32 = 256). Bottom band leans yellow-green, then green,
+teal, and a faint violet top. Levels follow a gamma curve (GAMMA), so the
+floor is black and the mean stays low.
 
 History: v1 squared the curtain row *and* squared the palette levels; the
 two floors multiplied and the panel read as black (simulated: mean 0.4/255,
@@ -38,6 +38,16 @@ PEAK = 180  # brightest channel value anywhere; these LEDs are bright
 GAMMA = 1.6  # palette level curve; 1 = linear, 2 = very dark floor
 CURTAIN_POW = 1.5  # sparsity of the curtain row; higher = narrower curtains
 CLAMP_GAIN = 5.0  # soft clamp slope: level = max * g*I / sqrt(1 + (g*I)^2)
+SPEED = 1.0  # time multiplier for the drift, breathing and shimmer
+
+KNOBS = {  # fx/README.md: KEY -> (min, max, step, scope, help)
+    "PEAK": (40, 255, 5, "palette", "brightest channel value"),
+    "GAMMA": (1.0, 2.5, 0.1, "palette", "level curve; higher = darker floor"),
+    "CURTAIN_POW": (0.5, 4.0, 0.1, "frame", "higher = fewer, narrower curtains"),
+    "CLAMP_GAIN": (1.0, 12.0, 0.5, "frame", "how hard the curtains saturate"),
+    "SPEED": (0.1, 4.0, 0.1, "frame", "drift and shimmer rate"),
+}
+
 STOPS = (  # (height 0..1, r, g, b weights, gain) interpolated per band
     (0.00, 0.40, 1.00, 0.20, 1.00),
     (0.35, 0.10, 1.00, 0.45, 0.90),
@@ -111,7 +121,7 @@ class Aurora:
         return c, r
 
     def frame(self):
-        t = time.monotonic() - self.t0
+        t = (time.monotonic() - self.t0) * SPEED
         c, r = self.rows(t)
         I, T = self.I, self.T
         I *= 0.0

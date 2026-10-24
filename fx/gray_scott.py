@@ -38,6 +38,17 @@ DV = 0.08
 V_SCALE = 300.0  # ridges sit around 0.3-0.8; the clip in frame() takes overshoot
 DEAD_V = 0.02  # max(V) below this = the reaction died out; reseed
 CHECK_EVERY = 100  # frames between death checks (np.max is a full pass)
+PEAK = 255  # brightest channel value in the palette
+
+KNOBS = {  # fx/README.md: KEY -> (min, max, step, scope, help)
+    "F": (0.025, 0.050, 0.001, "frame", "feed rate; low = sparse spots, high = worms"),
+    "K": (0.055, 0.067, 0.001, "frame", "kill rate; pairs with F on Pearson's map"),
+    "DU": (0.10, 0.24, 0.01, "frame", "U diffusion; with DV sets ridge width"),
+    "DV": (0.04, 0.12, 0.01, "frame", "V diffusion; keep below DU"),
+    "STEPS": (1, 4, 1, "frame", "simulation steps per frame; pace vs fps"),
+    "V_SCALE": (100.0, 600.0, 10.0, "frame", "V to palette index gain; brightness of ridges"),
+    "PEAK": (60, 255, 5, "palette", "brightest channel value"),
+}
 
 
 def palette(pal):
@@ -53,7 +64,7 @@ def palette(pal):
         g = 0.5 + 0.5 * math.cos(6.2832 * (t + 0.33))
         b = 0.5 + 0.5 * math.cos(6.2832 * (0.5 * t + 0.67))
         k = t * t if t < 0.5 else t  # square the low end: floor near black
-        pal[i] = (int(r * k * 255) << 16) | (int(g * k * 255) << 8) | int(b * k * 255)
+        pal[i] = (int(r * k * PEAK) << 16) | (int(g * k * PEAK) << 8) | int(b * k * PEAK)
 
 
 class GrayScott:

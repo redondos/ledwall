@@ -40,6 +40,7 @@ RUN apt-get update \
 # ui.html beside itself (missing file = it refuses to start, so a botched COPY
 # cannot become a 500 on the first browser hit).
 COPY ledwall /app/ledwall
+COPY fx /app/fx
 COPY visualsgen/server.py /app/visualsgen/server.py
 COPY visualsgen/ui.html /app/visualsgen/ui.html
 

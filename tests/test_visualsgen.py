@@ -44,6 +44,8 @@ def server(tmp_path_factory):
     srv.Handler.bakery = bakery
     srv.Handler.ui_body = srv.UI_FILE.read_bytes()
     srv.Handler.ui_etag = srv._etag(srv.Handler.ui_body)
+    srv.Handler.fx = srv.fxsim.fx_catalog()
+    srv.Handler.previewer = srv.Previewer(srv.Handler.fx)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
     httpd.daemon_threads = True
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -80,10 +82,12 @@ def jcall(server, method, path, body=None, headers=None):
 class FakeBoard:
     """Holds /p/<panel>/stream like the S3 firmware and reads line events."""
 
-    def __init__(self, server, panel="s3", etag=None, slots=SLOTS):
+    def __init__(self, server, panel="s3", etag=None, slots=SLOTS, knobs=None):
         self.sock = socket.create_connection(("127.0.0.1", server.port), timeout=10)
         req = (f"GET /p/{panel}/stream HTTP/1.1\r\nHost: x\r\n"
                f"X-Flash-Free: 2000000\r\nX-Slots: {slots}\r\n")
+        if knobs is not None:  # the S3 sends it always, empty after a reboot
+            req += f"X-Knobs: {knobs}\r\n"
         if etag:
             req += f"If-None-Match: {etag}\r\n"
         self.sock.sendall((req + "\r\n").encode())
@@ -270,3 +274,99 @@ def test_second_hold_gets_the_command_after_first_closes(server):
         assert second.line() == "CTL slot 2"
     finally:
         second.close()
+
+
+# ---- knobs: /fx, previews, /knob relay and the X-Knobs mirror ---------------
+
+def test_fx_catalog(server):
+    status, _, body = jcall(server, "GET", "/fx")
+    assert status == 200
+    aurora = body["fx"]["aurora"]
+    assert aurora["size"] == 64 and aurora["doc"].startswith("Aurora")
+    peak = aurora["knobs"]["PEAK"]
+    assert peak == {"type": "int", "default": 180, "min": 40, "max": 255,
+                    "step": 5, "scope": "palette", "help": "brightest channel value"}
+    # declaration order survives JSON: the UI lays sliders out in it
+    assert list(aurora["knobs"])[:2] == ["PEAK", "GAMMA"]
+
+
+def test_fx_preview_is_a_panel_sized_gif(server):
+    status, hdrs, gif = call(server, "GET", "/fx/ripples/preview.gif?RAIN=4&DEAD=0")
+    assert status == 200 and hdrs["Content-Type"] == "image/gif"
+    im = Image.open(io.BytesIO(gif))
+    assert im.size == (64, 64) and im.n_frames == server.mod.PREVIEW_FRAMES
+    assert jcall(server, "GET", "/fx/ripples/preview.gif?NOPE=1")[0] == 400
+    assert jcall(server, "GET", "/fx/nothing/preview.gif")[0] == 404
+
+
+def test_knob_without_a_stream_is_409(server):
+    status, _, body = jcall(server, "POST", "/p/s3/knob",
+                            {"fx": "aurora", "knob": "PEAK", "value": 200})
+    assert status == 409, body
+
+
+def test_knob_relay_mirror_and_reset(server):
+    etag = current_etag(server)
+    board = FakeBoard(server, etag=etag, knobs="aurora.PEAK=200 ripples.DAMP=0.99")
+    st = lambda: jcall(server, "GET", "/p/s3/status")[2]  # noqa: E731
+    try:
+        assert wait_for(lambda: st()["streams"] == 1)
+        # the board's report seeds the mirror, typed
+        assert st()["knobs"] == {"aurora": {"PEAK": 200}, "ripples": {"DAMP": 0.99}}
+
+        # value is coerced here (203 -> step 5 -> 205) and the wire carries it
+        status, _, body = jcall(server, "POST", "/p/s3/knob",
+                                {"fx": "aurora", "knob": "PEAK", "value": 203})
+        assert status == 202, body
+        assert body["value"] == 205 and body["queued"] == "set aurora PEAK 205"
+        assert board.line() == "CTL set aurora PEAK 205"
+        assert st()["knobs"]["aurora"]["PEAK"] == 205
+
+        status, _, body = jcall(server, "POST", "/p/s3/knob",
+                                {"fx": "gray_scott", "knob": "F", "value": "0.0404"})
+        assert status == 202 and body["value"] == pytest.approx(0.04)
+        assert board.line() == "CTL set gray_scott F 0.04"
+
+        # 400s name the fault and relay nothing
+        for bad in ({"fx": "nope", "knob": "PEAK", "value": 1},
+                    {"fx": "aurora", "knob": "NOPE", "value": 1},
+                    {"fx": "aurora", "knob": "PEAK", "value": "high"},
+                    {"fx": "aurora", "knob": "PEAK", "value": True},
+                    {"fx": "aurora"}):
+            status, _, body = jcall(server, "POST", "/p/s3/knob", bad)
+            assert status == 400, (bad, body)
+        assert st()["knobs"]["aurora"] == {"PEAK": 205}
+
+        status, _, body = jcall(server, "POST", "/p/s3/knob",
+                                {"fx": "aurora", "reset": True})
+        assert status == 202 and body["queued"] == "unset aurora"
+        assert board.line() == "CTL unset aurora"
+        assert "aurora" not in st()["knobs"] and st()["knobs"]["gray_scott"] == {"F": 0.04}
+    finally:
+        board.close()
+    assert wait_for(lambda: st()["streams"] == 0)
+
+    # a rebooted board connects with an empty X-Knobs: the mirror follows it
+    board = FakeBoard(server, etag=etag, knobs="")
+    try:
+        assert wait_for(lambda: st()["streams"] == 1)
+        assert st()["knobs"] == {}
+    finally:
+        board.close()
+    assert wait_for(lambda: st()["streams"] == 0)
+
+
+def test_board_without_x_knobs_leaves_the_mirror_alone(server):
+    """Older firmware (the M4) sends no X-Knobs; absence is not 'none'."""
+    etag = current_etag(server)
+    board = FakeBoard(server, etag=etag, knobs="ripples.RAIN=2")
+    st = lambda: jcall(server, "GET", "/p/s3/status")[2]  # noqa: E731
+    assert wait_for(lambda: st()["streams"] == 1)
+    board.close()
+    assert wait_for(lambda: st()["streams"] == 0)
+    board = FakeBoard(server, etag=etag)
+    try:
+        assert wait_for(lambda: st()["streams"] == 1)
+        assert st()["knobs"] == {"ripples": {"RAIN": 2}}
+    finally:
+        board.close()
