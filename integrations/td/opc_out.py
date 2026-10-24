@@ -3,7 +3,7 @@
     TD (any TOP) --OPC/TCP 127.0.0.1:7890--> bridge.py --USB CDC--> MatrixPortal
 
 Load this into a Text DAT named `opc_out` inside your TD project -- either
-paste it, or point the DAT's `file` par at this file (`../td/opc_out.py`,
+paste it, or point the DAT's `file` par at this file (`../integrations/td/opc_out.py`,
 resolved from `project.folder`) with `loadonstart` on, which keeps the patch
 and the repo copy identical. Then add an Execute DAT with `onFrameEnd`
 enabled containing:

@@ -19,7 +19,7 @@
 #   - _available() survives in the frozen esp32spi, same 1.36 ms/call.
 #   - the settimeout(0) recv_into hang is FIXED upstream: returns 0 in
 #     2 ms. code.py's avail-gate is defensive now, not load-bearing.
-# If a fresh bundle changes any of these answers, device/code.py's
+# If a fresh bundle changes any of these answers, boards/matrixportal-m4/code.py's
 # stream_connect/stream_service comments say which assumption to revisit.
 
 import os

@@ -9,7 +9,7 @@
 # ///
 """Wire-format probe: opc_out.pack() -> bridge.py's real opc_reader.
 
-Answers the questions `td/opc_out.py` is built on, against the actual bridge
+Answers the questions `integrations/td/opc_out.py` is built on, against the actual bridge
 code rather than by reading it:
 
 - does the vertical flip put the TOP's top-left at frame index 0?
@@ -20,7 +20,7 @@ code rather than by reading it:
 No hardware and no TouchDesigner needed: a FakeTop stands in for the TOP with
 a float32 RGBA bottom-up texture, exactly what `numpyArray` returns.
 
-    ./td/probe_opc.py
+    integrations/td/probe_opc.py
 """
 import contextlib
 import io
@@ -33,7 +33,7 @@ from pathlib import Path
 
 import numpy as np
 
-REPO = str(Path(__file__).resolve().parent.parent)
+REPO = str(Path(__file__).resolve().parent.parent.parent)
 
 
 def load(name, path):
@@ -45,7 +45,7 @@ def load(name, path):
 
 
 bridge = load("bridge", f"{REPO}/bridge/bridge.py")
-opc_out = load("opc_out", f"{REPO}/td/opc_out.py")
+opc_out = load("opc_out", f"{REPO}/integrations/td/opc_out.py")
 
 PORT = 7899
 bridge.configure_panel("64x32")

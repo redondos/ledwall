@@ -4,8 +4,8 @@
 #   ./examples/touchdesigner-s3.sh                  # the S3 at its usual address
 #   S3_HOST=198.51.100.42 ./examples/touchdesigner-s3.sh
 #
-# TD side (already wired in touchdesigner/Example.toe): /project1/opc_out is a
-# Text DAT synced to ../td/opc_out.py with SOURCE='banana64/matrix_out', and
+# TD side (already wired in integrations/touchdesigner/Example.toe): /project1/opc_out is a
+# Text DAT synced to ../integrations/td/opc_out.py with SOURCE='banana64/matrix_out', and
 # /project1/panel_send is an Execute DAT whose onFrameEnd calls send(frame).
 # Nothing here starts TD - open the project and the frames follow.
 #

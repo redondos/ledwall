@@ -52,7 +52,7 @@ from serial.tools import list_ports
 
 MAGIC = b"\xa5\x5a\xc3\x3c"
 PANELS = {"64x32": (64, 32), "64x64": (64, 64)}
-# The MatrixPortal S3's TCP frame port (device-s3/code.py's MATRIX_STREAM_PORT
+# The MatrixPortal S3's TCP frame port (boards/matrixportal-s3/code.py's MATRIX_STREAM_PORT
 # default). USB CDC on that board caps at 57 KB/s; this path measured
 # 517 KB/s device-side, so it is the only way to drive 64x64 at full rate.
 STREAM_PORT = 5001
@@ -1112,7 +1112,7 @@ class TcpSink:
     """The S3's frame port. The board listens; we connect.
 
     Reconnects on purpose. The device hands the panel back to its gif
-    carousel after 3 s of silence (IDLE_S in device-s3/code.py) and closes
+    carousel after 3 s of silence (IDLE_S in boards/matrixportal-s3/code.py) and closes
     the client, so any gap in the source costs a reconnect rather than a dead
     bridge - a paused Chromatik must not need the bridge restarted. Frames
     that arrive while the link is down are dropped, which is the same

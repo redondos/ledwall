@@ -1,10 +1,10 @@
 #!/bin/sh
 # Flash, deploy, push or restart the MatrixPortal S3 without touching the M4 volume.
 #
-#   ./deploy-s3.sh firmware            # UF2 -> MATRXS3BOOT
-#   ./deploy-s3.sh deploy              # code/boot/lib -> mounted CIRCUITPY (USB)
-#   ./deploy-s3.sh push [FILE...]      # code.py + fx/*.py -> the board over WiFi
-#   ./deploy-s3.sh restart             # reboot the board over WiFi (no RESET press)
+#   boards/matrixportal-s3/deploy.sh firmware            # UF2 -> MATRXS3BOOT
+#   boards/matrixportal-s3/deploy.sh deploy              # code/boot/lib -> mounted CIRCUITPY (USB)
+#   boards/matrixportal-s3/deploy.sh push [FILE...]      # code.py + fx/*.py -> the board over WiFi
+#   boards/matrixportal-s3/deploy.sh restart             # reboot the board over WiFi (no RESET press)
 #
 # restart exists because this board has no console CDC port to hold a REPL
 # (see README: the S3 USB endpoint budget), so microcontroller.reset() is not
@@ -19,14 +19,14 @@
 #   export S3_HOST=198.51.100.195 S3_WEB_PASSWORD=...
 set -eu
 
-cd "$(dirname "$0")"
-ROOT=$(pwd)
+cd "$(dirname "$0")/../.."
+ROOT=$(pwd)  # repo root: boards/matrixportal-s3/, fx/, firmware/ hang off it
 MODE=${1:-deploy}
 
 case "$MODE" in
   firmware)
     BOOT=${MATRIXS3BOOT:-/Volumes/MATRXS3BOOT}
-    UF2="$ROOT/../firmware/adafruit-circuitpython-adafruit_matrixportal_s3-en_US-10.3.0.uf2"
+    UF2="$ROOT/firmware/adafruit-circuitpython-adafruit_matrixportal_s3-en_US-10.3.0.uf2"
     [ -d "$BOOT" ] || {
       echo "error: $BOOT is not mounted; double-press RESET while the status LED is purple" >&2
       exit 1
@@ -61,16 +61,25 @@ case "$MODE" in
         ;;
     esac
 
-    BUNDLE="$ROOT/../bundles/adafruit-circuitpython-bundle-10.x-mpy-20260825/lib"
-    mkdir -p "$DEST/lib"
-    cp "$ROOT/device-s3/boot.py" "$DEST/boot.py"
-    cp "$ROOT/device-s3/code.py" "$DEST/code.py"
+    # The CircuitPython library bundle is not in this repo (188 MB). Point
+    # CP_BUNDLE_LIB at the lib/ of the pinned release, or keep the old
+    # checkout's copy where it was.
+    BUNDLE=${CP_BUNDLE_LIB:-$HOME/src/projects/visuals/adafruit-led-screen/bundles/adafruit-circuitpython-bundle-10.x-mpy-20260825/lib}
+    [ -d "$BUNDLE" ] || {
+      echo "error: no bundle lib at $BUNDLE; set CP_BUNDLE_LIB to adafruit-circuitpython-bundle-10.x-mpy-20260825/lib" >&2
+      exit 1
+    }
+    mkdir -p "$DEST/lib" "$DEST/fx"
+    cp "$ROOT/boards/matrixportal-s3/boot.py" "$DEST/boot.py"
+    cp "$ROOT/boards/matrixportal-s3/code.py" "$DEST/code.py"
+    cp "$ROOT"/fx/*.py "$DEST/fx/"
     cp "$BUNDLE/adafruit_connection_manager.mpy" "$DEST/lib/"
     cp "$BUNDLE/adafruit_requests.mpy" "$DEST/lib/"
+    rm -f "$DEST"/._* "$DEST"/fx/._*
     sync
-    echo "[s3] code, boot configuration, and native-Wi-Fi libraries deployed"
-    echo "[s3] copy device-s3/settings.toml.example to $DEST/settings.toml and fill credentials"
-    echo "[s3] install the board-matched 64x64 loops with: CIRCUITPY=$DEST ./sync-gifs.sh"
+    echo "[s3] code, boot configuration, fx effects and native-Wi-Fi libraries deployed"
+    echo "[s3] copy boards/matrixportal-s3/settings.toml.example to $DEST/settings.toml and fill credentials"
+    echo "[s3] install the board-matched 64x64 loops with: CIRCUITPY=$DEST scripts/sync-gifs.sh"
     echo "[s3] eject $DEST, then press RESET once (or: $0 restart) so boot.py applies"
     ;;
 
@@ -78,7 +87,7 @@ case "$MODE" in
     : "${S3_HOST:?set S3_HOST}" "${S3_WEB_PASSWORD:?set S3_WEB_PASSWORD}"
     shift
     if [ $# -eq 0 ]; then
-      set -- device-s3/code.py device-s3/fx/*.py
+      set -- boards/matrixportal-s3/code.py fx/*.py
     fi
     WRITABLE=$(curl -s -m 8 "http://$S3_HOST/cp/diskinfo.json" | tr -d ' ' | sed -n 's/.*"writable":\([a-z]*\).*/\1/p')
     [ "$WRITABLE" = "true" ] || {
@@ -88,8 +97,9 @@ case "$MODE" in
     for SRC in "$@"; do
       [ -f "$SRC" ] || { echo "error: $SRC is not a file" >&2; exit 1; }
       case "$SRC" in
-        device-s3/*) REL=${SRC#device-s3/} ;;
-        *) echo "error: $SRC is not under device-s3/" >&2; exit 1 ;;
+        boards/matrixportal-s3/*) REL=${SRC#boards/matrixportal-s3/} ;;
+        fx/*) REL=$SRC ;;
+        *) echo "error: $SRC is not under boards/matrixportal-s3/ or fx/" >&2; exit 1 ;;
       esac
       CODE=$(curl -s -o /dev/null -w '%{http_code}' -u ":$S3_WEB_PASSWORD" \
              -X PUT --data-binary "@$SRC" "http://$S3_HOST/fs/$REL")
@@ -119,7 +129,7 @@ case "$MODE" in
     # web workflow alive, code.py not running, frame port unbound - looked
     # like a healthy restart. s3-console.py absorbs that keystroke and
     # verifies the board actually drops and comes back.
-    exec "$(dirname "$0")/device-s3/s3-console.py" reset
+    exec "$ROOT/boards/matrixportal-s3/s3-console.py" reset
     ;;
 
   *)

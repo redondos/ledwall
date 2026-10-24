@@ -8,7 +8,7 @@
 #
 # See docs/operations/incident-2026-09-02-twozero-mcp-session-ordering.md
 #
-# Usage:  ./td/twozero_preflight.sh
+# Usage:  ./integrations/td/twozero_preflight.sh
 # Exit:   0 = safe to open an agent session, 1 = do not bother yet.
 
 set -uo pipefail

@@ -2,7 +2,7 @@
 # can native wifi.radio + socketpool beat the board's USB CDC ceiling?
 #
 # Run me from the REPL (not as code.py, so the display code stays intact):
-#   ./device-s3/s3-console.py --seconds 25 eval 'import probe_tcp'
+#   ./boards/matrixportal-s3/s3-console.py --seconds 25 eval 'import probe_tcp'
 # then, while it is listening, blast it from the Mac:
 #   ./bridge/tcp-blast.py 198.51.100.195
 #

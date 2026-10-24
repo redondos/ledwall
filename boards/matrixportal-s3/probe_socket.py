@@ -3,7 +3,7 @@
 # what the read path is written against.
 #
 # Run me from the REPL (the display code stays intact):
-#   ./device-s3/s3-console.py --seconds 20 eval 'import probe_socket'
+#   ./boards/matrixportal-s3/s3-console.py --seconds 20 eval 'import probe_socket'
 # then, while it waits, run the client it asks for.
 #
 # What it settles, and the answers so far:

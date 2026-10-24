@@ -49,7 +49,7 @@ The instruments and the ordering cost the entire session. The plugin worked.
 | ~14:02 | First scan sees `twozero_install_fda_pending`; a live `stat` seconds later shows it gone | `glob` vs `stat` disagreeing |
 | ~14:02 | Hub first observed: pid 64319, **uptime 0.84 s**, instance `twozero.1.toe`, 56 ops, `connected_agents: 0` | `curl :40404/` |
 | ~14:05 | Hub pid 71718, instance pid 70154, **3519 ops**, `connected_agents: 1` | `curl :40404/` |
-| 14:07:29 | `touchdesigner/Example.toe` written, 4,298 B | file mtime |
+| 14:07:29 | `integrations/touchdesigner/Example.toe` written, 4,298 B | file mtime |
 | ~14:08 | Hub instance pid 76238 → `Example.toe`, 68 ops, role `controller` | `curl :40404/` |
 | — | This session's tool count re-checked: still 108 devices, still **0** `td_*` | `xd://` listing |
 
@@ -141,7 +141,7 @@ the user save first cost one extra round trip.
 cd matrix-stream
 
 # every gate, with pass/fail and the reason
-./td/twozero_preflight.sh          # exit 0 = safe to open a session
+./integrations/td/twozero_preflight.sh          # exit 0 = safe to open a session
 
 # the raw state it reads
 curl -s http://localhost:40404/ | jq '{
@@ -178,7 +178,7 @@ and have the agent call `td_get_focus`. `connected_agents` incremented but
 `td_get_focus` missing means a *different* client holds the slot. A live session
 with no `td_*` tools is unfixable: quit it and reopen.
 
-`td/twozero_preflight.sh` is itself held to the standard this repo already
+`integrations/td/twozero_preflight.sh` is itself held to the standard this repo already
 applies to `probe_socket.py` — it was not shipped until every branch had been
 *seen to fail*. Exercised against stub hubs on ports 40997/40998:
 
@@ -201,7 +201,7 @@ whole argument for testing the negative path.
 
 | Fault | Fix |
 |---|---|
-| Session opened before the hub exists → 0 tools, whole session wasted | `td/twozero_preflight.sh`: one command, six gates, exit code; run it *before* opening a session |
+| Session opened before the hub exists → 0 tools, whole session wasted | `integrations/td/twozero_preflight.sh`: one command, six gates, exit code; run it *before* opening a session |
 | Hub healthy but serving the installer's scratch project | preflight warns on `twozero*`/`Untitled*` project names and on any project under `~/Downloads` |
 | Unsaved project named after a `.tox` has no disk copy and no `Backup/` | the same warning names the consequence, not just the condition |
 | Preflight itself returning false negatives | gate 0 verifies `curl`/`jq` exist and exits before probing if not; every branch exercised against stub hubs |

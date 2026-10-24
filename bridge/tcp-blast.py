@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""Blast bytes at device-s3/probe_tcp.py to measure the S3's TCP inbound rate.
+"""Blast bytes at boards/matrixportal-s3/probe_tcp.py to measure the S3's TCP inbound rate.
 
     ./bridge/tcp-blast.py 198.51.100.195            # one 6 s run
     ./bridge/tcp-blast.py 198.51.100.195 --runs 4   # one run per probe buffer
@@ -45,7 +45,7 @@ def blast(host: str, port: int, seconds: float, chunk: int, nodelay: bool) -> No
 
 
 def semantics(host: str, port: int) -> None:
-    """Drive device-s3/probe_socket.py's four questions, in its order.
+    """Drive boards/matrixportal-s3/probe_socket.py's four questions, in its order.
 
     The pauses are the point: they hold the link open while the device reads
     an idle socket (Q2), then deliver a small known payload so a sliced
@@ -75,7 +75,7 @@ def main() -> int:
                     help="sequential connections; probe_tcp.py wants 4")
     ap.add_argument("--no-nodelay", action="store_true")
     ap.add_argument("--semantics", action="store_true",
-                    help="drive device-s3/probe_socket.py instead of blasting")
+                    help="drive boards/matrixportal-s3/probe_socket.py instead of blasting")
     args = ap.parse_args()
     if args.semantics:
         try:

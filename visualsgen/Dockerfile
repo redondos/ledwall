@@ -3,16 +3,16 @@
 # plus a web UI, over one HTTP port. Deployed to the microk8s cluster as
 # `visuals/led-visualsgen` (homelab: argocd/visuals/led-visualsgen/).
 #
-# Build from the matrix-stream/ directory, NOT from server/ — the image needs
+# Build from the repo root, NOT from visualsgen/ — the image needs
 # bridge/bridge.py, which server.py imports rather than duplicating:
 #
-#   cd matrix-stream
-#   docker build --platform linux/amd64 -f server/Dockerfile \
+#   cd ledwall
+#   docker build --platform linux/amd64 -f visualsgen/Dockerfile \
 #     -t registry.example.home/led-visualsgen:0.4.0 .
 #
 # The cluster node is linux/amd64 — keep --platform linux/amd64 even on an
 # Apple Silicon Mac (qemu cross-build; an arm64 image dies in-cluster with
-# `exec format error`). See matrix-stream/README.md "Server (led-visualsgen)"
+# `exec format error`). See README.md "Server (led-visualsgen)"
 # for the push flow and homelab docs/infrastructure/docker-registry.md for
 # the registry itself.
 FROM python:3.12-slim
@@ -40,8 +40,8 @@ RUN apt-get update \
 # and reads the web UI from ui.html beside itself (missing file = it refuses
 # to start, so a botched COPY cannot become a 500 on the first browser hit).
 COPY bridge/bridge.py /app/bridge/bridge.py
-COPY server/server.py /app/server/server.py
-COPY server/ui.html /app/server/ui.html
+COPY visualsgen/server.py /app/visualsgen/server.py
+COPY visualsgen/ui.html /app/visualsgen/ui.html
 
 ENV DATA_DIR=/data \
     PORT=8080 \
@@ -55,4 +55,4 @@ RUN install -d -o 65532 -g 65532 /data
 USER 65532:65532
 
 EXPOSE 8080
-ENTRYPOINT ["python", "/app/server/server.py"]
+ENTRYPOINT ["python", "/app/visualsgen/server.py"]

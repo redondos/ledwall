@@ -38,13 +38,13 @@ The instruments cost more time than every real fault combined.
 
 | Time | Event |
 |---|---|
-| — | S3 flashed with CircuitPython 10.3.0; `device-s3/`, `gifs-s3/`, S3 fixtures created |
+| — | S3 flashed with CircuitPython 10.3.0; `boards/matrixportal-s3/`, `catalog/gifs-s3/`, S3 fixtures created |
 | — | First boot: panel dark. Cause assumed to be wiring/Address-E |
 | — | Serial console read: `Running in safe mode! USB devices need more endpoints than are available.` |
 | — | `boot.py` fix #1 (disable HID/MIDI): still over budget, still safe mode |
 | — | `boot.py` fix #2 (`console=False`, keep storage + data CDC): boots, panel lights |
 | — | User reports panel flashed then went blank again |
-| — | Web-workflow console written (`device-s3/s3-console.py`) |
+| — | Web-workflow console written (`boards/matrixportal-s3/s3-console.py`) |
 | — | Empty console reads misread as "panel is dark"; GIF playback wrongly suspected |
 | — | Root cause of the empty reads found: **blocked WebSocket sessions**, not a dark panel |
 | — | `nvm` carousel defect found and fixed: fresh board now boots to slot 1, not black |
@@ -53,7 +53,7 @@ The instruments cost more time than every real fault combined.
 | — | `probe_tcp.py` measures TCP inbound at **517 KB/s** device-side |
 | — | `probe_socket.py` settles four socket semantics; **one killed a planned code path** |
 | — | TCP transport implemented on both ends; USB path regression-tested at 6.9 fps |
-| — | `deploy-s3.sh restart` found to be lying; board had sat at a stopped REPL |
+| — | `boards/matrixportal-s3/deploy.sh restart` found to be lying; board had sat at a stopped REPL |
 | — | `stats["tx"]` found to count undelivered frames; fixed |
 | — | Full lifecycle verified: reset mid-stream → detected → reconnect → 29.3 fps |
 
@@ -67,7 +67,7 @@ correct behaviour was therefore a dark panel** — the single most alarming
 symptom, and the one that sent me looking at the Address-E jumper and the
 HUB75 connector.
 
-Fixed in `device-s3/code.py`: unwritten `nvm` starts on the first *playable*
+Fixed in `boards/matrixportal-s3/code.py`: unwritten `nvm` starts on the first *playable*
 slot. A deliberate black (nvm actually written to 0) is still honoured, which
 is the behaviour that slot exists for.
 
@@ -108,7 +108,7 @@ as a broken device:
 - **`s3-console.py reset`** printed `[s3] reset sent` unconditionally. Several
   "resets" never happened, and I asked the user to press physical RESET
   repeatedly while chasing a fault the console could have shown me.
-- **`deploy-s3.sh restart`** was worse, and it broke a real test. It sent
+- **`boards/matrixportal-s3/deploy.sh restart`** was worse, and it broke a real test. It sent
   Ctrl-C then the reset command 0.4 s later — but CircuitPython's "Press any
   key to enter the REPL" **eats the first keystroke**, so
   `import microcontroller...` arrived as `mport microcontroller...` and raised
@@ -193,7 +193,7 @@ uv run --quiet python -c "
 import socket; socket.create_connection(('$S3_HOST',5001),timeout=5).close(); print('port 5001 accepted')"
 
 # what is it printing right now?  --for observes periodic output; --seconds cannot
-./device-s3/s3-console.py --for 11 read
+./boards/matrixportal-s3/s3-console.py --for 11 read
 
 # live TCP stream; expect device-side 'rx ~30 fps (tcp)'
 uv run bridge/bridge.py --panel 64x64 --tcp "$S3_HOST" --test particles --fps 30
@@ -202,12 +202,12 @@ uv run bridge/bridge.py --panel 64x64 --tcp "$S3_HOST" --test particles --fps 30
 uv run bridge/bridge.py --panel 64x64 --port /dev/cu.usbmodem<UID>1 --test text --text "USB OK"
 
 # M4 assets untouched
-cmp device/code.py ../backups/CIRCUITPY-20260825-pre10x/code.py
-cmp device/boot.py ../backups/CIRCUITPY-20260825-pre10x/boot.py
+cmp boards/matrixportal-m4/code.py ../backups/CIRCUITPY-20260825-pre10x/code.py
+cmp boards/matrixportal-m4/boot.py ../backups/CIRCUITPY-20260825-pre10x/boot.py
 ```
 
-Socket semantics are not assumed anywhere; `device-s3/probe_socket.py`
-measures them and `device-s3/code.py`'s `src_read` cites the results.
+Socket semantics are not assumed anywhere; `boards/matrixportal-s3/probe_socket.py`
+measures them and `boards/matrixportal-s3/code.py`'s `src_read` cites the results.
 
 ## Prevention — what landed in this change
 
@@ -215,15 +215,15 @@ Every item below is a code change in this same commit, not an intention.
 
 | Fault | Fix |
 |---|---|
-| Fresh board boots dark | `device-s3/code.py`: unwritten `nvm` → first playable slot; deliberate black still honoured |
-| Safe mode from USB endpoints | `device-s3/boot.py`: `CIRCUITPY` + data CDC only, HID/MIDI off, with the endpoint budget written down |
+| Fresh board boots dark | `boards/matrixportal-s3/code.py`: unwritten `nvm` → first playable slot; deliberate black still honoured |
+| Safe mode from USB endpoints | `boards/matrixportal-s3/boot.py`: `CIRCUITPY` + data CDC only, HID/MIDI off, with the endpoint budget written down |
 | Half-open console sessions lock out the next client | `s3-console.py`: always closes the session in `finally`; names the one-client limit in the error text |
 | Reset reported without happening | `s3-console.py reset` verifies the HTTP half drops **and** returns |
-| A second, lying reset implementation | `deploy-s3.sh restart` now `exec`s `s3-console.py reset`; the inline REPL driver is deleted, not deprecated |
+| A second, lying reset implementation | `boards/matrixportal-s3/deploy.sh restart` now `exec`s `s3-console.py reset`; the inline REPL driver is deleted, not deprecated |
 | First keystroke eaten after Ctrl-C | `_enter_repl` sends a `\r` to absorb "Press any key" |
 | Silence window cannot observe periodic output | `s3-console.py --for SECONDS` (fixed wall-clock capture), with the trap documented at the function |
 | `out` fps reported undelivered frames | `Sink.write()` returns delivery; `main()` counts only real sends |
-| Socket semantics guessed | `device-s3/probe_socket.py` measures accept/EAGAIN/slice/close; `src_read` cites the measured errnos |
+| Socket semantics guessed | `boards/matrixportal-s3/probe_socket.py` measures accept/EAGAIN/slice/close; `src_read` cites the measured errnos |
 | Throughput theories retried | Both recorded above as tested-and-rejected, in `README.md` too |
 | Piped video restarts mutely from frame 0 | `bridge.py` `frames()`: prints frame count, cause and the fetch command when a piped source ends mid-playback |
 | `duty` documented as a CPU cost | `README.md`: corrected to brightness / panel-current proxy, which is what the docstring always said |

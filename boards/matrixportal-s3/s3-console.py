@@ -7,7 +7,7 @@
 # ///
 """Console/REPL for the MatrixPortal S3 over the CircuitPython web workflow.
 
-The S3's USB endpoint budget leaves no console CDC port (see device-s3/boot.py),
+The S3's USB endpoint budget leaves no console CDC port (see boards/matrixportal-s3/boot.py),
 so `print()` output and the REPL are only reachable over WiFi at /cp/serial/.
 This is that client.
 

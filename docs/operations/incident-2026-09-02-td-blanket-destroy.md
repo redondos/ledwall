@@ -1,7 +1,7 @@
 # A bare selector deleted a COMP the user made while I was reading docs
 
 **Date:** 2026-09-02
-**Scope:** `matrix-stream` — `touchdesigner/Example.toe`, first real TD network
+**Scope:** `matrix-stream` — `integrations/touchdesigner/Example.toe`, first real TD network
 in this repo (the 64x64 banana/particle loop).
 **User impact:** one operator destroyed, unrecoverable: a `matrix_out` baseCOMP
 the user created live during the session. Contents never observed, so the loss
@@ -45,10 +45,10 @@ refused the delete.
 | Time | Event | Evidence |
 |---|---|---|
 | 20:06:32 | TD process start | `walltime 1788380450.37 - absTime.seconds 858.1` |
-| 20:07:29 | `touchdesigner/Example.toe` written, 4,298 B — last on-disk state, default network only | file mtime `1788379649.89` |
+| 20:07:29 | `integrations/touchdesigner/Example.toe` written, 4,298 B — last on-disk state, default network only | file mtime `1788379649.89` |
 | 20:10:44 | I inspect `/project1`: **6 ops**, `childCount 6`, no `matrix_out` | `td_get_network` snapshot `frame=15116`; `td_get_operators_info` |
 | 20:10:54 | I inspect `/project1/geo1` | `td_get_network` snapshot `frame=15703` |
-| 20:11–20:20 | No TD mutations: manual reading, asset search, asset generation | `touchdesigner/assets/banana.png` written 20:18:00 UTC |
+| 20:11–20:20 | No TD mutations: manual reading, asset search, asset generation | `integrations/touchdesigner/assets/banana.png` written 20:18:00 UTC |
 | ~20:20 | **`for c in root.children: c.destroy()`** — 7 ops destroyed, `matrix_out` among them | tool output listing all 7 name/type pairs |
 | 20:20:50 | `ui.undo.undoStack == []`, `ui.undo.state == False` → no recovery point | `td_execute_python` probe |
 | 20:28:00 | New network verified rendering at 64x64 | `render_p`/`matrix_out` numpy probes |
@@ -132,7 +132,7 @@ print(ns['delete']('/project1', ['noise1'], expect=snap))
 ```
 
 Every refusal branch was forced and seen to fail before this shipped — the bar
-`td/twozero_preflight.sh` set in the previous incident:
+`integrations/td/twozero_preflight.sh` set in the previous incident:
 
 | Forced condition | Reported |
 |---|---|
@@ -154,7 +154,7 @@ when it happened.
 
 | Fault | Fix |
 |---|---|
-| Delete scoped by a bare selector over `comp.children` | `td/td_safe_delete.py`: literal names only, TD pattern characters refused |
+| Delete scoped by a bare selector over `comp.children` | `integrations/td/td_safe_delete.py`: literal names only, TD pattern characters refused |
 | Acting on a snapshot the live network has moved past | `expect=` compares the parent's current children against the snapshot and refuses with the appeared/vanished diff |
 | A destroy that leaves no undo entry | every delete runs inside `ui.undo.startBlock` / `endBlock`; the return value reports `undoable` |
 | Framework networks reachable by a typo'd path | `/ui`, `/sys`, `/local` refused outright |

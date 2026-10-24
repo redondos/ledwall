@@ -81,7 +81,7 @@ failure), where no `NEW` can be pending.
 ## Why this was not caught earlier
 
 - **The 2026-08-17 fix for the same symptom guarded a different door.** Lines
-  738–749 of `device-s3/code.py` document a ~1 Hz livelock on an untakeable
+  738–749 of `boards/matrixportal-s3/code.py` document a ~1 Hz livelock on an untakeable
   bake and install a backoff ladder for it. That branch lives *inside* the
   `if srv_got_new:` block, so the path that never reaches the block never
   reaches the ladder either. The livelock returned at one connect per frame
@@ -108,25 +108,25 @@ curl -s -o /dev/null -D - http://192.0.2.159:8080/p/64x64/current.gif | grep -i 
 
 # 2. the animation loop is actually running: expect ~1 gif: line per 5 s,
 #    and NO repeating "stream NEW" with an unchanging etag
-./device-s3/s3-console.py --for 30 read
+./boards/matrixportal-s3/s3-console.py --for 30 read
 
 # 3. force a re-download to watch a full fetch+install
 curl -s -X DELETE -u ":$S3_WEB_PASSWORD" http://$S3_HOST/fs/server.etag
-./deploy-s3.sh restart
+boards/matrixportal-s3/deploy.sh restart
 ```
 
 ## Prevention — what landed
 
 | Fault | Fix |
 |---|---|
-| A pending `NEW` is discarded when the socket drops | `device-s3/code.py` `stream_service()`: all three drop paths `break` instead of `return`; the invariant is stated at the handler |
-| Same defect latent in the M4 build | `device/code.py`: same change, with the `_available()` gate explained as the reason it never fired |
-| Progress bar unreadably bright on a 2.5 mm-pitch panel | `device-s3/code.py`: `PROGRESS_RGB565 = 0x2104` (~1/8 white) replaces the hard-coded `0xFFFF`; M4 left at full white deliberately |
+| A pending `NEW` is discarded when the socket drops | `boards/matrixportal-s3/code.py` `stream_service()`: all three drop paths `break` instead of `return`; the invariant is stated at the handler |
+| Same defect latent in the M4 build | `boards/matrixportal-m4/code.py`: same change, with the `_available()` gate explained as the reason it never fired |
+| Progress bar unreadably bright on a 2.5 mm-pitch panel | `boards/matrixportal-s3/code.py`: `PROGRESS_RGB565 = 0x2104` (~1/8 white) replaces the hard-coded `0xFFFF`; M4 left at full white deliberately |
 
 ## Still open
 
-- **The M4 fix is undeployed.** `device/code.py` in the repo has it; the board
-  does not. Deploying needs USB (`./sync-gifs.sh` / a `CIRCUITPY` mount), and
+- **The M4 fix is undeployed.** `boards/matrixportal-m4/code.py` in the repo has it; the board
+  does not. Deploying needs USB (`scripts/sync-gifs.sh` / a `CIRCUITPY` mount), and
   the M4 is not currently attached. Its exposure is low — it needs a genuine
   read exception with a `NEW` pending — but it is not zero.
 - **Server bake cadence, not a fault.** The installed bake plays at 8.0 fps

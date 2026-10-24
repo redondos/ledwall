@@ -31,7 +31,7 @@ free address in the local-addresspool: a second Deployment could not get a
 second VIP. So both panels are served from one address, on panel-scoped paths,
 out of one RWO PVC (one subdirectory each).
 
-    GET  /                       -> the web UI (server/ui.html, served verbatim)
+    GET  /                       -> the web UI (visualsgen/ui.html, served verbatim)
     GET  /panels                 -> registry: ids, labels, geometry, caps, aliases
     GET  /status                 -> {"panels": {"m4": {...}, "s3": {...}}}
     POST /pattern                -> multi-target bake; `targets` is REQUIRED
@@ -93,7 +93,7 @@ from urllib.parse import unquote
 # bridge.py is the pattern source of truth: same generators, same exact-loop
 # math, same GIF exporter the flash playlist was built with. Import it from
 # its sibling directory rather than duplicating a single line of it. The
-# container mirrors this layout (/app/bridge/bridge.py, /app/server/server.py)
+# container mirrors this layout (/app/bridge/bridge.py, /app/visualsgen/server.py)
 # so there is exactly one path resolution to reason about.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bridge"))
 import bridge  # noqa: E402

@@ -17,7 +17,7 @@
 #   stream -- live frames from bridge.py over EITHER transport: usb_cdc.data
 #             (~57 KB/s, this board's measured USB CDC ceiling) or a TCP
 #             socket the board listens on (517 KB/s measured 2026-09-02 with
-#             device-s3/probe_tcp.py, ~9x the USB path, which is the whole
+#             boards/matrixportal-s3/probe_tcp.py, ~9x the USB path, which is the whole
 #             reason it exists). Whichever speaks first owns the panel; 3s of
 #             silence falls back to gif mode. Buttons do nothing here; the
 #             host owns the picture.
@@ -1048,7 +1048,7 @@ else:
 # see the header note and the link-budget section in README.md. Framing is
 # identical to USB, so only the byte source below differs.
 #
-# Socket semantics are not guessed; device-s3/probe_socket.py measured them
+# Socket semantics are not guessed; boards/matrixportal-s3/probe_socket.py measured them
 # on this board (CircuitPython 10.3.0, 2026-09-02) and they drive every
 # branch here:
 #   - accept() on a settimeout(0) listener raises EAGAIN in 0.0 ms and costs
