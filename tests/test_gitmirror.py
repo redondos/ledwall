@@ -206,7 +206,10 @@ class Handler(BaseHTTPRequestHandler):
             entries = dict(srv.trees[body["base_tree"]]) if body.get("base_tree") else {}
             for entry in body["tree"]:
                 assert entry["type"] == "blob" and entry["mode"] == "100644"
-                entries[entry["path"]] = entry["sha"]
+                if entry["sha"] is None:   # the API's spelling of a deletion
+                    entries.pop(entry["path"], None)
+                else:
+                    entries[entry["path"]] = entry["sha"]
             return self._send(201, {"sha": srv.put_tree(entries)})
         if path == "/git/commits":
             sha = srv.put_commit(body["tree"], list(body["parents"]), body["message"])
@@ -334,6 +337,30 @@ def test_one_changed_file_makes_exactly_one_commit(github, mirror):
     assert github.files_at(BRANCH)["fx/aurora.py"] == b"SIZE = 32\n"
     # Only the file that changed was uploaded.
     assert routes(github, "POST").count(("POST", "/git/blobs")) == 1
+
+
+def test_a_file_the_server_dropped_is_removed_from_the_branch(github, mirror):
+    """A pull request that claims a visual exists after the server deleted it
+    is a lie about the thing being reviewed, so a vanished file becomes a
+    deletion in the next commit — but only under the mirrored prefixes: the
+    rest of the repository on that branch is not ours to prune."""
+    mirror.sync({"fx/aurora.py": b"a\n", "live/42.py": b"b\n"}, "mirror two")
+    github.log.clear()
+    result = mirror.sync({"fx/aurora.py": b"a\n"}, "drop the script")
+    assert result["changed"] == [] and result["removed"] == ["live/42.py"]
+    at = github.files_at(BRANCH)
+    assert "live/42.py" not in at and at["fx/aurora.py"] == b"a\n"
+    assert at[BYSTANDER] == b"# the server\n"      # untouched, not ours
+    assert routes(github, "POST").count(("POST", "/git/blobs")) == 0  # nothing to upload
+
+
+def test_nothing_to_add_or_remove_still_writes_nothing(github, mirror):
+    files = {"fx/aurora.py": b"a\n"}
+    mirror.sync(files, "mirror one")
+    github.log.clear()
+    result = mirror.sync(files, "again")
+    assert result["changed"] == [] and result["removed"] == [] and result["commit"] is None
+    assert routes(github, "POST") == []
 
 
 def test_the_pull_request_is_opened_once_and_then_reused(github, mirror):

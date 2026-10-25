@@ -143,20 +143,30 @@ class GitMirror:
         tree = self._commit_tree(head)
         entries = self._tree_entries(tree)
         changed = sorted(p for p, data in files.items() if entries.get(p) != blob_sha(data))
+        # A file this mirror put on the branch and no longer holds has been
+        # deleted at the source, and the branch has to say so: a pull request
+        # claiming a visual exists when the server dropped it is a small lie
+        # that costs the whole mechanism its credibility. Only paths under the
+        # mirrored prefixes are candidates — everything else on the branch
+        # belongs to the repository, not to us.
+        gone = sorted(p for p in entries
+                      if p.startswith(self.prefixes) and p not in files)
         result = {
             "changed": changed,
+            "removed": gone,
             "commit": None,
             "branch": self.branch,
             "pr": None,
             "pr_error": None,
         }
-        if not changed:
+        if not changed and not gone:
             # Report an already standing PR so the caller can link it, but do
             # not open one: there is nothing new to review, and on a branch
             # level with its base GitHub refuses the request anyway.
             result["pr"], result["pr_error"] = self._standing_pull(message, body, create=False)
             return result
-        result["commit"] = self._commit(head, tree, {p: files[p] for p in changed}, message)
+        result["commit"] = self._commit(head, tree, {p: files[p] for p in changed},
+                                        message, removed=gone)
         result["pr"], result["pr_error"] = self._standing_pull(message, body, create=True)
         return result
 
@@ -236,7 +246,8 @@ class GitMirror:
             raise GitMirrorError(None, f"tree {tree} came back truncated, cannot tell which files changed")
         return {e["path"]: e["sha"] for e in listing["tree"] if e["type"] == "blob"}
 
-    def _commit(self, head: str, base_tree: str, files: dict[str, bytes], message: str) -> str:
+    def _commit(self, head: str, base_tree: str, files: dict[str, bytes], message: str,
+                removed: list[str] | None = None) -> str:
         """Upload the changed files and land them as one commit on the branch."""
         entries = []
         for path, data in sorted(files.items()):
@@ -246,6 +257,11 @@ class GitMirror:
                 {"content": base64.b64encode(data).decode(), "encoding": "base64"},
             )
             entries.append({"path": path, "mode": FILE_MODE, "type": "blob", "sha": blob["sha"]})
+        # A null sha against a path is how the trees API spells "delete this
+        # entry from base_tree".
+        for path in removed or ():
+            self._check_path(path)
+            entries.append({"path": path, "mode": FILE_MODE, "type": "blob", "sha": None})
         # base_tree carries the rest of the repository forward; without it the
         # commit would be a tree holding these files and nothing else.
         tree = self._request("POST", f"/repos/{self.repo}/git/trees",

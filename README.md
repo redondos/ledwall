@@ -1185,7 +1185,11 @@ pushed to the `fx-inbox` branch with **one pull request left open** against
 `main`. That PR is the review surface: merge to adopt something as a seed,
 close it to reject an experiment — the artefact keeps running on the panel
 either way, since rejecting only declines to adopt it. `POST /mirror
-{"reset": true}` then points the branch back at `main`.
+{"reset": true}` then points the branch back at `main`. A visual deleted at the
+source is **deleted on the branch too** (0.8.8): a pull request claiming a visual
+exists after the server dropped it is a lie about the thing under review. Only
+paths under the mirrored prefixes are ever pruned — the rest of the repository
+on that branch is not the mirror's to touch.
 
 Three deliberate properties. It is **debounced** (`MIRROR_DEBOUNCE_S`, 300 s):
 an author's 422-fix-422 loop collapses into one commit of the version that

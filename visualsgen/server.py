@@ -1202,10 +1202,12 @@ class Mirror:
             return self.last
         head, body = self._message(files)
         result = self.client.sync(files, head, body)
-        self.last = {"state": "synced" if result["changed"] else "clean",
+        moved = result["changed"] + result["removed"]
+        self.last = {"state": "synced" if moved else "clean",
                      "at": _now_iso(), **result}
-        if result["changed"]:
-            log(f"[mirror] {len(result['changed'])} file(s) -> "
+        if moved:
+            log(f"[mirror] {len(result['changed'])} written, "
+                f"{len(result['removed'])} removed -> "
                 f"{self.client.branch} {str(result.get('commit'))[:8]}"
                 + (f", PR #{result['pr']['number']}" if result.get("pr") else ""))
         return self.last
