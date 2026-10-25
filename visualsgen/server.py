@@ -1767,7 +1767,14 @@ class Store:
         out = {"running": running, "available": available,
                "current": bool(running) and running == available,
                "reported_at": self.firmware["at"] if self.firmware else None}
-        if running is None:
+        if self.firmware and self.firmware.get("error"):
+            # The board's own account of why its last update did not install.
+            # It outranks every note below: a stuck update is the thing to
+            # say, not "has never reported".
+            out["error"] = self.firmware["error"]
+            out["note"] = (f"{self.panel.id} tried to update itself and could "
+                           f"not: {self.firmware['error']}")
+        elif running is None:
             out["note"] = (f"{self.panel.id} has never sent X-Firmware: either "
                            f"its firmware predates self-update or it has not "
                            f"reconnected since it was flashed by hand")
@@ -1844,14 +1851,25 @@ class Store:
             self.fetched = {"etag": etag, "at": _now_iso()}
             self.change.notify_all()
 
-    def note_firmware(self, header: str):
+    def note_firmware(self, header: str, error: str = ""):
         """Record the ETag of the code.py the board says it is running (its
         X-Firmware header, sent on every /stream connect). Kept verbatim and
         not parsed: it is this server's own ETag handed back, and string
-        equality against the image's is the whole question being asked."""
+        equality against the image's is the whole question being asked.
+
+        `error` is the board's X-Firmware-Error: one line saying why its last
+        self-update did not install. Without it a failed update is invisible
+        from here and diagnosing one needs the cable the feature exists to
+        avoid — which is exactly what happened on 2026-10-25."""
         tag = header.strip()
+        why = error.strip()[:120]
         with self.change:
-            self.firmware = {"etag": tag, "at": _now_iso()} if tag else None
+            if tag or why:
+                self.firmware = {"etag": tag, "at": _now_iso()}
+                if why:
+                    self.firmware["error"] = why
+            else:
+                self.firmware = None
 
     def current(self) -> dict | None:
         """The slot the board says it is on, or None without a report."""
@@ -3187,8 +3205,10 @@ class Handler(BaseHTTPRequestHandler):
         if knobs is not None:  # absent (older firmware) leaves the mirror alone
             store.note_knobs(knobs)
         running = self.headers.get("X-Firmware")
-        if running is not None:  # absent = never self-updated; do not guess
-            store.note_firmware(running)
+        fw_error = self.headers.get("X-Firmware-Error")
+        if running is not None or fw_error is not None:  # absent = never
+            #   self-updated and nothing went wrong; do not guess either way
+            store.note_firmware(running or "", fw_error or "")
         client_etag = self.headers.get("If-None-Match")
         self.send_response(200)
         self.send_header("Content-Type", "text/x-led-stream")

@@ -772,6 +772,17 @@ def slot_drain(release=None):
     return changed
 
 
+def fw_fail(why):
+    """Record and print why an update did not install.
+
+    Printed for a console that may not be attached, kept for the header that
+    reaches the server either way.
+    """
+    global fw_error
+    fw_error = why[:96]
+    print("srv: firmware %s" % why)
+
+
 def fw_load_etag():
     """The firmware etag this code.py was installed with, if any."""
     global fw_etag
@@ -812,15 +823,15 @@ def fw_install(resp, length, want_adler, etag):
         for part in resp.iter_content(1024):
             got += len(part)
             if got > length:
-                print("srv: firmware oversold its length; dropping")
+                fw_fail("oversold its length")
                 return False
             adler = fw_adler32(part, adler)
             out.write(part)
     if got != length:
-        print("srv: firmware short (%d of %d bytes)" % (got, length))
+        fw_fail("short: %d of %d bytes" % (got, length))
         return False
     if want_adler is not None and adler != want_adler:
-        print("srv: firmware adler32 %d != %d; dropping" % (adler, want_adler))
+        fw_fail("adler32 %d != %d" % (adler, want_adler))
         return False
     try:
         try:
@@ -838,7 +849,7 @@ def fw_install(resp, length, want_adler, etag):
         os.remove(FW_PATH)
         os.rename(FW_TMP, FW_PATH)
     except OSError as err:
-        print("srv: cannot install firmware (%s)" % err)
+        fw_fail("cannot install (%s)" % err)
         return False
     if nvm is not None:
         nvm[NVM_FW_TRIES] = 0  # boot.py counts from here
@@ -860,7 +871,7 @@ def fw_check():
     the panel exactly as it was: this is the one feature that must never be
     able to take the display down.
     """
-    global fw_next
+    global fw_next, fw_error
     fw_next = time.monotonic() + FW_CHECK_S
     if not flash_writable():
         return
@@ -873,14 +884,15 @@ def fw_check():
                                headers=headers, timeout=HTTP_TIMEOUT_S)
         if resp.status_code == 304:
             resp.close()
+            fw_error = None  # current: whatever went wrong before is history
             return
         if resp.status_code != 200:
-            print("srv: firmware http %d" % resp.status_code)
+            fw_fail("http %d" % resp.status_code)
             resp.close()
             return
         length = int(resp.headers.get("content-length") or 0)
         if not 0 < length <= MAX_FW_BYTES:
-            print("srv: refusing %d bytes of firmware" % length)
+            fw_fail("refusing %d bytes" % length)
             resp.close()
             return
         want = resp.headers.get("x-firmware-adler32")
@@ -891,7 +903,7 @@ def fw_check():
         #   cost more than one skipped check
         if resp is not None:
             resp.close()
-        print("srv: firmware check failed (%s)" % err)
+        fw_fail("check failed (%s)" % err)
         ok = False
     finally:
         gc.collect()
@@ -901,7 +913,13 @@ def fw_check():
         except OSError:
             pass
         return
-    supervisor.reload()
+    # A hard reset, NOT supervisor.reload(): boot.py is where the rollback
+    # lives, and reload() does not run it. With reload(), a new code.py that
+    # raises on import would sit at the REPL forever — no network, no panel,
+    # and nvm[3] still on 0, so the three-strikes restore could never fire.
+    # A reset costs ~6 s of dark panel once an hour at most, and buys the
+    # only recovery path this board has without a cable.
+    microcontroller.reset()
 
 
 def fw_mark_healthy():
@@ -1014,6 +1032,10 @@ def stream_connect():
         # Absent on a board that has never updated itself.
         if fw_etag:
             req += "X-Firmware: %s\r\n" % fw_etag
+        if fw_error:
+            # One line of why the last update did not take. Cleared by the
+            # next successful check, so it never outlives the problem.
+            req += "X-Firmware-Error: %s\r\n" % fw_error
         if srv_etag and srv_gif_present():
             req += "If-None-Match: %s\r\n" % srv_etag
         sk.send(bytes(req + "\r\n", "utf-8"))

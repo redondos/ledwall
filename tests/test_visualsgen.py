@@ -140,7 +140,7 @@ class FakeBoard:
     """Holds /p/<panel>/stream like the S3 firmware and reads line events."""
 
     def __init__(self, server, panel="s3", etag=None, slots=SLOTS, knobs=None,
-                 firmware=None):
+                 firmware=None, fw_error=None):
         self.sock = socket.create_connection(("127.0.0.1", server.port), timeout=10)
         req = (f"GET /p/{panel}/stream HTTP/1.1\r\nHost: x\r\n"
                f"X-Flash-Free: 2000000\r\n")
@@ -150,6 +150,8 @@ class FakeBoard:
             req += f"X-Slots: {slots}\r\n"
         if knobs is not None:  # the S3 sends it always, empty after a reboot
             req += f"X-Knobs: {knobs}\r\n"
+        if fw_error is not None:  # why its last self-update did not install
+            req += f"X-Firmware-Error: {fw_error}\r\n"
         if firmware is not None:  # the ETag of the code.py it self-installed
             req += f"X-Firmware: {firmware}\r\n"
         if etag:
@@ -1855,3 +1857,33 @@ def test_a_firmware_check_is_not_relayed_to_a_board_already_on_this_build(server
     finally:
         board.close()
     assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_a_board_says_why_its_self_update_failed(server):
+    """A failed update used to be invisible from here: the board printed the
+    reason to a console nobody is plugged into, and the server only saw a 200
+    for the download followed by the old firmware reconnecting. Diagnosing it
+    needed the cable the whole feature exists to avoid."""
+    etag = call(server, "GET", "/p/m4/current.gif")[1].get("ETag")
+    board = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots(),
+                      firmware='"an-older-build"',
+                      fw_error="adler32 2495389929 != 3478187206")
+    try:
+        assert wait_for(lambda: "error" in panel_firmware(server))
+        fw = panel_firmware(server)
+        assert fw["error"] == "adler32 2495389929 != 3478187206"
+        # the stuck update is what the note says, not "has never reported"
+        assert "could not" in fw["note"] and "adler32" in fw["note"]
+        assert fw["current"] is False
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+    # a board that updates cleanly reports no error at all
+    board = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots(),
+                      firmware=image_firmware_etag(server))
+    try:
+        assert wait_for(lambda: panel_firmware(server)["current"] is True)
+        assert "error" not in panel_firmware(server)
+    finally:
+        board.close()
