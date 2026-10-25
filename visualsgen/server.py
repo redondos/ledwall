@@ -95,6 +95,7 @@ from PIL import Image, ImageSequence
 # no path to resolve.
 import ledwall
 from ledwall import boardweb, fxsim, gen, geometry, gitmirror, live
+from ledwall.firmware import strip_source
 from ledwall.sink import TcpSink, rgb888_to_frame
 
 PATTERNS = gen.PATTERNS
@@ -2913,17 +2914,23 @@ _firmware_digests: dict = {}
 def firmware_file(panel: Panel) -> tuple[bytes, str, int]:
     """The bytes of a panel's code.py, its ETag and its adler32.
 
+    What goes out is `ledwall.firmware.strip_source` of what is in the image:
+    comments and docstrings cost the M4 heap it needs for the gif decoder, and
+    a 66 KB build could not open a single slot on the real board where the
+    34 KB strip of the same source runs at 16.7 fps. The digests describe the
+    bytes actually sent, because they are what the board verifies and stores.
+
     The file is read on every hit because a rebuilt image is the only thing
     that can change it and nothing downstream would notice a stale copy; the
-    digests are memoized on (path, mtime, size) so a board polling hourly
-    costs a stat and a read, not a hash. adler32 travels along because the
-    board checks what it wrote to flash with it — it has no hashlib it can
+    strip and the digests are memoized on (mtime, size) so a board polling
+    hourly costs a stat and a read, not a parse. adler32 travels along because
+    the board checks what it wrote to flash with it — it has no hashlib it can
     count on, and a truncated download is the failure that would otherwise
     brick it.
     """
     path = FIRMWARE_ROOT / FIRMWARE_FILES[panel.id]
     try:
-        data = path.read_bytes()
+        source = path.read_text()
         st = path.stat()
     except OSError as exc:
         raise ApiError(404, f"this image carries no firmware for {panel.id} "
@@ -2932,9 +2939,10 @@ def firmware_file(panel: Panel) -> tuple[bytes, str, int]:
     with _firmware_lock:
         hit = _firmware_digests.get(path)
         if hit is None or hit[0] != key:
-            hit = (key, _etag(data), zlib.adler32(data) & 0xFFFFFFFF)
+            data = strip_source(source).encode()
+            hit = (key, data, _etag(data), zlib.adler32(data) & 0xFFFFFFFF)
             _firmware_digests[path] = hit
-    return data, hit[1], hit[2]
+    return hit[1], hit[2], hit[3]
 
 
 def firmware_etag(panel: Panel) -> str | None:
@@ -2955,7 +2963,7 @@ def firmware_etag(panel: Panel) -> str | None:
     with _firmware_lock:
         hit = _firmware_digests.get(path)
     if hit is not None and hit[0] == (st.st_mtime_ns, st.st_size):
-        return hit[1]
+        return hit[2]
     try:
         return firmware_file(panel)[1]
     except ApiError:

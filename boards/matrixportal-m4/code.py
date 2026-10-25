@@ -1368,6 +1368,7 @@ fps_worst = 0.0  # slowest decode+blit this window
 fps_late = 0.0  # worst overrun of a frame's scheduled gap this window
 fps_prev_t = 0.0  # when the previous frame was blitted (0 = none yet)
 fps_prev_delay = 0.0  # the gap that frame asked for
+gif_oom = False  # last open_gif failed for want of heap, not a bad file
 
 def open_gif(path):
     """Start decoding `path` onto the panel. Returns the gif, or None.
@@ -1377,14 +1378,28 @@ def open_gif(path):
     position, so resuming is free and the animation never jumps back to
     frame 0.
     """
-    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t
+    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, gif_oom
     fps_t = time.monotonic()
     fps_shown = 0
     fps_worst = fps_late = 0.0
     fps_prev_t = 0.0  # new gif, new cadence: no gap to charge yet
+    # The decoder wants ~24 KB contiguous for a 64x32 gif (measured:
+    # "allocating 24024 bytes"). Collect first: by the time a slot changes
+    # the heap is sawtoothed down to single-digit KB by the stats line, and
+    # this is the largest allocation the firmware ever asks for.
+    gc.collect()
+    gif_oom = False
     try:
         gif = gifio.OnDiskGif(path)
-    except (OSError, ValueError) as err:
+    except (OSError, ValueError, MemoryError) as err:
+        # MemoryError belongs here with the others. Uncaught, it ends the
+        # program: the board drops to the REPL, dark and off the network,
+        # recoverable only over USB. That is what happened to the 64754-byte
+        # build this board installed at 13:24 -- it was read as a failed
+        # download for hours. The flag tells the carousel which kind of no
+        # this was: a file that will not decode is dropped, a heap with no
+        # room is waited out.
+        gif_oom = isinstance(err, MemoryError)
         print("gif: cannot play %s (%s)" % (path, err))
         return None
     print("gif: playing %s (%dx%d, %d frames)"
@@ -1599,6 +1614,14 @@ def gif_mode():
             failed = 0
             continue
         if step is None:  # only a failed open lands here
+            if gif_oom:
+                # Out of heap, not a bad file: park dark and stop trying. The
+                # black slot needs no decoder and keeps buttons, CDC and the
+                # stream alive, so a bake or a ctl can still wake the panel —
+                # and whatever the server has cached stays cached.
+                print("gif: no room to decode %s; parking on black" % path)
+                selected = 0
+                continue
             if path == SERVER_GIF:
                 print("srv: %s will not decode; dropping it" % SERVER_GIF)
                 srv_discard()

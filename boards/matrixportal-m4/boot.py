@@ -50,6 +50,7 @@ FW_TRIES = 3
 NVM_FW_TRIES = 3  # keep in step with code.py
 FW_PATH = "/code.py"
 FW_BAK = "/code.py.bak"
+FW_ETAG = "/code.etag"  # code.py's FW_ETAG_PATH; dropped with a rollback
 
 nvm = microcontroller.nvm
 if nvm is not None:
@@ -67,6 +68,14 @@ if nvm is not None:
             os.remove(FW_PATH)
             os.rename(FW_BAK, FW_PATH)
             nvm[NVM_FW_TRIES] = 0
+            # The etag describes the file that just lost: leave it and the
+            # board would answer every hourly check with If-None-Match for a
+            # build it is no longer running, collect 304s forever and never
+            # see the fix. Observed 2026-10-25 after the first real rollback.
+            try:
+                os.remove(FW_ETAG)
+            except OSError:
+                pass
             print("boot: %d boots without a healthy mark; restored %s"
                   % (tries, FW_BAK))
         except OSError as err:

@@ -22,6 +22,8 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageSequence
 
+from ledwall.firmware import strip_source
+
 ROOT = Path(__file__).resolve().parent.parent
 SLOTS = "*black:0:black server:1:server gif:2:rain fx:7:aurora fx:8:gray_scott"
 
@@ -1456,7 +1458,8 @@ def test_a_scene_outlives_the_process_that_started_it(server, frame_port):
 def test_firmware_is_served_with_the_digests_the_board_checks(server):
     """The M4 pulls its own code.py: bytes, an ETag to remember, and an
     adler32 it can recompute without hashlib."""
-    on_disk = (ROOT / "boards" / "matrixportal-m4" / "code.py").read_bytes()
+    source = (ROOT / "boards" / "matrixportal-m4" / "code.py").read_text()
+    on_disk = strip_source(source).encode()
     status, hdrs, body = call(server, "GET", "/firmware/m4/code.py")
     assert status == 200
     assert body == on_disk
@@ -1887,3 +1890,48 @@ def test_a_board_says_why_its_self_update_failed(server):
         assert "error" not in panel_firmware(server)
     finally:
         board.close()
+
+
+def test_firmware_goes_out_stripped_because_the_board_has_no_room_for_prose(server):
+    """Measured on the real M4: the 66493-byte build raised MemoryError in
+    gifio.OnDiskGif on every slot -- hard boot and soft reload -- where the
+    34400-byte strip of the same source plays at 16.7 fps. CircuitPython
+    compiles code.py into the same 192 KB heap the gif decoder needs ~24 KB of,
+    so comments and docstrings are not free on the wire."""
+    source = (ROOT / "boards" / "matrixportal-m4" / "code.py").read_text()
+    body = call(server, "GET", "/firmware/m4/code.py")[2]
+    assert len(body) < len(source.encode()) * 0.75
+    text = body.decode()
+    assert "#" not in text.split("\n")[0]  # no shebang-comment leftovers
+    assert '"""' not in text                # no docstrings survive
+    compile(text, "code.py", "exec")        # and it is still the program
+
+    # The board verifies what it wrote with the digests in the headers, so they
+    # describe the stripped bytes, not the repo's.
+    status, hdrs, _ = call(server, "GET", "/firmware/m4/code.py")
+    assert int(hdrs["X-Firmware-Bytes"]) == len(body)
+    assert int(hdrs["X-Firmware-Adler32"]) == zlib.adler32(body) & 0xFFFFFFFF
+
+
+def test_stripping_keeps_every_statement_it_cannot_prove_unnecessary():
+    """The strip is allowed to lose a reader's prose and nothing else: a
+    docstring that IS a function body stays (removing it is a SyntaxError),
+    and code inside strings is untouched."""
+    src = ('"""module doc"""\n'
+           "import sys  # trailing\n"
+           "\n"
+           "def only_doc():\n"
+           '    """kept: this is the whole body"""\n'
+           "\n"
+           "def real(x):\n"
+           '    """dropped"""\n'
+           "    s = '# not a comment'\n"
+           "    return s, x\n")
+    out = strip_source(src)
+    assert "module doc" not in out and "dropped" not in out
+    assert "kept: this is the whole body" in out
+    assert "'# not a comment'" in out and "# trailing" not in out
+    ns: dict = {}
+    exec(compile(out, "<t>", "exec"), ns)
+    assert ns["real"](1) == ("# not a comment", 1)
+    assert ns["only_doc"]() is None

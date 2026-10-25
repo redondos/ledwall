@@ -2094,22 +2094,35 @@ kubectl -n visuals logs deploy/led-visualsgen --since=60s | grep probe=mac
 
 ## Device maintenance
 
-- **Update `code.py`**: copy to `/Volumes/CIRCUITPY/` and `sync`; CircuitPython
-  auto-reloads. No reset needed. The S3 can also take `deploy.sh push` over
+- **Update `code.py`**: the repo copy is **not** what goes on a board. The M4
+  compiles `code.py` into the same 192 KB heap its gif decoder needs ~24 KB of,
+  and comments and docstrings are heap: measured 2026-10-25, the 66493-byte
+  build raised `MemoryError: memory allocation failed, allocating 24024 bytes`
+  in `gifio.OnDiskGif` on every slot, hard boot and soft reload alike, and
+  dropped to the REPL — dark, off the network, USB-only recovery. The same
+  source stripped (34400 bytes) plays at 16.7 fps. So strip on the way in:
+  ```sh
+  python3 -m ledwall.firmware boards/matrixportal-m4/code.py > /Volumes/CIRCUITPY/code.py && sync
+  ```
+  `ledwall/firmware.py:strip_source` removes comments and docstrings and
+  nothing else, and compiles the result before returning it. CircuitPython
+  auto-reloads; no reset needed. The S3 can also take `deploy.sh push` over
   WiFi (native networking, web-workflow HTTP server). The M4 has no server
   side at all — its ESP32 is a SPI co-processor — so **it updates itself
   instead**: `fw_check()` asks `GET /firmware/64x32/code.py` with the ETag it
   installed last, 30 s after its first successful connect and hourly after
   that, verifies length and Adler-32 over the bytes it wrote, keeps the old
-  file as `/code.py.bak` and reloads into the new one. A build that cannot
+  file as `/code.py.bak` and hard-resets into the new one. A build that cannot
   reach a healthy state three boots running is rolled back by `boot.py`.
   **Rebuilding the image is therefore how the M4 gets new firmware**; the
   cable is the recovery path, not the delivery path.
 - **Serve firmware for a self-update**: `GET /firmware/<panel>/code.py` returns
-  the `boards/` copy baked into the image with an `ETag`, `X-Firmware-Adler32`
-  and `X-Firmware-Bytes`, and answers `If-None-Match` with a 304 — so the image
-  is the firmware's delivery channel, and rebuilding it is how a board gets new
-  code. `GET /firmware` lists what the running image carries.
+  the `boards/` copy baked into the image, stripped as above, with an `ETag`,
+  `X-Firmware-Adler32` and `X-Firmware-Bytes` over **the bytes it sends** (the
+  board verifies its flash against them), and answers `If-None-Match` with a
+  304 — so the image is the firmware's delivery channel, and rebuilding it is
+  how a board gets new code. `GET /firmware` lists what the running image
+  carries.
 - **Restart a board without walking over**: `POST /p/<panel>/reboot` relays a
   line down the held `/stream`. The default (`{"hard": false}`) is `reload` —
   `supervisor.reload()`, `code.py` again in place, `boot.py` untouched, back in
