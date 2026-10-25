@@ -934,9 +934,12 @@ def fw_check():
 def fw_mark_healthy():
     """Clear boot.py's rollback counter once this code.py has proved it runs.
 
-    "Runs" means it reached a steady carousel with the network up, which is
-    exactly the state a bad update would not reach. Called from the service
-    tick, so it costs one comparison per second.
+    "Runs" means it is putting frames on the panel: the state a bad update
+    cannot reach, and the only one every boot shares -- a board with no wifi,
+    or with a Mac holding its flash, never opens a stream at all. Called
+    from the frame loops (run_gif's 5 s stats block, black_hold's idle) and
+    from the service tick; all three short-circuit on the first global read
+    once the mark is in.
     """
     global fw_healthy
     if fw_healthy or nvm is None:
@@ -1454,6 +1457,12 @@ def run_gif(gif):
             fps_shown = 0
             fps_worst = fps_late = 0.0
             fps_t = now
+            # Playing frames is the proof boot.py's counter wants, and this
+            # is the only hook that sees it on a server-off boot: a gif loops
+            # forever, so the carousel head runs once at ~2 s and the service
+            # tick never fires at all. Measured nvm[3] climbing 1 -> 2 across
+            # two USB boots with the mark at the carousel head instead.
+            fw_mark_healthy()
 
 
 def black_hold():
@@ -1476,6 +1485,12 @@ def black_hold():
             if srv_jump or srv_got_ctl:
                 return 2
             continue
+        # A dark panel still counts: the file imported, the matrix is up and
+        # this loop is running it. Without this a board parked on black with
+        # the server off (no wifi, or a Mac holding the flash) would never
+        # clear nvm[3] either. Twenty short-circuited calls a second against
+        # a 50 ms sleep.
+        fw_mark_healthy()
         time.sleep(0.05)
 
 
@@ -1528,17 +1543,6 @@ def gif_mode():
     announced = -1
     while True:
         slots = build_slots()
-        if srv_state < 0:
-            # A server-off boot (USB attached, no wifi, no SSID) still proves
-            # this code.py runs, which is all boot.py's counter asks of it.
-            # fw_mark_healthy otherwise lives only in stream_service, which
-            # these boots never reach: a board left plugged into a Mac
-            # incremented nvm[3] every boot with no way to clear it, and the
-            # third one would have restored code.py.bak over a firmware that
-            # was never at fault. Found at nvm[3] = 1 on a board that had
-            # just updated itself perfectly. Once per slot change, not per
-            # frame; the mark still waits out FW_FIRST_CHECK_S.
-            fw_mark_healthy()
         # A relayed command outranks a fresh bake: it is someone asking, now,
         # for this slot. Taken here, between frames, because the gif playing
         # has its file open and gifio may only be torn down at a boundary.
