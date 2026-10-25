@@ -256,6 +256,11 @@ reset_mode = None  # "reload" or "reboot" asked for over the stream, performed
 fw_etag = None  # last firmware etag installed, from /code.etag
 fw_next = 0.0  # monotonic of the next self-update check (0 = not scheduled)
 fw_healthy = False  # this code.py has run long enough to clear nvm[3]
+fw_error = None  # why the last self-update did not install, sent on connect.
+#   Reading this before it exists is a NameError, and stream_connect reads it
+#   on EVERY connect: missing here (0.11.3-0.12.0) it took the M4 off the
+#   network entirely while the panel kept playing, which is the hardest kind
+#   of break to see from the server.
 srv_rxbuf = bytearray(256)
 srv_rxmv = memoryview(srv_rxbuf)
 srv_line = bytearray(96)  # current partial event line
