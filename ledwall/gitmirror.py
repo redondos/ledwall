@@ -146,11 +146,20 @@ class GitMirror:
         # A file this mirror put on the branch and no longer holds has been
         # deleted at the source, and the branch has to say so: a pull request
         # claiming a visual exists when the server dropped it is a small lie
-        # that costs the whole mechanism its credibility. Only paths under the
-        # mirrored prefixes are candidates — everything else on the branch
-        # belongs to the repository, not to us.
+        # that costs the whole mechanism its credibility.
+        #
+        # Two guards on what may be deleted, and the second one is load-bearing.
+        # Under the mirrored prefixes only — the rest of the repository is not
+        # ours. *And* not present on the base branch: `fx/aurora.py`,
+        # `fx/README.md` and the other seed files sit under those same prefixes
+        # and reach this branch by inheritance from main, not from any sync.
+        # Without that check the first prune proposed deleting the whole seed
+        # set, which is exactly the kind of damage an unattended push should
+        # never be able to suggest (seen for real on the first run, 0.8.8).
+        inherited = self._tree_entries(self._commit_tree(self._ref_sha(self.base)))
         gone = sorted(p for p in entries
-                      if p.startswith(self.prefixes) and p not in files)
+                      if p.startswith(self.prefixes)
+                      and p not in files and p not in inherited)
         result = {
             "changed": changed,
             "removed": gone,

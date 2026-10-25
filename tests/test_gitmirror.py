@@ -339,6 +339,20 @@ def test_one_changed_file_makes_exactly_one_commit(github, mirror):
     assert routes(github, "POST").count(("POST", "/git/blobs")) == 1
 
 
+def test_a_file_inherited_from_the_base_is_never_pruned(github, mirror):
+    """The seed sets live under the same prefixes and reach this branch from
+    main, not from a sync. Pruning them is the one mistake an unattended push
+    must not be able to propose — the first real prune did exactly that."""
+    seed = "fx/aurora.py"
+    tree = github.put_tree({**github.trees[github.commits[github.refs[BASE]]["tree"]],
+                            seed: github.put_blob(b"# the seed effect\n")})
+    github.refs[BASE] = github.put_commit(tree, [github.refs[BASE]], "seed effect on main")
+    mirror.sync({"live/42.py": b"b\n"}, "mirror a script")
+    result = mirror.sync({"live/42.py": b"b\n"}, "nothing new")
+    assert result["removed"] == []                       # the seed stays
+    assert github.files_at(BRANCH)[seed] == b"# the seed effect\n"
+
+
 def test_a_file_the_server_dropped_is_removed_from_the_branch(github, mirror):
     """A pull request that claims a visual exists after the server deleted it
     is a lie about the thing being reviewed, so a vanished file becomes a
@@ -502,6 +516,10 @@ def test_the_endpoint_sequence_of_a_one_file_sync(github, mirror):
         ("POST", "/git/refs"),
         ("GET", f"/git/commits/{github.commits[github.refs[BRANCH]]['parents'][0]}"),
         ("GET", f"/git/trees/{github.commits[github.refs[BASE]]['tree']}"),
+        # the base's tree again: what came from main is never pruned
+        ("GET", f"/git/ref/heads/{BASE}"),
+        ("GET", f"/git/commits/{github.refs[BASE]}"),
+        ("GET", f"/git/trees/{github.commits[github.refs[BASE]]['tree']}"),
         ("POST", "/git/blobs"),
         ("POST", "/git/trees"),
         ("POST", "/git/commits"),
@@ -516,6 +534,9 @@ def test_the_endpoint_sequence_of_a_one_file_sync(github, mirror):
         ("GET", f"/git/ref/heads/{BRANCH}"),
         ("GET", f"/git/commits/{github.commits[github.refs[BRANCH]]['parents'][0]}"),
         ("GET", f"/git/trees/{github.commits[github.commits[github.refs[BRANCH]]['parents'][0]]['tree']}"),
+        ("GET", f"/git/ref/heads/{BASE}"),
+        ("GET", f"/git/commits/{github.refs[BASE]}"),
+        ("GET", f"/git/trees/{github.commits[github.refs[BASE]]['tree']}"),
         ("POST", "/git/blobs"),
         ("POST", "/git/trees"),
         ("POST", "/git/commits"),
