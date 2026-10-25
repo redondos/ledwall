@@ -371,14 +371,16 @@ SLOT_FPS = (2, 20)
 SLOT_COLORS = (8, 256)
 SLOT_DEFAULTS = {"seconds": 8.0, "fps": 10, "colors": 64}
 SLOT_CROSSFADE_S = 0.5
-# A board that took a slot restarts itself (0.12.2 firmware: two ~100 KB
-# downloads leave its 192 KB heap too fragmented to open any gif again), and
-# the restart costs a fresh WiFi association before it can report. Measured
-# 2026-10-25 on the M4: the pull lands in ~14 s, the report that proves it
-# arrives ~25 s after the request. 20 s answered 202 for an install that had
-# in fact succeeded, which is the one answer this endpoint must never give.
-SLOT_WAIT_DEFAULT_S = 45.0
-SLOT_WAIT_MAX_S = 90.0
+# Sized to the slowest install that still succeeds, because answering "queued"
+# for something already on the flash sends someone hunting a failure that is
+# not there. Three costs stack, all measured on the M4 on 2026-10-25: a
+# ~100 KB body over the mesh (15-40 s, and 0.13.1 retries it once after a
+# short read), the reload a slot write now forces (two such downloads leave
+# the 192 KB heap too fragmented to open any gif), and the fresh WiFi
+# association that reload costs before the board can report at all (~11 s).
+# Observed worst landing, retry included: 53 s from request to proof.
+SLOT_WAIT_DEFAULT_S = 75.0
+SLOT_WAIT_MAX_S = 150.0
 
 
 def slot_number(body: dict, key: str, bounds: tuple, integer: bool):
