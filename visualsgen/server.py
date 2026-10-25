@@ -1669,6 +1669,11 @@ class Store:
         # fresh report from the one it started with).
         self.fetched: dict | None = None
         self.slots_seq = 0
+        # The firmware the board says it is running: {"etag", "at"} from the
+        # X-Firmware header on its last /stream connect. None on a board that
+        # has never self-updated — it has no ETag to name, and guessing one
+        # from the image would report an update that never happened.
+        self.firmware: dict | None = None
         # The replaceable carousel files this panel carries, as opposed to
         # `slots` above, which is what the board says it is actually holding.
         self.gifs = GifSlots(panel, data_dir)
@@ -1736,6 +1741,7 @@ class Store:
         out["streams"] = self.streams
         out["knobs"] = self.knobs
         out["fetched"] = self.fetched
+        out["firmware"] = self.firmware_status()
         out["current"] = self.current()
         out["now"] = self.now()
         out["stream"] = self.streamer.status()
@@ -1744,6 +1750,29 @@ class Store:
         # that is assembled after the libraries are loaded.
         runner = getattr(self, "scene_runner", None)
         out["scene"] = runner.status() if runner else None
+        return out
+
+    def firmware_status(self) -> dict:
+        """What code.py the panel is running against what this image carries.
+
+        The comparison is between two ETags of the same file served by the
+        same route, so `current` is exact: it is the board handing back the
+        tag it stored when it installed the bytes. A board that has never
+        reported says so (`running: null`) instead of being assumed current
+        — the pre-self-update firmware sends no header, and calling that
+        up to date would hide exactly the board that needs the USB cable.
+        """
+        running = self.firmware["etag"] if self.firmware else None
+        available = firmware_etag(self.panel)
+        out = {"running": running, "available": available,
+               "current": bool(running) and running == available,
+               "reported_at": self.firmware["at"] if self.firmware else None}
+        if running is None:
+            out["note"] = (f"{self.panel.id} has never sent X-Firmware: either "
+                           f"its firmware predates self-update or it has not "
+                           f"reconnected since it was flashed by hand")
+        elif available is None:
+            out["note"] = f"this image carries no firmware for {self.panel.id}"
         return out
 
     # ---- writes ------------------------------------------------------------
@@ -1814,6 +1843,15 @@ class Store:
         with self.change:
             self.fetched = {"etag": etag, "at": _now_iso()}
             self.change.notify_all()
+
+    def note_firmware(self, header: str):
+        """Record the ETag of the code.py the board says it is running (its
+        X-Firmware header, sent on every /stream connect). Kept verbatim and
+        not parsed: it is this server's own ETag handed back, and string
+        equality against the image's is the whole question being asked."""
+        tag = header.strip()
+        with self.change:
+            self.firmware = {"etag": tag, "at": _now_iso()} if tag else None
 
     def current(self) -> dict | None:
         """The slot the board says it is on, or None without a report."""
@@ -2435,6 +2473,15 @@ PRESET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,47}")
 SHOW_WAIT_DEFAULT_S = 8.0
 SHOW_WAIT_MAX_S = 30.0
 
+# Restarting the board from here. A `reload` re-runs code.py in place (~2 s
+# on the M4) and a `reboot` re-runs boot.py and the whole radio bring-up
+# (~6 s); both then have to rejoin WiFi and reconnect before the server can
+# see anything, so the defaults are those times with room for a slow DHCP
+# lease rather than the board's own stopwatch.
+REBOOT_WAIT_DEFAULT_S = 30.0
+REBOOT_HARD_WAIT_DEFAULT_S = 45.0
+REBOOT_WAIT_MAX_S = 120.0
+
 
 def pattern_knob_schema(name: str) -> dict:
     """The bake parameters as a knob schema, so a `pattern` show carries its
@@ -2872,6 +2919,31 @@ def firmware_file(panel: Panel) -> tuple[bytes, str, int]:
     return data, hit[1], hit[2]
 
 
+def firmware_etag(panel: Panel) -> str | None:
+    """The ETag of the code.py this image carries for a panel, None when it
+    carries none.
+
+    Separate from firmware_file because every GET /status asks, and only for
+    the tag: a (mtime, size) hit on the memo answers from a stat, instead of
+    reading 60 KB off the PVC to hash bytes nothing is going to send.
+    """
+    if panel.id not in FIRMWARE_FILES:
+        return None
+    path = FIRMWARE_ROOT / FIRMWARE_FILES[panel.id]
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    with _firmware_lock:
+        hit = _firmware_digests.get(path)
+    if hit is not None and hit[0] == (st.st_mtime_ns, st.st_size):
+        return hit[1]
+    try:
+        return firmware_file(panel)[1]
+    except ApiError:
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "led-visualsgen/" + ledwall.__version__
@@ -3044,7 +3116,9 @@ class Handler(BaseHTTPRequestHandler):
                         "knob": self._post_knob,
                         "scene": self._post_scene,
                         "show": self._post_show,
-                        "gifs": self._post_gifs})
+                        "gifs": self._post_gifs,
+                        "reboot": self._post_reboot,
+                        "firmware": self._post_firmware})
 
     def do_PUT(self):
         self._dispatch({}, {"current.gif": self._put_gif})
@@ -3112,6 +3186,9 @@ class Handler(BaseHTTPRequestHandler):
         knobs = self.headers.get("X-Knobs")
         if knobs is not None:  # absent (older firmware) leaves the mirror alone
             store.note_knobs(knobs)
+        running = self.headers.get("X-Firmware")
+        if running is not None:  # absent = never self-updated; do not guess
+            store.note_firmware(running)
         client_etag = self.headers.get("If-None-Match")
         self.send_response(200)
         self.send_header("Content-Type", "text/x-led-stream")
@@ -3214,6 +3291,153 @@ class Handler(BaseHTTPRequestHandler):
         if len(cmd) > 96 or not all(32 <= ord(c) < 127 for c in cmd):
             raise ApiError(400, "cmd must be printable ASCII, at most 96 chars")
         self._json(202, store.control(cmd))
+
+    def _refuse_without_control(self, store: Store, line: str):
+        """Refuse a line the board would drop on the floor.
+
+        A board holding a /stream that has never sent X-Slots is running
+        firmware older than the control channel: its line handler knows
+        PING/NEW/BYE and logs everything else as `srv: stream? …`. Queueing
+        for it answers "accepted" and does nothing, which is worse than a
+        refusal that names the USB cable — and a restart verb is exactly
+        where that silence would be read as a board that failed to come up.
+        """
+        with store.change:
+            if store.slots is None and store.streams:
+                raise ApiError(400, f"{store.panel.id} reports no slots, so it has "
+                                    f"no control channel: its firmware takes only "
+                                    f"NEW/BYE and would ignore `{line}`. Restart it "
+                                    f"at the board (RESET, or microcontroller.reset() "
+                                    f"from a USB REPL) and flash firmware that "
+                                    f"self-updates")
+
+    def _relay_restart(self, store: Store, line: str, wait_s: float) -> dict:
+        """Queue a restart verb on the held stream and wait for the board.
+
+        A restart is the one command that cannot be acknowledged: the board
+        drops the stream in the middle of acting on it, and anything it said
+        first would only prove it read the line. So the evidence is the
+        return trip — a *fresh* X-Slots report, newer than the one we
+        started with, which nothing but a booted board back on WiFi can
+        send. Same refusals as a show: a line queued with nobody listening
+        would restart the panel at an arbitrary later moment.
+        """
+        self._refuse_without_control(store, line)
+        t0 = time.monotonic()
+        with store.change:
+            seq0 = store.slots_seq
+            if store.streams == 0:
+                raise ApiError(409, f"{store.panel.id} holds no /stream right now "
+                                    f"(off, on USB, or reconnecting); nothing to "
+                                    f"relay `{line}` to — a board that is not "
+                                    f"talking has nothing to restart")
+            store.ctl_queue.append(line)
+            store.change.notify_all()
+
+            def landed() -> bool:
+                return store.slots_seq > seq0
+
+            store.change.wait_for(landed, timeout=max(0.0, wait_s))
+            ok = landed()
+            evidence = {"waited_s": round(time.monotonic() - t0, 2),
+                        "slots_reported_since": ok,
+                        # Not `streams`: the board's reconnect parses its
+                        # headers (and bumps the report) before the new hold
+                        # is counted, so a landed restart can read 0 holds.
+                        "slots_at": store.slots_at}
+        return {"queued": [line], "landed": ok, "evidence": evidence}
+
+    def _post_reboot(self, store: Store):
+        """Restart the board's firmware from here.
+
+        Body: {"hard": false} (the default) relays `reload` — the board
+        calls supervisor.reload(), which re-runs code.py in place and leaves
+        boot.py alone, so it is back in about two seconds. {"hard": true}
+        relays `reboot` — microcontroller.reset(), the full power-on path:
+        boot.py runs again (the only way to change what it set up) and the
+        rollback counter gets its exercise. `wait` is how long to wait for
+        the board to come back (default 30 s soft / 45 s hard, 0 = don't).
+        200 with how long it took, 202 while it may still be booting.
+        """
+        # An empty POST is the ordinary case from a phone, and the default it
+        # means — the soft reload — is the one that cannot cost a boot.py.
+        length = self.headers.get("Content-Length", "0").strip()
+        raw = self._read_body(MAX_JSON_BYTES) if length not in ("", "0") else b"{}"
+        try:
+            body = json.loads(raw)
+        except ValueError as exc:
+            raise ApiError(400, "body is not JSON") from exc
+        if not isinstance(body, dict):
+            raise ApiError(400, 'body wants {"hard": true|false}')
+        hard = body.get("hard", False)
+        if not isinstance(hard, bool):
+            raise ApiError(400, '"hard" must be true (microcontroller.reset: '
+                                'boot.py runs again, ~6 s) or false '
+                                '(supervisor.reload: code.py only, ~2 s)')
+        wait = body.get("wait", REBOOT_HARD_WAIT_DEFAULT_S if hard
+                        else REBOOT_WAIT_DEFAULT_S)
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)) \
+                or not 0 <= wait <= REBOOT_WAIT_MAX_S:
+            raise ApiError(400, f"wait must be a number of seconds, "
+                                f"0..{REBOOT_WAIT_MAX_S:g}")
+        line = "reboot" if hard else "reload"
+        result = {"panel": store.panel.id, "hard": hard, "command": line}
+        result.update(self._relay_restart(store, line, float(wait)))
+        # Read after the wait: a board that came back on new code reports the
+        # ETag it is now running, which is the point of a reboot after an
+        # update landed.
+        result["firmware"] = store.firmware_status()
+        if not result["landed"]:
+            result["note"] = (
+                f"{store.panel.id} has not reconnected within {wait:g} s; it may "
+                f"still be booting ("
+                f"{'boot.py runs again, then WiFi' if hard else 'code.py restarts'})"
+                f" — poll GET /p/{store.panel.id}/status (streams, slots_at)")
+        self._json(200 if result["landed"] else 202, result)
+
+    def _post_firmware(self, store: Store):
+        """Make the board run its self-update check now.
+
+        Body: {"check": true}. The board asks GET /firmware/<panel>/code.py
+        hourly by itself; this is for the minutes after a rebuild, when
+        waiting out that hour to find out whether the new code.py works is
+        the entire cost. When the board already reports this image's ETag
+        nothing is relayed: the hourly poll is a conditional GET and cheap,
+        but a check that can only answer 304 is a round trip to the board
+        for no reason — and 200 saying "already on it" is the better answer.
+        """
+        try:
+            body = json.loads(self._read_body(MAX_JSON_BYTES))
+        except ValueError as exc:
+            raise ApiError(400, "body is not JSON") from exc
+        if not isinstance(body, dict) or body.get("check") is not True:
+            raise ApiError(400, 'body wants {"check": true}: the only thing this '
+                                'route does is bring the board\'s hourly firmware '
+                                'check forward to now')
+        fw = store.firmware_status()
+        result = {"panel": store.panel.id, "firmware": fw}
+        if fw["available"] is None:
+            raise ApiError(404, f"this image carries no firmware for "
+                                f"{store.panel.id}; GET /firmware lists what it "
+                                f"has, so the check would 404 on the board")
+        if fw["current"]:
+            result["relayed"] = False
+            result["note"] = (f"{store.panel.id} already runs {fw['available']}, "
+                              f"the code.py this image carries; nothing to fetch. "
+                              f"POST /p/{store.panel.id}/reboot restarts it on the "
+                              f"code it has")
+            self._json(200, result)
+            return
+        self._refuse_without_control(store, "update")
+        result.update(store.control("update"))
+        result["relayed"] = True
+        was = fw["running"] or "no firmware it can name (it has never self-updated)"
+        result["note"] = (f"{store.panel.id} reports {was}, this image offers "
+                          f"{fw['available']}; the board downloads, verifies the "
+                          f"length and adler32, keeps the old file as /code.py.bak "
+                          f"and reloads on its own — poll GET /p/{store.panel.id}"
+                          f"/status (firmware)")
+        self._json(202, result)
 
     def _fx(self):
         self._json(200, {"fx": self.fx})

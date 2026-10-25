@@ -139,7 +139,8 @@ def jcall(server, method, path, body=None, headers=None):
 class FakeBoard:
     """Holds /p/<panel>/stream like the S3 firmware and reads line events."""
 
-    def __init__(self, server, panel="s3", etag=None, slots=SLOTS, knobs=None):
+    def __init__(self, server, panel="s3", etag=None, slots=SLOTS, knobs=None,
+                 firmware=None):
         self.sock = socket.create_connection(("127.0.0.1", server.port), timeout=10)
         req = (f"GET /p/{panel}/stream HTTP/1.1\r\nHost: x\r\n"
                f"X-Flash-Free: 2000000\r\n")
@@ -149,6 +150,8 @@ class FakeBoard:
             req += f"X-Slots: {slots}\r\n"
         if knobs is not None:  # the S3 sends it always, empty after a reboot
             req += f"X-Knobs: {knobs}\r\n"
+        if firmware is not None:  # the ETag of the code.py it self-installed
+            req += f"X-Firmware: {firmware}\r\n"
         if etag:
             req += f"If-None-Match: {etag}\r\n"
         self.sock.sendall((req + "\r\n").encode())
@@ -1695,3 +1698,160 @@ def test_a_slot_needs_a_board_holding_the_stream(server):
     assert "offline.gif is stored here" in body["error"]
     assert slot_rows(server)["offline"]["on_board"] is False
     server.bakery.stores["m4"].gifs.drop("offline")
+
+
+# ---- remote restart, and which firmware a board is running ------------------
+
+def image_firmware_etag(server, panel="m4"):
+    """The ETag of the code.py this image would hand that board."""
+    listed = jcall(server, "GET", "/firmware")[2]["firmware"]
+    return next(f["etag"] for f in listed if f["panel"] == panel)
+
+
+def panel_firmware(server, panel="m4"):
+    return jcall(server, "GET", f"/p/{panel}/status")[2]["firmware"]
+
+
+def test_a_reboot_lands_when_the_board_comes_back(server):
+    """A restart is the one command that cannot be acknowledged — the board
+    drops the stream while acting on it — so landing is the return trip: a
+    second X-Slots report, which only a booted board on WiFi can send."""
+    board = m4_board(server)
+    out = {}
+
+    def board_acts():
+        out["line"] = ctl_line(board)
+        board.close()
+        time.sleep(0.3)
+        out["second"] = m4_board(server)
+
+    t = threading.Thread(target=board_acts)
+    t.start()
+    status, _, body = jcall(server, "POST", "/p/m4/reboot",
+                            {"hard": False, "wait": 10})
+    t.join()
+    try:
+        assert status == 200, body
+        assert out["line"] == "CTL reload"
+        assert body["command"] == "reload" and body["queued"] == ["reload"]
+        assert body["hard"] is False and body["landed"] is True
+        assert body["evidence"]["slots_reported_since"] is True
+        assert body["evidence"]["waited_s"] < 10
+    finally:
+        out["second"].close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_a_hard_reboot_relays_the_verb_that_reruns_boot_py(server):
+    """`reboot` is microcontroller.reset(): boot.py runs again and the
+    rollback counter gets its exercise. Nothing reconnects inside the wait
+    here, so the answer has to be a 202 that says it may still be booting."""
+    board = m4_board(server)
+    try:
+        status, _, body = jcall(server, "POST", "/p/m4/reboot",
+                                {"hard": True, "wait": 0})
+        assert status == 202, body
+        assert ctl_line(board) == "CTL reboot"
+        assert body["command"] == "reboot" and body["hard"] is True
+        assert body["landed"] is False and "booting" in body["note"]
+        assert "boot.py" in body["note"]
+        assert jcall(server, "POST", "/p/m4/reboot", {"hard": "yes"})[0] == 400
+        assert jcall(server, "POST", "/p/m4/reboot", {"wait": 999})[0] == 400
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_a_reboot_needs_a_board_holding_the_stream(server):
+    """Nobody listening means the line would fire at an arbitrary later
+    moment — restarting the panel in the middle of an evening."""
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+    status, _, body = jcall(server, "POST", "/p/m4/reboot", {"wait": 0})
+    assert status == 409, body
+    assert "holds no /stream" in body["error"]
+
+
+def test_a_reboot_refuses_a_board_with_no_control_channel(server):
+    """The pre-self-update M4 holds a stream and ignores every line but
+    NEW/BYE. Queueing `reload` for it would read as accepted and do nothing,
+    which is the worst possible answer about a board that may be down."""
+    store = server.bakery.stores["m4"]
+    etag = jcall(server, "GET", "/p/m4/status")[2]["etag"]
+    board = FakeBoard(server, panel="m4", slots=None, etag=etag)
+    reported, store.slots = store.slots, None  # as if it had never reported
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] >= 1)
+        status, _, body = jcall(server, "POST", "/p/m4/reboot", {"wait": 0})
+        assert status == 400, body
+        assert "no control channel" in body["error"] and "RESET" in body["error"]
+    finally:
+        store.slots = reported
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_status_says_which_firmware_the_board_is_running(server):
+    """X-Firmware is the board handing back the ETag of the code.py it
+    installed: the only way to tell a board that took the last rebuild from
+    one still running the build before it."""
+    store = server.bakery.stores["m4"]
+    store.firmware = None  # a board that has never self-updated sends nothing
+    available = image_firmware_etag(server)
+    fw = panel_firmware(server)
+    assert fw["running"] is None and fw["available"] == available
+    assert fw["current"] is False and "never" in fw["note"]
+
+    etag = call(server, "GET", "/p/m4/current.gif")[1].get("ETag")
+    board = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots(),
+                      firmware=available)
+    try:
+        assert wait_for(lambda: panel_firmware(server)["running"] == available)
+        fw = panel_firmware(server)
+        assert fw["current"] is True and fw["reported_at"]
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+    board = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots(),
+                      firmware='"an-older-build"')
+    try:
+        assert wait_for(lambda: panel_firmware(server)["running"] == '"an-older-build"')
+        fw = panel_firmware(server)
+        assert fw["available"] == available and fw["current"] is False
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_a_firmware_check_is_not_relayed_to_a_board_already_on_this_build(server):
+    """The hourly poll is a conditional GET and costs nothing; a check that
+    can only answer 304 still costs a round trip to the board, and saying
+    "already on it" is the more useful answer."""
+    store = server.bakery.stores["m4"]
+    available = image_firmware_etag(server)
+    etag = call(server, "GET", "/p/m4/current.gif")[1].get("ETag")
+    board = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots(),
+                      firmware=available)
+    try:
+        assert wait_for(lambda: panel_firmware(server)["current"] is True)
+        status, _, body = jcall(server, "POST", "/p/m4/firmware", {"check": True})
+        assert status == 200, body
+        assert body["relayed"] is False and body["firmware"]["current"] is True
+        assert store.ctl_queue == []  # nothing went down the stream
+        assert jcall(server, "POST", "/p/m4/firmware", {})[0] == 400
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+    # A board on an older build is told to go and look now.
+    board = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots(),
+                      firmware='"an-older-build"')
+    try:
+        assert wait_for(lambda: panel_firmware(server)["running"] == '"an-older-build"')
+        status, _, body = jcall(server, "POST", "/p/m4/firmware", {"check": True})
+        assert status == 202, body
+        assert body["relayed"] is True and body["queued"] == "update"
+        assert ctl_line(board) == "CTL update"
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)

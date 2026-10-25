@@ -1469,6 +1469,91 @@
      has one button that says what it does, and the budget is on screen before
      anyone fills it. Slot 0 is black and is synthesised by the board rather
      than stored, so it is not a file here and can never be replaced. */
+
+  /* The firmware line and the two restart verbs. `reload` restarts code.py in
+     about two seconds; `reboot` is a hard reset that re-runs boot.py, which is
+     the only path that exercises the firmware rollback — so it says which it
+     is rather than offering one vague "restart". Both are armed twice, like
+     every destructive verb here. */
+  function boardRow(id) {
+    const box = el("div", "group");
+    const fw = (state.status[id] || {}).firmware || {};
+    const short = (e) => String(e || "").replace(/"/g, "").slice(0, 8);
+    box.appendChild(el("p", "note", !fw.running
+      ? (fw.note || "this board has not said which firmware it runs")
+      : fw.current
+        ? "firmware " + short(fw.running) + " \u00b7 current"
+        : "firmware " + short(fw.running) + " \u00b7 the server offers "
+          + short(fw.available) + ", which it will fetch on its next check"));
+    const row = el("div", "under");
+    const verb = (key, label, armedLabel, body, human) => {
+      const b = el("button", "link",
+        state.armed === "board:" + key + ":" + id ? armedLabel : label);
+      b.type = "button";
+      b.addEventListener("click", () => boardCommand(id, key, body, human));
+      row.appendChild(b);
+    };
+    verb("reload", "restart the software", "restart again to confirm",
+         { hard: false }, "restarted");
+    verb("reboot", "hard reboot", "reboot again to confirm",
+         { hard: true }, "rebooted");
+    if (!fw.current && fw.running) {
+      const b = el("button", "link", "fetch firmware now");
+      b.type = "button";
+      b.addEventListener("click", () => checkFirmware(id));
+      row.appendChild(b);
+    }
+    box.appendChild(row);
+    return box;
+  }
+
+  async function boardCommand(id, key, body, human) {
+    const armed = "board:" + key + ":" + id;
+    if (state.armed !== armed || Date.now() - state.armedAt > ARM_MS) {
+      state.armed = armed;
+      state.armedAt = Date.now();
+      said(id, key === "reboot"
+        ? "hard reboot runs boot.py again and takes a few seconds \u2014 tap again"
+        : "restart the board's software? tap again");
+      renderLibrary();
+      return;
+    }
+    state.armed = "";
+    said(id, key === "reboot" ? "rebooting \u2026" : "restarting \u2026");
+    renderLibrary();
+    const r = await post(id, "/reboot", body);
+    if (!r) return;
+    if (r.status === 200) said(id, panelLabel(id) + " " + human + " and came back");
+    else if (r.status === 202) said(id, (r.body && r.body.note) || "still coming back");
+    else said(id, (r.body && r.body.error) || "could not restart it", true);
+    setTimeout(refreshStatus, 1500);
+  }
+
+  async function checkFirmware(id) {
+    said(id, "asking it to check \u2026");
+    const r = await post(id, "/firmware", { check: true });
+    if (!r) return;
+    if (r.status === 200 || r.status === 202) {
+      said(id, (r.body && r.body.note) || "firmware check queued");
+    } else {
+      said(id, (r.body && r.body.error) || "could not ask it to check", true);
+    }
+    setTimeout(refreshStatus, 3000);
+  }
+
+  /* A board verb is a POST with no interesting body and one failure mode
+     worth saying out loud: nothing answered at all. A restart waits for the
+     board to come back, so it gets the long timeout. */
+  async function post(id, path, body) {
+    const r = await api("/p/" + encodeURIComponent(id) + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }, SLOT_TIMEOUT_MS);
+    if (!r) said(id, "no reply from the server; nothing changed", true);
+    return r;
+  }
+
   function renderSlots(pane, id) {
     const data = state.gifs[id];
     if (!data) {
@@ -1499,6 +1584,12 @@
         ? " file" : " files")) + " \u00b7 " + fmtKb(data.used_bytes)
       + " used \u00b7 " + fmtKb(data.free_bytes)
       + " free \u00b7 slot 0 is black and is not a file"));
+
+    /* The board's own software is the other thing on that flash, and this is
+       the only pane about the flash. Restarting is also the move when a slot
+       will not take, so the verb belongs next to the slots rather than in a
+       settings page this UI does not have. */
+    pane.appendChild(boardRow(id));
 
     if (slots.length) {
       const ar = panelAr(id);

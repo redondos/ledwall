@@ -251,6 +251,8 @@ ctl_target = None  # carousel index a CTL line asked for, taken by gif_mode
 slot_queue = []  # ("pull"|"drop", name) relayed by the server, drained by
 #   stream_service where the open gif can be handed back first
 slot_dirty = False  # /gifs changed: reconnect so X-Slots re-reports it
+reset_mode = None  # "reload" or "reboot" asked for over the stream, performed
+#   by stream_service once the socket is closed cleanly
 fw_etag = None  # last firmware etag installed, from /code.etag
 fw_next = 0.0  # monotonic of the next self-update check (0 = not scheduled)
 fw_healthy = False  # this code.py has run long enough to clear nvm[3]
@@ -573,7 +575,7 @@ def ctl_apply(cmd):
     playing gif has the file open and the decoder may only be torn down at a
     frame boundary.
     """
-    global ctl_target
+    global ctl_target, reset_mode, fw_next
     parts = cmd.split()
     if not parts:
         return "err empty"
@@ -621,6 +623,19 @@ def ctl_apply(cmd):
         if (verb, name) not in slot_queue:
             slot_queue.append((verb, name))
         return "ok %s %s queued" % (verb, name)
+    if verb in ("reload", "reboot"):
+        # Queued for the same reason pull is: this runs inside the stream read
+        # loop, and resetting from here would drop the socket mid-line with
+        # the server still waiting on a reply it will never parse.
+        # stream_service closes the stream first, so the server sees a clean
+        # disconnect and starts waiting for the reconnect that is the evidence.
+        reset_mode = verb
+        return "ok %s queued" % verb
+    if verb == "update":
+        # Pull the hourly self-update check forward. Cheap: a 304 when the
+        # image has not changed, which is the normal answer.
+        fw_next = time.monotonic()
+        return "ok firmware check queued"
     # `fx`, `set`, `unset` and the rest of the S3's grammar reach here. Saying
     # so is better than a silent drop: the server turns a refusal into a 400.
     return "err %s is not supported on this board" % verb
@@ -994,6 +1009,11 @@ def stream_connect():
         # the server has no evidence a command landed and refuses to relay
         # one at all (it answers 400, "no control channel").
         req += "X-Slots: %s\r\n" % slots_report()
+        # Which code.py is actually running, so the server can say whether a
+        # self-update has been taken instead of inferring it from a log line.
+        # Absent on a board that has never updated itself.
+        if fw_etag:
+            req += "X-Firmware: %s\r\n" % fw_etag
         if srv_etag and srv_gif_present():
             req += "If-None-Match: %s\r\n" % srv_etag
         sk.send(bytes(req + "\r\n", "utf-8"))
@@ -1157,6 +1177,18 @@ def stream_service(release=None):
     elif time.monotonic() - srv_last_rx > STREAM_SILENCE_S:
         stream_close("silent %ds" % STREAM_SILENCE_S)
         srv_next = time.monotonic()
+    if reset_mode is not None:
+        # Close first so the server sees a clean disconnect and can start
+        # timing the reconnect, which is its only evidence the board came
+        # back. `reload` restarts code.py (~2 s, boot.py untouched); `reboot`
+        # is a hard reset that re-runs boot.py, which is what a firmware
+        # rollback needs. Neither returns.
+        stream_close("%s requested" % reset_mode)
+        print("srv: %s now" % reset_mode)
+        if reset_mode == "reload":
+            supervisor.reload()
+        else:
+            microcontroller.reset()
     fw_mark_healthy()
     # Last, and only with the stream settled: fw_check reloads on success, so
     # nothing after it would run. A download here costs the same frozen frames
