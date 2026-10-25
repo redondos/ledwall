@@ -875,6 +875,15 @@ def fw_check():
     fw_next = time.monotonic() + FW_CHECK_S
     if not flash_writable():
         return
+    # Make room first. The board has 192 KB of RAM and gc.mem_free() was
+    # measured drifting from ~66 KB to ~38 KB over five minutes of playback,
+    # so an hour-old process asking adafruit_requests for a 60 KB body is the
+    # one request most likely to hit MemoryError — which the broad except
+    # below would turn into a silent "check failed". The held stream is a
+    # socket and its buffers: dropping it costs one reconnect on the next
+    # tick, and an install reboots anyway.
+    stream_close("firmware check")
+    gc.collect()
     resp = None
     try:
         headers = {"Accept": "text/x-python"}
