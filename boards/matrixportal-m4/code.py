@@ -1528,6 +1528,17 @@ def gif_mode():
     announced = -1
     while True:
         slots = build_slots()
+        if srv_state < 0:
+            # A server-off boot (USB attached, no wifi, no SSID) still proves
+            # this code.py runs, which is all boot.py's counter asks of it.
+            # fw_mark_healthy otherwise lives only in stream_service, which
+            # these boots never reach: a board left plugged into a Mac
+            # incremented nvm[3] every boot with no way to clear it, and the
+            # third one would have restored code.py.bak over a firmware that
+            # was never at fault. Found at nvm[3] = 1 on a board that had
+            # just updated itself perfectly. Once per slot change, not per
+            # frame; the mark still waits out FW_FIRST_CHECK_S.
+            fw_mark_healthy()
         # A relayed command outranks a fresh bake: it is someone asking, now,
         # for this slot. Taken here, between frames, because the gif playing
         # has its file open and gifio may only be torn down at a boundary.
