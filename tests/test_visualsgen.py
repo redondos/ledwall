@@ -2013,3 +2013,46 @@ def test_a_board_says_why_a_slot_install_did_not_take(server):
         assert result["evidence"]["waited_s"] < 35  # not the full 40
     finally:
         retry.close()
+
+
+def test_the_examples_only_name_things_this_panel_really_has(server):
+    """A help page is worth having only if nothing on it is a lie. Every name
+    in an example has to come from this panel's live state and every call has
+    to be a route that exists — the failure mode of a hand-written cheat sheet
+    is naming an effect the board does not carry, which is worse than no help
+    at all."""
+    shows = jcall(server, "GET", "/p/s3/shows")[2]["shows"]
+    real = {(e["kind"], e["name"]) for e in shows}
+    payload = jcall(server, "GET", "/p/s3/examples")[2]
+    assert payload["panel"] == "s3" and payload["geometry"] == "64x64"
+    rows = [e for sec in payload["sections"] for e in sec["examples"]]
+    assert rows, "a panel with a catalog and patterns always has examples"
+
+    for row in rows:
+        assert row["say"] and row["call"]
+        method, path = row["call"].split(" ", 1)
+        assert method in ("GET", "POST", "PUT", "DELETE")
+        body = row.get("body") or {}
+        if path.endswith("/show") and {"kind", "name"} <= set(body):
+            assert (body["kind"], body["name"]) in real, row
+        if path.endswith("/gifs") and "catalog" in body:
+            assert ("catalog", body["catalog"]) in real, row
+        if path.endswith("/gifs") and "live" in body:
+            assert body["live"] in {s["id"] for s in jcall(server, "GET", "/live")[2]["live"]}, row
+
+    # The S3 cannot take flash slots: its firmware has no pull/drop, so the
+    # examples say so instead of offering an install that would 202 forever.
+    titles = [sec["title"] for sec in payload["sections"]]
+    assert any("cannot be asked for" in t for t in titles)
+    assert not any("Replace what lives" in t for t in titles)
+    status, _, refused = jcall(server, "POST", "/p/s3/gifs",
+                               {"name": "nope", "pattern": "plasma"})
+    assert status == 400 and "pull/drop" in refused["error"]
+
+    # And the M4, which can, offers it with its real budget in the note.
+    m4 = jcall(server, "GET", "/p/m4/examples")[2]
+    slots = next(sec for sec in m4["sections"] if "Replace what lives" in sec["title"])
+    assert "of 12 files" in slots["note"] and "flash write" in slots["note"]
+
+    both = jcall(server, "GET", "/examples")[2]["panels"]
+    assert set(both) == {"m4", "s3"}

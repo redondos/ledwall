@@ -108,10 +108,11 @@ UI_FILE = Path(__file__).resolve().parent / "ui.html"
 class Panel:
     """One physical display: routing id, geometry, and its own size budget."""
 
-    __slots__ = ("id", "label", "width", "height", "cap", "aliases", "geo", "stream_host")
+    __slots__ = ("id", "label", "width", "height", "cap", "aliases", "geo",
+                 "stream_host", "takes_slots")
 
     def __init__(self, id: str, label: str, width: int, height: int, cap: int,
-                 aliases: tuple[str, ...]):
+                 aliases: tuple[str, ...], takes_slots: bool = False):
         self.id = id
         self.label = label
         self.width = width
@@ -123,6 +124,12 @@ class Panel:
         # the server has a leg onto its network: env STREAM_HOST_<ID>. Unset
         # = no `stream` kind for this panel. The M4 has no frame port.
         self.stream_host = os.environ.get("STREAM_HOST_" + id.upper()) or None
+        # Whether this board's firmware understands `pull`/`drop` — i.e. whether
+        # the server can replace what is on its flash over WiFi. Only the M4
+        # does; the S3's carousel is still filled over USB by scripts/sync-gifs.
+        # Without this the slot API would store a file, relay a line the board
+        # ignores, and answer 202 forever: a refusal is the honest answer.
+        self.takes_slots = takes_slots
 
     @property
     def geometry(self) -> str:
@@ -139,6 +146,7 @@ class Panel:
             "cap_bytes": self.cap,
             "aliases": list(self.aliases),
             "stream": self.stream_host is not None,
+            "slots": self.takes_slots,
         }
 
 
@@ -157,7 +165,7 @@ class Panel:
 PANELS = (
     Panel("m4", "MatrixPortal M4", 64, 32, 700 * 1024,
           ("64x32", "big", "big screen", "big display",
-           "old", "old screen", "old display", "wall")),
+           "old", "old screen", "old display", "wall"), takes_slots=True),
     Panel("s3", "MatrixPortal S3", 64, 64, 3 * 1024 * 1024,
           ("64x64", "small", "small screen", "small display",
            "new", "new screen", "new display")),
@@ -2620,6 +2628,207 @@ STREAMED_KINDS = ("stream", "live")  # kinds the Streamer serves (frames over :5
 CTL_KINDS = ("black", "gif", "fx")
 
 
+def examples_for(store: Store, shows: list[dict], scenes: list, presets: dict,
+                 slots: dict, live_names: list[str]) -> list[dict]:
+    """Worked examples of every verb this panel answers, with real names.
+
+    Written for the question "what can I ask for?", which a human asks in
+    words and an agent has to answer in API calls. Every `say` is phrased the
+    way someone actually asks, every `call` is the request it becomes, and
+    every name in both comes from this panel's live state — there is no
+    hard-coded `aurora` here, because a list of examples that names a thing
+    the board does not have is worse than no list at all.
+
+    Sections are ordered by what they cost: free first (showing what is
+    already there, tuning a knob), then the server's own pixels (streams),
+    then flash writes last, each carrying its own warning.
+    """
+    pid = store.panel.id
+    by_kind: dict[str, list[dict]] = {}
+    for s in shows:
+        by_kind.setdefault(s["kind"], []).append(s)
+
+    def first(kind: str, **want) -> dict | None:
+        for s in by_kind.get(kind, ()):
+            if all(s.get(k) == v for k, v in want.items()):
+                return s
+        return None
+
+    def knob_of(entry: dict | None) -> tuple[str, object] | None:
+        """One real knob and a value inside its range, for a tuning example."""
+        for name, spec in (entry or {}).get("knobs", {}).items():
+            if isinstance(spec, dict) and "min" in spec and "max" in spec:
+                lo, hi = spec["min"], spec["max"]
+                mid = lo + (hi - lo) * 0.75
+                return name, int(mid) if isinstance(lo, int) and isinstance(hi, int) else round(mid, 2)
+        return None
+
+    out: list[dict] = []
+
+    def section(title: str, note: str, rows: list[dict]):
+        rows = [r for r in rows if r]
+        if rows:
+            out.append({"title": title, "note": note, "examples": rows})
+
+    def ex(say: str, call: str, body: dict | None = None, note: str = "") -> dict:
+        row = {"say": say, "call": call}
+        if body is not None:
+            row["body"] = body
+        if note:
+            row["note"] = note
+        return row
+
+    label = store.panel.label
+    gif = first("gif")
+    fx = first("fx")
+    cat = first("catalog")
+    section("Show something that is already on the panel",
+            "Free: no flash write, no render. This is the common case.",
+            [ex(f"show {gif['name']} on the {label}",
+                f"POST /p/{pid}/show", {"kind": "gif", "name": gif["name"]},
+                "a file already on the board's own flash") if gif else None,
+             ex(f"run the {fx['name']} effect on the {label}",
+                f"POST /p/{pid}/show", {"kind": "fx", "name": fx["name"]},
+                "runs on the board itself; survives the server going away") if fx else None,
+             ex(f"turn the {label} off",
+                f"POST /p/{pid}/show", {"kind": "black", "name": "black"},
+                "the dark slot — still listening, still remembers where it was")
+             if first("black") else None])
+
+    tune = knob_of(fx)
+    section("Tune what is running",
+            "Also free. Knob names and ranges come from the effect itself; "
+            "anything outside a range is refused, never quietly clamped.",
+            [ex(f"turn {fx['name']}'s {tune[0]} up to {tune[1]} on the {label}",
+                f"POST /p/{pid}/show",
+                {"kind": "fx", "name": fx["name"], "knobs": {tune[0]: tune[1]}},
+                f"{tune[0]} accepts {fx['knobs'][tune[0]]['min']}–"
+                f"{fx['knobs'][tune[0]]['max']}") if fx and tune else None,
+             ex(f"what can I change about {fx['name']}?",
+                f"GET /p/{pid}/shows", None,
+                "every effect carries its own KNOBS schema and current values")
+             if fx else None])
+
+    pat = first("pattern", name="text") or first("pattern")
+    section("Put a library piece or a caption on the panel",
+            "This rebakes the served loop, which is a flash write on the board "
+            "— the HARD RULE applies: because someone asked for it on that "
+            "screen, not to preview it.",
+            [ex(f"show {cat.get('title') or cat['name']} on the {label}",
+                f"POST /p/{pid}/show", {"kind": "catalog", "name": cat["name"]},
+                f"{cat.get('seconds', 0):g} s loop from the library, already at "
+                f"this panel's geometry") if cat else None,
+             ex(f"put DINNER IS READY on the {label}",
+                f"POST /p/{pid}/show",
+                {"kind": "pattern", "name": "text",
+                 "knobs": {"text": "DINNER IS READY", "bg": "fire"}},
+                "backgrounds: plasma, sweep, fire, particles")
+             if first("pattern", name="text") else None,
+             ex(f"go back to the loop the server is holding for the {label}",
+                f"POST /p/{pid}/show", {"kind": "server", "name": "server"},
+                "free: the board already has those bytes")
+             if first("server") else None])
+
+    if store.panel.stream_host:
+        stream_fx = first("stream", name=f"fx:{fx['name']}") if fx else None
+        text = first("stream", name="text") or first("pattern", name="text")
+        section("Live frames from the server",
+                "The pod renders and pushes; nothing is written to the board. "
+                f"Only the {label} has a frame port.",
+                [ex(f"stream {fx['name']} to the {label} with every knob live",
+                    f"POST /p/{pid}/show",
+                    {"kind": "stream", "name": f"fx:{fx['name']}", "fps": 20},
+                    "the same effect under the simulator: no board budget")
+                 if stream_fx else None,
+                 ex(f"put HOLA MATI on the {label}",
+                    f"POST /p/{pid}/show",
+                    {"kind": "stream", "name": "text", "knobs": {"text": "HOLA MATI"}},
+                    "change the words without restarting: POST /p/%s/knob "
+                    "{\"stream\":\"text\",\"knob\":\"text\",\"value\":\"...\"}" % pid)
+                 if text else None,
+                 ex(f"stop streaming to the {label}",
+                    f"POST /p/{pid}/show", {"kind": "stream", "name": "stop"})
+                 if store.panel.stream_host else None])
+
+    scene_names = [s["name"] for s in scenes] if scenes else []
+    section("Slideshows",
+            "A scene steps through shows on a timer. Steps that only switch "
+            "slots are free; a step that bakes rewrites flash, and the server "
+            "refuses more than one of those per scene.",
+            [ex(f"run the {scene_names[0]} scene on the {label}",
+                f"POST /p/{pid}/scene", {"scene": scene_names[0]})
+             if scene_names else None,
+             ex(f"cycle the {label}'s own gifs every two minutes",
+                "PUT /scenes/<name>",
+                {"steps": [{"kind": "gif", "name": g["name"], "seconds": 120}
+                           for g in by_kind.get("gif", [])[:3]], "loop": True},
+                "then POST /p/%s/scene {\"scene\": \"<name>\"}" % pid)
+             if by_kind.get("gif") else None,
+             ex(f"stop the slideshow on the {label}",
+                f"POST /p/{pid}/scene", {"stop": True})
+             if scene_names else None])
+
+    preset_names = sorted(presets or {})
+    section("Saved requests",
+            "A preset is one show spec under a name — useful for anything "
+            "asked for more than once.",
+            [ex(f"apply the {preset_names[0]} preset to the {label}",
+                f"POST /p/{pid}/show", {"preset": preset_names[0]})
+             if preset_names else None,
+             ex("save that as evening", "PUT /presets/evening",
+                {"kind": "fx", "name": fx["name"]} if fx else {"kind": "server", "name": "server"},
+                "a spec without `wait`; pin it with \"panel\" to refuse the other screen")])
+
+    rows = slots.get("slots") or []
+    pending = [r["name"] for r in rows if not r.get("on_board")]
+    bake = next((n for n in live_names), None)
+    if store.panel.takes_slots:
+      section("Replace what lives on the board's flash",
+              f"**Each install is a flash write of 100–700 KB**, takes 15–60 s, "
+              f"and restarts the board partway through. "
+              f"{slots.get('used_bytes', 0) // 1024} KB used of "
+              f"{(slots.get('used_bytes', 0) + slots.get('free_bytes', 0)) // 1024} KB, "
+              f"{len(rows)} of {slots.get('max_files', 0)} files. Ask for one "
+              f"because someone wants it on that screen — never to preview it.",
+              [ex(f"put {cat.get('title') or cat['name']} on the {label}'s flash "
+                  f"permanently",
+                  f"POST /p/{pid}/gifs",
+                  {"name": cat["name"].split("-", 1)[-1][:24] or cat["name"][:24],
+                   "catalog": cat["name"]},
+                  "a catalog piece, stored here so it can be rebuilt later")
+               if cat else None,
+               ex(f"bake ten seconds of caustics onto the {label}",
+                  f"POST /p/{pid}/gifs",
+                  {"name": "caustics", "live": "caustics", "seconds": 10,
+                   "fps": 10, "colors": 64},
+                  "seconds 2–30, fps 2–20, colors 8–256; refused, not clamped"),
+               ex(f"what is on the {label}'s flash?", f"GET /p/{pid}/gifs", None,
+                  ("pending right now: " + ", ".join(pending)) if pending
+                  else "`on_board: false` means stored here but not fetched yet"),
+               ex(f"take {rows[0]['name']} off the {label}",
+                  f"DELETE /p/{pid}/gifs/{rows[0]['name']}") if rows else None])
+
+    if not store.panel.takes_slots:
+        section("What this panel cannot be asked for",
+                "Not a limitation to route around — asking anyway gets a 400 "
+                "that says the same thing.",
+                [ex(f"put something permanently on the {label}'s flash",
+                    f"POST /p/{pid}/gifs", None,
+                    "refused: this board's firmware has no pull/drop, so its "
+                    "carousel is loaded over USB (scripts/sync-gifs.sh)")])
+    section("The board itself",
+            "Restarting is the user's call, never a repair step taken quietly.",
+            [ex(f"is the {label} up to date?", f"GET /p/{pid}/status", None,
+                "`firmware.current` plus the board's own reason when an "
+                "update refused to install"),
+             ex(f"restart the {label}", f"POST /p/{pid}/reboot", {"hard": False},
+                "`{\"hard\": true}` re-runs boot.py and its rollback, ~30 s dark"),
+             ex(f"update the {label}'s software now",
+                f"POST /p/{pid}/firmware", {"check": True},
+                "answers without relaying when it already runs this build")])
+    return out
+
+
 def shows_for(store: Store, fx_catalog: dict, catalog: Catalog,
               scripts: "LiveLibrary") -> list[dict]:
     """Everything this panel can be asked to show, one entry per (kind, name):
@@ -3139,6 +3348,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/docs": self._docs_index,
                 "/mirror": self._mirror_status,
                 "/scenes": self._scenes_list,
+                "/examples": self._examples_all,
                 "/firmware": self._firmware_list,
                 "/icon.png": self._icon,
                 # The M4's deployed firmware predates panel-scoped paths and
@@ -3153,6 +3363,7 @@ class Handler(BaseHTTPRequestHandler):
                 "shows": self._shows_one,
                 "now.gif": self._now_gif,
                 "gifs": self._gifs,
+                "examples": self._examples_one,
             },
         )
 
@@ -3639,10 +3850,11 @@ class Handler(BaseHTTPRequestHandler):
             result["preset"] = body["preset"]
         self._json(status, result)
 
-    def _gifs(self, store: Store):
+    def _slot_view(self, store: Store) -> dict:
         """What this panel's carousel is meant to be holding, and what the
         board says it actually holds. A slot it has not pulled yet is
-        `on_board: false` — pending, rather than invented."""
+        `on_board: false` — pending, rather than invented. Shared with the
+        examples, which quote the real budget rather than describing one."""
         rows = store.gifs.list()
         used = sum(row["bytes"] for row in rows.values())
         budget, _ = store.slot_budget()
@@ -3660,7 +3872,43 @@ class Handler(BaseHTTPRequestHandler):
             # the POST's evidence, because the install that failed may have been
             # someone else's and a pending slot otherwise explains nothing.
             payload["board_said"] = store.slot_error
-        self._json(200, payload)
+        return payload
+
+    def _gifs(self, store: Store):
+        self._json(200, self._slot_view(store))
+
+    def _examples_one(self, store: Store):
+        """GET /p/<panel>/examples: how to ask this panel for things.
+
+        Exists because "what can I say?" is a question about live state. A
+        fixed cheat sheet names effects a board may not carry and gifs that
+        were replaced last week; this names what is there right now.
+        """
+        shows = shows_for(store, self.fx, self.catalog, self.scripts)
+        self._json(200, {
+            "panel": store.panel.id,
+            "label": store.panel.label,
+            "geometry": store.panel.geo.name,
+            "sections": examples_for(store, shows, self.scenes.list(),
+                                     self.presets.list(), self._slot_view(store),
+                                     sorted(self.scripts.items)),
+        })
+
+    def _examples_all(self):
+        """Both panels, because almost every real request names one of them
+        and the two differ in what they can be asked for at all."""
+        self._json(200, {"panels": {
+            p.id: {
+                "label": p.label,
+                "geometry": p.geo.name,
+                "sections": examples_for(
+                    self.bakery.stores[p.id],
+                    shows_for(self.bakery.stores[p.id], self.fx, self.catalog,
+                              self.scripts),
+                    self.scenes.list(), self.presets.list(),
+                    self._slot_view(self.bakery.stores[p.id]),
+                    sorted(self.scripts.items)),
+            } for p in PANELS}})
 
     def _relay_slot(self, store: Store, line: str, settled, wait_s: float,
                     stored: str = "") -> dict:
@@ -3722,6 +3970,7 @@ class Handler(BaseHTTPRequestHandler):
         raw upload: a slot is something the library can reproduce.
         200 landed / 202 queued, the evidence rule of /show.
         """
+        self._needs_slots(store)
         try:
             body = json.loads(self._read_body(MAX_JSON_BYTES))
         except ValueError as exc:
@@ -3831,6 +4080,22 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "pattern text requires a non-empty knobs.text")
         return {"text": text.strip(), "bg": bg}
 
+    def _needs_slots(self, store: Store):
+        """Refuse a flash write to a board whose firmware cannot take one.
+
+        Only the M4 understands `pull`/`drop`. Without this the server would
+        render the bake, store it, relay a line the S3 ignores and answer 202
+        forever — the exact "queued, probably fine" non-answer this API is
+        built to avoid. The S3's carousel is still filled over USB
+        (`scripts/sync-gifs.sh`).
+        """
+        if not store.panel.takes_slots:
+            raise ApiError(400, f"{store.panel.id} cannot take flash slots over "
+                                f"WiFi: its firmware has no pull/drop, so its "
+                                f"carousel is loaded over USB "
+                                f"(scripts/sync-gifs.sh). Flash slots are "
+                                f"{', '.join(p.id for p in PANELS if p.takes_slots)}")
+
     def _gif_slot(self, store: Store, leaf: str):
         """`GET /p/<panel>/gifs/<name>.gif` is the data plane: the bytes the
         board downloads when it is told to pull one, with the manifest's
@@ -3856,6 +4121,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.command != "DELETE":
             raise ApiError(405, "gif slots take GET and DELETE")
+        self._needs_slots(store)
         name = leaf
         self._slot_row(store, name)
         raw = self._query().get("wait")
