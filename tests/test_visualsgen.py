@@ -143,7 +143,7 @@ class FakeBoard:
     """Holds /p/<panel>/stream like the S3 firmware and reads line events."""
 
     def __init__(self, server, panel="s3", etag=None, slots=SLOTS, knobs=None,
-                 firmware=None, fw_error=None):
+                 firmware=None, fw_error=None, slot_error=None):
         self.sock = socket.create_connection(("127.0.0.1", server.port), timeout=10)
         req = (f"GET /p/{panel}/stream HTTP/1.1\r\nHost: x\r\n"
                f"X-Flash-Free: 2000000\r\n")
@@ -155,6 +155,8 @@ class FakeBoard:
             req += f"X-Knobs: {knobs}\r\n"
         if fw_error is not None:  # why its last self-update did not install
             req += f"X-Firmware-Error: {fw_error}\r\n"
+        if slot_error is not None:  # why its last pull or drop did not take
+            req += f"X-Slot-Error: {slot_error}\r\n"
         if firmware is not None:  # the ETag of the code.py it self-installed
             req += f"X-Firmware: {firmware}\r\n"
         if etag:
@@ -1961,3 +1963,53 @@ def test_the_stripped_firmware_is_the_same_program():
     for path in firmwares:
         source = path.read_text()
         assert tree(source) == tree(strip_source(source)), path
+
+
+def test_a_board_says_why_a_slot_install_did_not_take(server):
+    """A pull that fails and a pull that is lost both end as a slots report
+    without the name. The difference — no room, a short read, a 404, a heap
+    with nothing left — only ever existed on a serial console, and on a wall
+    nothing is attached to one. Measured 2026-10-25: a 93784-byte bake failed
+    twice running and the server could only answer "queued"."""
+    etag = call(server, "GET", "/p/m4/current.gif")[1].get("ETag")
+    why = "slot chladni needs 93784, only 40960 free"
+
+    # Read side: the complaint rides the connect and is visible without
+    # re-POSTing, because the install that failed may have been someone else's.
+    board = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots("rain"),
+                      slot_error=why)
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/m4/gifs")[2].get("board_said"))
+        said = jcall(server, "GET", "/p/m4/gifs")[2]["board_said"]
+        assert said["error"] == why and said["at"]
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+    # Write side: a board that drops the stream and comes back still missing the
+    # name, now carrying the reason, ends the wait — the request must not burn
+    # its whole window on a question already answered.
+    board = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots("rain"))
+    result: dict = {}
+
+    def install():
+        result.update(jcall(server, "POST", "/p/m4/gifs",
+                            {"name": "chladni", "pattern": "plasma",
+                             "seconds": 2, "fps": 2, "wait": 40})[2])
+
+    caller = threading.Thread(target=install, daemon=True)
+    caller.start()
+    try:
+        assert board.line(timeout=20) == "CTL pull chladni"
+    finally:
+        board.close()
+    retry = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots("rain"),
+                      slot_error=why)
+    try:
+        caller.join(timeout=30)
+        assert not caller.is_alive(), "the wait ignored the board's answer"
+        assert result["landed"] is False
+        assert result["evidence"]["board_said"] == why
+        assert result["evidence"]["waited_s"] < 35  # not the full 40
+    finally:
+        retry.close()

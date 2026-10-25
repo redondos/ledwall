@@ -1681,6 +1681,8 @@ class Store:
         # has never self-updated — it has no ETag to name, and guessing one
         # from the image would report an update that never happened.
         self.firmware: dict | None = None
+        # Why the board's last pull or drop did not take, in its own words.
+        self.slot_error: dict | None = None
         # The replaceable carousel files this panel carries, as opposed to
         # `slots` above, which is what the board says it is actually holding.
         self.gifs = GifSlots(panel, data_dir)
@@ -1877,6 +1879,18 @@ class Store:
                     self.firmware["error"] = why
             else:
                 self.firmware = None
+
+    def note_slot_error(self, error: str):
+        """The board's X-Slot-Error: one line saying why its last pull or drop
+        did not take, or empty once one works.
+
+        Same bargain as note_firmware, for the same reason. A refused pull and
+        a lost one are indistinguishable from here — both end as a slots report
+        without the name — and the difference (no room, a short read, a 404)
+        only ever existed on a serial console nobody is attached to."""
+        why = error.strip()[:120]
+        with self.change:
+            self.slot_error = {"error": why, "at": _now_iso()} if why else None
 
     def current(self) -> dict | None:
         """The slot the board says it is on, or None without a report."""
@@ -3223,6 +3237,11 @@ class Handler(BaseHTTPRequestHandler):
         if running is not None or fw_error is not None:  # absent = never
             #   self-updated and nothing went wrong; do not guess either way
             store.note_firmware(running or "", fw_error or "")
+        if slots is not None:
+            # Tied to the slots report, not sent on its own: a board that says
+            # what it holds is also saying whether the last change to it took.
+            # Absent header with a report present = nothing wrong.
+            store.note_slot_error(self.headers.get("X-Slot-Error") or "")
         client_etag = self.headers.get("If-None-Match")
         self.send_response(200)
         self.send_header("Content-Type", "text/x-led-stream")
@@ -3626,14 +3645,20 @@ class Handler(BaseHTTPRequestHandler):
         used = sum(row["bytes"] for row in rows.values())
         budget, _ = store.slot_budget()
         on_board = {s["name"] for s in (store.slots or ()) if s["kind"] == "gif"}
-        self._json(200, {
+        payload = {
             "panel": store.panel.id,
             "max_files": SLOT_MAX_FILES,
             "free_bytes": max(0, budget - used),
             "used_bytes": used,
             "slots": [{"name": name, **row, "on_board": name in on_board}
                       for name, row in rows.items()],
-        })
+        }
+        if store.slot_error:
+            # The board's own last word on a pull or a drop. Here as well as in
+            # the POST's evidence, because the install that failed may have been
+            # someone else's and a pending slot otherwise explains nothing.
+            payload["board_said"] = store.slot_error
+        self._json(200, payload)
 
     def _relay_slot(self, store: Store, line: str, settled, wait_s: float,
                     stored: str = "") -> dict:
@@ -3648,6 +3673,7 @@ class Handler(BaseHTTPRequestHandler):
         t0 = time.monotonic()
         with store.change:
             seq0 = store.slots_seq
+            err0 = store.slot_error  # anything already here is somebody else's
             if store.slots is None and store.streams:
                 raise ApiError(400, f"{store.panel.id} reports no slots, so it has no "
                                     f"control channel: its firmware takes only "
@@ -3665,11 +3691,23 @@ class Handler(BaseHTTPRequestHandler):
             def landed() -> bool:
                 return store.slots_seq > seq0 and settled(gif_names())
 
-            store.change.wait_for(landed, timeout=max(0.0, wait_s))
+            def done() -> bool:
+                # A board that reported a failure has answered: waiting out the
+                # rest of the window cannot change the result, and the reason is
+                # worth more than the seconds. Identity, not equality: the same
+                # failure twice is two reports, and a stale one from an earlier
+                # command must not end this wait.
+                return landed() or (store.slot_error is not None
+                                    and store.slot_error is not err0
+                                    and store.slots_seq > seq0)
+
+            store.change.wait_for(done, timeout=max(0.0, wait_s))
             ok = landed()
             evidence = {"waited_s": round(time.monotonic() - t0, 2),
                         "slots_reported_since": store.slots_seq > seq0,
                         "on_board": sorted(gif_names())}
+            if not ok and store.slot_error is not None and store.slot_error is not err0:
+                evidence["board_said"] = store.slot_error["error"]
         return {"queued": [line], "landed": ok, "evidence": evidence}
 
     def _post_gifs(self, store: Store):

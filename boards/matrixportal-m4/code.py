@@ -256,6 +256,10 @@ reset_mode = None  # "reload" or "reboot" asked for over the stream, performed
 fw_etag = None  # last firmware etag installed, from /code.etag
 fw_next = 0.0  # monotonic of the next self-update check (0 = not scheduled)
 fw_healthy = False  # this code.py has run long enough to clear nvm[3]
+slot_error = None  # why the last pull or drop did not take, sent on connect.
+#   Same bargain as fw_error below: a slot install that fails prints to a
+#   console nobody is attached to, and from the server a refused pull and a
+#   lost one look identical. Cleared by the next one that works.
 fw_error = None  # why the last self-update did not install, sent on connect.
 #   Reading this before it exists is a NameError, and stream_connect reads it
 #   on EVERY connect: missing here (0.11.3-0.12.0) it took the M4 off the
@@ -681,6 +685,7 @@ def slot_pull(name, release=None):
     the length, then rename. `release` closes the playing gif first, because
     replacing the file the decoder is reading is how FAT corruption happens.
     """
+    gc.collect()  # the body is ~100 KB through a 192 KB heap; see fw_check
     url = SERVER_BASE.rstrip("/") + SERVER_ROOT + "/gifs/" + name + ".gif"
     tmp = slot_path(name) + ".tmp"
     resp = None
@@ -691,17 +696,17 @@ def slot_pull(name, release=None):
         resp = srv_session.get(url, headers={"Accept": "image/gif"},
                                timeout=HTTP_TIMEOUT_S)
         if resp.status_code != 200:
-            print("srv: slot %s http %d" % (name, resp.status_code))
+            slot_fail("slot %s http %d" % (name, resp.status_code))
             resp.close()
             return False
         length = int(resp.headers.get("content-length") or 0)
         if not 0 < length <= MAX_GIF_BYTES:
-            print("srv: refusing %d bytes for slot %s" % (length, name))
+            slot_fail("refusing %d bytes for slot %s" % (length, name))
             resp.close()
             return False
         free = slot_free()
         if free is not None and length > free - 8192:
-            print("srv: slot %s needs %d, only %d free" % (name, length, free))
+            slot_fail("slot %s needs %d, only %d free" % (name, length, free))
             resp.close()
             return False
         if release is not None:
@@ -724,7 +729,7 @@ def slot_pull(name, release=None):
         #   may cost one slot install, never the panel
         if resp is not None:
             resp.close()
-        print("srv: slot %s failed (%s)" % (name, err))
+        slot_fail("slot %s failed (%s)" % (name, err))
         bad = True
     finally:
         gc.collect()
@@ -733,7 +738,7 @@ def slot_pull(name, release=None):
             os.remove(tmp)
         except OSError:
             pass
-        print("srv: slot %s not installed" % name)
+        slot_fail("slot %s not installed (%d of %d bytes)" % (name, got, length))
         return False
     try:
         try:
@@ -742,8 +747,10 @@ def slot_pull(name, release=None):
             pass
         os.rename(tmp, slot_path(name))
     except OSError as err:
-        print("srv: cannot install slot %s (%s)" % (name, err))
+        slot_fail("cannot install slot %s (%s)" % (name, err))
         return False
+    global slot_error
+    slot_error = None  # installed: whatever went wrong before is history
     print("srv: slot %s installed, %d bytes" % (name, length))
     return True
 
@@ -755,8 +762,10 @@ def slot_drop(name, release=None):
     try:
         os.remove(slot_path(name))
     except OSError:
-        print("srv: slot %s was not there" % name)
+        slot_fail("slot %s was not there" % name)
         return False
+    global slot_error
+    slot_error = None
     print("srv: slot %s removed" % name)
     return True
 
@@ -775,6 +784,17 @@ def slot_drain(release=None):
         else:
             changed = slot_drop(name, release) or changed
     return changed
+
+
+def slot_fail(why):
+    """Record and print why a slot command did not take.
+
+    Printed for a console that may not be attached, kept for the header that
+    reaches the server either way.
+    """
+    global slot_error
+    slot_error = why[:96]
+    print("srv: %s" % why)
 
 
 def fw_fail(why):
@@ -1053,6 +1073,9 @@ def stream_connect():
             # One line of why the last update did not take. Cleared by the
             # next successful check, so it never outlives the problem.
             req += "X-Firmware-Error: %s\r\n" % fw_error
+        if slot_error:
+            # And why the last pull or drop did not take, on the same terms.
+            req += "X-Slot-Error: %s\r\n" % slot_error
         if srv_etag and srv_gif_present():
             req += "If-None-Match: %s\r\n" % srv_etag
         sk.send(bytes(req + "\r\n", "utf-8"))
