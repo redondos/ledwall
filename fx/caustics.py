@@ -18,8 +18,8 @@ focus  = (1 + (FOCUS * rms_grad)^2 / |grad f|^2)^-1/2   # soft min(1, g / (FOCUS
 ```
 
 Focus makes steep crossings (where light piles up) glow and slack stretches
-dim. The palette maps ridge to cyan on dim crest pixels, warm white on the
-brightest, black under 0.1.
+dim. The palette maps ridge to HUE/SAT on dim crest pixels, TIP_HUE/TIP_SAT on
+the brightest (cyan -> warm white by default), black under 0.1.
 
 ## How it fits ulab
 
@@ -59,6 +59,21 @@ Measured in the local ulab simulation, 64x64, 80 frames, defaults unless stated:
 - **DEPTH** (1-3): layers. 1 clean big mesh (13% lit), 3 adds a fine web (19%).
 - **BRIGHT** (95-255, palette): peak channel. 160 gives mean 8, peak 117;
   255 gives mean 13.
+- **HUE, SAT** (palette): colour of the dim net. **TIP_HUE, TIP_SAT**
+  (palette): colour of the brightest focus points. The two blend on ridge^2,
+  so most of the net wears HUE and only the hot crossings reach TIP. Defaults
+  (196/0.55 -> 43/0.18) are the original cyan -> warm white. Palette-only:
+  zero frame cost, no flash write when changed. Peak channel stays BRIGHT,
+  but perceived brightness follows the hue: at BRIGHT 160, pure blue is
+  mean 1.1, red->amber 4.1, green->yellow 7.3, all white 10.0.
+
+## Colours worth trying
+
+- `HUE 0, SAT 1, TIP_HUE 40, TIP_SAT 0.6`: lava net, mean 4.
+- `HUE 120, SAT 0.8, TIP_HUE 60, TIP_SAT 0.3`: green pond, mean 7.
+- `HUE 290, SAT 0.7, TIP_HUE 200, TIP_SAT 0.2`: violet with ice-blue sparks.
+- `SAT 0, TIP_SAT 0`: plain white light, mean 10.
+- Pure blue (`HUE 240, SAT 1`) is very dim on LEDs; raise BRIGHT to ~255.
 
 ## Worth trying
 
@@ -91,6 +106,10 @@ SPEED = 1.0
 SHARP = 14.0
 DEPTH = 2
 BRIGHT = 160
+HUE = 196
+SAT = 0.55
+TIP_HUE = 43
+TIP_SAT = 0.18
 
 KNOBS = {  # KEY -> (min, max, step, scope, help)
     "SCALE": (0.6, 3.0, 0.05, "frame", "cell size; bigger = larger, lazier cells"),
@@ -98,6 +117,10 @@ KNOBS = {  # KEY -> (min, max, step, scope, help)
     "SHARP": (4.0, 40.0, 1.0, "frame", "falloff exponent; higher = thinner net"),
     "DEPTH": (1, 3, 1, "frame", "wave layers; 1 = clean mesh, 3 = fine shimmer"),
     "BRIGHT": (95, 255, 5, "palette", "brightest channel value"),
+    "HUE": (0, 360, 1, "palette", "colour of the dim net: 0 red 60 yellow 120 green 180 cyan 240 blue 300 magenta"),
+    "SAT": (0.0, 1.0, 0.05, "palette", "saturation of the dim net; 0 = white"),
+    "TIP_HUE": (0, 360, 1, "palette", "colour of the brightest focus points"),
+    "TIP_SAT": (0.0, 1.0, 0.05, "palette", "saturation of the focus points; low = white-hot"),
 }
 
 REACH = 2.2          # px; ridge = (1 + d^2/REACH^2)^-SHARP
@@ -112,20 +135,30 @@ LAYERS = (
     (0.33, 0.45, 1.93, 1.15),
 )
 OFF = ((0.0, 2.1, 4.4), (1.3, 3.7, 5.9), (0.6, 2.9, 5.2))
-CYAN = (0.45, 0.85, 1.00)
-WARM = (1.00, 0.95, 0.82)
+
+
+def _hsv(h, s):
+    """Full-value HSV -> (r, g, b) in 0..1, max channel 1 (so BRIGHT stays the peak)."""
+    s = min(1.0, max(0.0, float(s)))
+    h = (float(h) % 360.0) / 60.0
+    x = 1.0 - abs(h % 2.0 - 1.0)
+    rgb = ((1, x, 0), (x, 1, 0), (0, 1, x), (0, x, 1), (x, 0, 1), (1, 0, x))[int(h) % 6]
+    return [1.0 - s * (1.0 - c) for c in rgb]
 
 
 def palette(pal):
-    """Index i carries the ridge r = i/254. Below FLOOR: black. Above, cyan on
-    dim crest pixels blending to warm white on the brightest, mixed on r^2."""
+    """Index i carries the ridge r = i/254. Below FLOOR: black. Above, the
+    HUE/SAT colour on dim crest pixels blending to TIP_HUE/TIP_SAT on the
+    brightest, mixed on r^2. Defaults reproduce the original cyan -> warm white."""
+    lo = _hsv(HUE, SAT)
+    hi = _hsv(TIP_HUE, TIP_SAT)
     for i in range(256):
         r = min(1.0, i / 254.0)
         if r < FLOOR:
             pal[i] = 0x000000
             continue
         m = r * r
-        c = [int(BRIGHT * r * (CYAN[k] + m * (WARM[k] - CYAN[k]))) for k in range(3)]
+        c = [int(BRIGHT * r * (lo[k] + m * (hi[k] - lo[k]))) for k in range(3)]
         pal[i] = (c[0] << 16) | (c[1] << 8) | c[2]
 
 
