@@ -54,6 +54,10 @@ GIF_FALLBACK = "/play.gif"  # single-gif layout, still supported
 NVM_SLOT = 2  # nvm[0] = weather display's metric flag, nvm[1] = the retired
 #   playlist-index slot (pre-carousel firmware); using a fresh byte means an
 #   old value can never be misread as a carousel position.
+NVM_FW_TRIES = 3  # nvm[3]: boots since a self-update, cleared once this
+#   code.py has run long enough to be called healthy. boot.py restores
+#   /code.py.bak when it reaches FW_MAX_TRIES, which is the only thing
+#   standing between a bad over-the-air write and a trip to the wall.
 IDLE_S = 3.0  # stream silence before falling back to gif
 
 # Server mode (modality 2). The URL is the pinned LoadBalancer address of the
@@ -97,6 +101,22 @@ POLL_ON_USB = bool(os.getenv("MATRIX_LED_POLL_ON_USB"))  # diagnostics: run
 #   the server stream while the Mac is attached (so the console is readable)
 #   but never install — host-owned flash stays untouched. Off unless the key
 #   is in settings.toml.
+
+# Self-update (modality 2's second channel). The image that serves the loops
+# also serves this board's own code.py, so a firmware fix reaches the panel
+# the same way a bake does: conditionally, over the LAN, with the cable only
+# as the recovery path. Checked once per boot a short while after the first
+# successful connect — never before, so a broken fetch can never stop the
+# panel from playing — and then every FW_CHECK_S.
+FW_ROOT = "/firmware/%dx%d" % (WIDTH, HEIGHT)
+FW_PATH = "/code.py"
+FW_TMP = "/code.py.tmp"
+FW_BAK = "/code.py.bak"  # the copy boot.py restores after NVM_FW_TRIES boots
+FW_ETAG_PATH = "/code.etag"
+FW_CHECK_S = 3600.0
+FW_FIRST_CHECK_S = 30.0  # after the first connect, not at boot
+MAX_FW_BYTES = 200 * 1024  # code.py is ~43 KB; this is a sanity bound, and
+#   the rollback copy has to fit beside it
 
 displayio.release_displays()
 matrix = rgbmatrix.RGBMatrix(
@@ -226,6 +246,11 @@ srv_last_rx = 0.0  # monotonic of the last stream byte (pings count)
 srv_next = 0.0  # next service tick: STREAM_CHECK_S, or the retry ladder
 srv_got_new = False  # a NEW line arrived: a bake waits on /current.gif
 srv_got_bye = False  # the server closed its 10-minute cap
+srv_got_ctl = False  # a CTL line set ctl_target: the carousel must move
+ctl_target = None  # carousel index a CTL line asked for, taken by gif_mode
+fw_etag = None  # last firmware etag installed, from /code.etag
+fw_next = 0.0  # monotonic of the next self-update check (0 = not scheduled)
+fw_healthy = False  # this code.py has run long enough to clear nvm[3]
 srv_rxbuf = bytearray(256)
 srv_rxmv = memoryview(srv_rxbuf)
 srv_line = bytearray(96)  # current partial event line
@@ -513,11 +538,235 @@ def srv_fetch(release=None, may_install=True):
     return True
 
 
+def slots_report():
+    """The carousel as the server's `X-Slots` header: `kind:index:name`,
+    space separated, `*` on the one playing.
+
+    Reporting this is what gives the panel a control channel at all: the
+    server only relays CTL lines to a board that has told it what it holds,
+    and only then can a show land with evidence instead of hope.
+    """
+    out = []
+    for i, path in enumerate(build_slots()):
+        if path is None:
+            kind, name = "black", "black"
+        elif path == SERVER_GIF:
+            kind, name = "server", "server"
+        else:
+            kind = "gif"
+            name = path.rsplit("/", 1)[-1]
+            if name.endswith(".gif"):
+                name = name[:-4]
+        out.append("%s%s:%d:%s" % ("*" if i == selected else "", kind, i, name))
+    return " ".join(out)
+
+
+def ctl_apply(cmd):
+    """One control command, same grammar as the S3's port 5002, minus
+    everything this board cannot do (no effects engine, so no `fx`/`set`).
+
+    It never switches the slot itself: it resolves a carousel index into
+    `ctl_target` and leaves gif_mode to take it between frames, because the
+    playing gif has the file open and the decoder may only be torn down at a
+    frame boundary.
+    """
+    global ctl_target
+    parts = cmd.split()
+    if not parts:
+        return "err empty"
+    verb = parts[0]
+    slots = build_slots()
+    if verb == "black":
+        ctl_target = 0
+        return "ok 0 black"
+    if verb == "server":
+        if SERVER_GIF not in slots:
+            return "err no server gif cached"
+        ctl_target = slots.index(SERVER_GIF)
+        return "ok %d server" % ctl_target
+    if verb == "gif" and len(parts) > 1:
+        want = parts[1]
+        for i, path in enumerate(slots):
+            if path and path != SERVER_GIF and path.rsplit("/", 1)[-1] in (want, want + ".gif"):
+                ctl_target = i
+                return "ok %d gif %s" % (i, want)
+        return "err no gif %s" % want
+    if verb == "slot" and len(parts) > 1:
+        try:
+            i = int(parts[1])
+        except ValueError:
+            return "err slot wants a number"
+        if not 0 <= i < len(slots):
+            return "err slot %d of %d" % (i, len(slots))
+        ctl_target = i
+        return "ok %d" % i
+    if verb in ("next", "prev"):
+        ctl_target = (selected + (1 if verb == "next" else -1)) % len(slots)
+        return "ok %d %s" % (ctl_target, verb)
+    if verb == "list":
+        return "ok " + slots_report()
+    # `fx`, `set`, `unset` and the rest of the S3's grammar reach here. Saying
+    # so is better than a silent drop: the server turns a refusal into a 400.
+    return "err %s is not supported on this board" % verb
+
+
+def fw_load_etag():
+    """The firmware etag this code.py was installed with, if any."""
+    global fw_etag
+    try:
+        with open(FW_ETAG_PATH) as f:
+            fw_etag = f.read().strip() or None
+    except OSError:
+        fw_etag = None
+
+
+def fw_adler32(data, value=1):
+    """Rolling Adler-32, the integrity check for a firmware download.
+
+    Not a hash: this guards against a truncated or corrupted transfer over a
+    LAN that already delivers the GIFs, not against someone on it. ulab is
+    absent here and hashlib is not something this build can be relied on to
+    carry, so eleven lines of arithmetic it is.
+    """
+    a = value & 0xFFFF
+    b = (value >> 16) & 0xFFFF
+    for byte in data:
+        a = (a + byte) % 65521
+        b = (b + a) % 65521
+    return (b << 16) | a
+
+
+def fw_install(resp, length, want_adler, etag):
+    """Stream a firmware body to FW_TMP, verify it, and swap it in.
+
+    Verification is length plus Adler-32 over exactly the bytes written, so a
+    short read or a proxy that mangles the body cannot become a code.py that
+    does not import. The previous file is kept as FW_BAK first: boot.py
+    restores it if this one cannot get through NVM_FW_TRIES boots.
+    """
+    got = 0
+    adler = 1
+    with open(FW_TMP, "wb") as out:
+        for part in resp.iter_content(1024):
+            got += len(part)
+            if got > length:
+                print("srv: firmware oversold its length; dropping")
+                return False
+            adler = fw_adler32(part, adler)
+            out.write(part)
+    if got != length:
+        print("srv: firmware short (%d of %d bytes)" % (got, length))
+        return False
+    if want_adler is not None and adler != want_adler:
+        print("srv: firmware adler32 %d != %d; dropping" % (adler, want_adler))
+        return False
+    try:
+        try:
+            os.remove(FW_BAK)
+        except OSError:
+            pass
+        # Copy, not rename: the running code.py must stay in place until the
+        # new one is ready, or a power cut mid-swap leaves no code.py at all.
+        with open(FW_PATH, "rb") as src, open(FW_BAK, "wb") as dst:
+            while True:
+                part = src.read(1024)
+                if not part:
+                    break
+                dst.write(part)
+        os.remove(FW_PATH)
+        os.rename(FW_TMP, FW_PATH)
+    except OSError as err:
+        print("srv: cannot install firmware (%s)" % err)
+        return False
+    if nvm is not None:
+        nvm[NVM_FW_TRIES] = 0  # boot.py counts from here
+    try:
+        with open(FW_ETAG_PATH, "w") as f:
+            f.write(etag or "")
+    except OSError:
+        pass
+    print("srv: firmware %d bytes installed (etag %s); reloading" % (length, etag))
+    return True
+
+
+def fw_check():
+    """One conditional GET for this board's own code.py.
+
+    A 304 is the normal answer and costs one round trip an hour. A 200 is
+    installed and the board reloads into it immediately — there is no point
+    running the old code until the next power cut. Every failure path leaves
+    the panel exactly as it was: this is the one feature that must never be
+    able to take the display down.
+    """
+    global fw_next
+    fw_next = time.monotonic() + FW_CHECK_S
+    if not flash_writable():
+        return
+    resp = None
+    try:
+        headers = {"Accept": "text/x-python"}
+        if fw_etag:
+            headers["If-None-Match"] = fw_etag
+        resp = srv_session.get(SERVER_BASE.rstrip("/") + FW_ROOT + "/code.py",
+                               headers=headers, timeout=HTTP_TIMEOUT_S)
+        if resp.status_code == 304:
+            resp.close()
+            return
+        if resp.status_code != 200:
+            print("srv: firmware http %d" % resp.status_code)
+            resp.close()
+            return
+        length = int(resp.headers.get("content-length") or 0)
+        if not 0 < length <= MAX_FW_BYTES:
+            print("srv: refusing %d bytes of firmware" % length)
+            resp.close()
+            return
+        want = resp.headers.get("x-firmware-adler32")
+        ok = fw_install(resp, length, int(want) if want else None,
+                        resp.headers.get("etag"))
+        resp.close()
+    except Exception as err:  # noqa: BLE001 - see srv_fetch: nothing here may
+        #   cost more than one skipped check
+        if resp is not None:
+            resp.close()
+        print("srv: firmware check failed (%s)" % err)
+        ok = False
+    finally:
+        gc.collect()
+    if not ok:
+        try:
+            os.remove(FW_TMP)
+        except OSError:
+            pass
+        return
+    supervisor.reload()
+
+
+def fw_mark_healthy():
+    """Clear boot.py's rollback counter once this code.py has proved it runs.
+
+    "Runs" means it reached a steady carousel with the network up, which is
+    exactly the state a bad update would not reach. Called from the service
+    tick, so it costs one comparison per second.
+    """
+    global fw_healthy
+    if fw_healthy or nvm is None:
+        return
+    if time.monotonic() < FW_FIRST_CHECK_S:
+        return
+    fw_healthy = True
+    if nvm[NVM_FW_TRIES] != 0:
+        nvm[NVM_FW_TRIES] = 0
+        print("srv: this firmware is healthy; rollback counter cleared")
+
+
 def stream_line(line):
     """One event line from /stream. PING is pure liveness (srv_last_rx was
     already fed); NEW means a bake waits on /current.gif; BYE is the server's
-    10-minute cap. Unknown lines are logged and ignored (forward compat)."""
-    global srv_got_new, srv_got_bye
+    10-minute cap; CTL <words> is a control command relayed by the server,
+    resolved by ctl_apply so the UI can pick a slot from anywhere. Unknown
+    lines are logged and ignored (forward compat)."""
+    global srv_got_new, srv_got_bye, srv_got_ctl, ctl_target
     if line == b"PING":
         return
     if line.startswith(b"NEW "):
@@ -525,6 +774,16 @@ def stream_line(line):
         print("srv: stream %s" % line.decode())
     elif line == b"BYE":
         srv_got_bye = True
+    elif line.startswith(b"CTL "):
+        # Clear the previous command's target first: a command that resolves
+        # to nothing must not re-fire the last slot switch. Unless a switch
+        # from this same burst is still waiting to be taken.
+        if not srv_got_ctl:
+            ctl_target = None
+        reply = ctl_apply(line[4:].decode())
+        print("srv: stream %s -> %s" % (line.decode(), reply))
+        if reply.startswith("ok") and ctl_target is not None:
+            srv_got_ctl = True
     else:
         print("srv: stream? %s" % line[:32])
 
@@ -584,6 +843,10 @@ def stream_connect():
         fs = srv_flash_state()
         if fs is not None:
             req += "X-Flash-Free: %d\r\n" % (fs[0] + fs[1])
+        # What the carousel offers and where it stands. Without this header
+        # the server has no evidence a command landed and refuses to relay
+        # one at all (it answers 400, "no control channel").
+        req += "X-Slots: %s\r\n" % slots_report()
         if srv_etag and srv_gif_present():
             req += "If-None-Match: %s\r\n" % srv_etag
         sk.send(bytes(req + "\r\n", "utf-8"))
@@ -644,7 +907,7 @@ def stream_service(release=None):
 
     `release` is forwarded to srv_fetch: see there for why it matters.
     """
-    global srv_next, srv_fails, srv_got_new, srv_got_bye, srv_last_rx
+    global srv_next, srv_fails, srv_got_new, srv_got_bye, srv_last_rx, fw_next
     srv_next = time.monotonic() + STREAM_CHECK_S  # rescheduled again below on
     #   failure paths; this covers the early returns
     if srv_state < 0 or srv_url is None:
@@ -670,6 +933,11 @@ def stream_service(release=None):
             return
         srv_fails = 0
         print("srv: stream open, %d ms" % int((time.monotonic() - t0) * 1000))
+        if fw_next == 0.0:
+            # First successful connect: schedule the self-update check a
+            # little later. Never at boot — a panel must come up and play
+            # before it is allowed to rewrite its own code.
+            fw_next = time.monotonic() + FW_FIRST_CHECK_S
     while srv_sock is not None:
         try:
             # _available() is the probe: one SPI round trip, measured
@@ -721,9 +989,23 @@ def stream_service(release=None):
         srv_got_bye = False
         stream_close("server cap")
         srv_next = time.monotonic()
+    elif srv_got_ctl:
+        # The carousel is about to move (gif_mode consumes the flag); drop the
+        # stream so the reconnect re-sends X-Slots with the new `*`. That
+        # report is the server's only evidence the command landed — without
+        # this the show answers 202 forever and the UI never marks the slot.
+        stream_close("control command")
+        srv_next = time.monotonic()
     elif time.monotonic() - srv_last_rx > STREAM_SILENCE_S:
         stream_close("silent %ds" % STREAM_SILENCE_S)
         srv_next = time.monotonic()
+    fw_mark_healthy()
+    # Last, and only with the stream settled: fw_check reloads on success, so
+    # nothing after it would run. A download here costs the same frozen frames
+    # a bake does, and happens an order of magnitude less often.
+    if fw_next and time.monotonic() >= fw_next and srv_sock is not None \
+            and may_install:
+        fw_check()
 
 
 def srv_due():
@@ -747,8 +1029,12 @@ else:
             srv_etag = f.read(128).strip() or None
     except OSError:
         srv_etag = None
+    fw_load_etag()
     print("srv: %s, cached gif %s, etag %s"
           % (srv_url, "yes" if srv_gif_present() else "no", srv_etag))
+    print("srv: firmware %s, etag %s, boot tries %s"
+          % (FW_ROOT + "/code.py", fw_etag,
+             nvm[NVM_FW_TRIES] if nvm is not None else "n/a"))
 
 
 def read_exact(mv):
@@ -962,10 +1248,11 @@ def black_hold():
             return step
         if srv_due():
             # Nothing is open here, so service in place: only a fresh bake
-            # (which sets srv_jump) is worth leaving the black slot for, and
-            # staying put keeps this from reprinting its banner every tick.
+            # (which sets srv_jump) or a relayed command is worth leaving the
+            # black slot for, and staying put keeps this from reprinting its
+            # banner every tick.
             stream_service()
-            if srv_jump:
+            if srv_jump or srv_got_ctl:
                 return 2
             continue
         time.sleep(0.05)
@@ -1015,11 +1302,21 @@ def gif_mode():
     (which keeps its stream serviced) instead of spinning.
     """
     global selected, srv_jump, open_gif_obj, open_gif_released
+    global srv_got_ctl, ctl_target
     failed = 0
     announced = -1
     while True:
         slots = build_slots()
-        if srv_jump:
+        # A relayed command outranks a fresh bake: it is someone asking, now,
+        # for this slot. Taken here, between frames, because the gif playing
+        # has its file open and gifio may only be torn down at a boundary.
+        if srv_got_ctl:
+            srv_got_ctl = False
+            if ctl_target is not None:
+                selected = ctl_target % len(slots)
+                remember(selected)
+            ctl_target = None
+        elif srv_jump:
             srv_jump = False
             if SERVER_GIF in slots:
                 selected = slots.index(SERVER_GIF)
@@ -1050,6 +1347,8 @@ def gif_mode():
                     if open_gif_released:
                         print("gif: new server gif")
                         break
+                    if srv_got_ctl:
+                        break  # the loop head takes ctl_target
                 if open_gif_obj is not None:
                     close_gif(open_gif_obj)
                     open_gif_obj = None

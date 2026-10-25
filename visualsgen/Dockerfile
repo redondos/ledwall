@@ -45,6 +45,8 @@ COPY catalog /app/catalog
 COPY live /app/live
 COPY visualsgen/server.py /app/visualsgen/server.py
 COPY visualsgen/ui.html /app/visualsgen/ui.html
+# The image is the firmware's delivery channel: GET /firmware/<panel>/code.py.
+COPY boards /app/boards
 
 ENV DATA_DIR=/data \
     PYTHONPATH=/app \

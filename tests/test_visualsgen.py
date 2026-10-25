@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -1445,3 +1446,48 @@ def test_a_scene_outlives_the_process_that_started_it(server, frame_port):
     assert jcall(server, "GET", "/p/s3/status")[2]["scene"] is None
     assert not path.exists()
     assert jcall(server, "DELETE", "/scenes/persisted")[0] == 200
+
+
+def test_firmware_is_served_with_the_digests_the_board_checks(server):
+    """The M4 pulls its own code.py: bytes, an ETag to remember, and an
+    adler32 it can recompute without hashlib."""
+    on_disk = (ROOT / "boards" / "matrixportal-m4" / "code.py").read_bytes()
+    status, hdrs, body = call(server, "GET", "/firmware/m4/code.py")
+    assert status == 200
+    assert body == on_disk
+    assert hdrs["Content-Type"].startswith("text/x-python")
+    assert int(hdrs["X-Firmware-Adler32"]) == zlib.adler32(body) & 0xFFFFFFFF
+    assert int(hdrs["X-Firmware-Bytes"]) == len(body)
+    assert hdrs["ETag"]
+
+    # The hourly poll: nothing changed, so nothing is downloaded.
+    status, hdrs304, body304 = call(server, "GET", "/firmware/m4/code.py",
+                                    headers={"If-None-Match": hdrs["ETag"]})
+    assert status == 304
+    assert body304 == b""
+    assert hdrs304["ETag"] == hdrs["ETag"]
+
+    # The board may know itself by geometry; same file either way.
+    assert call(server, "GET", "/firmware/64x32/code.py")[2] == on_disk
+
+    listed = jcall(server, "GET", "/firmware")[2]["firmware"]
+    entry = next(f for f in listed if f["panel"] == "m4")
+    assert entry["etag"] == hdrs["ETag"] and entry["bytes"] == len(on_disk)
+    assert entry["adler32"] == zlib.adler32(on_disk) & 0xFFFFFFFF
+
+
+def test_a_panel_with_no_firmware_in_the_image_is_a_404(server, tmp_path):
+    """An image built without a board's directory must say so, not serve
+    another panel's code."""
+    (tmp_path / "matrixportal-m4").mkdir()
+    (tmp_path / "matrixportal-m4" / "code.py").write_bytes(b"print('m4')\n")
+    srv = server.mod
+    before = srv.FIRMWARE_ROOT
+    srv.FIRMWARE_ROOT = tmp_path
+    try:
+        assert call(server, "GET", "/firmware/m4/code.py")[2] == b"print('m4')\n"
+        status, _, payload = jcall(server, "GET", "/firmware/s3/code.py")
+        assert status == 404 and "s3" in payload["error"]
+        assert [f["panel"] for f in jcall(server, "GET", "/firmware")[2]["firmware"]] == ["m4"]
+    finally:
+        srv.FIRMWARE_ROOT = before

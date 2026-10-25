@@ -2087,11 +2087,21 @@ kubectl -n visuals logs deploy/led-visualsgen --since=60s | grep probe=mac
 ## Device maintenance
 
 - **Update `code.py`**: copy to `/Volumes/CIRCUITPY/` and `sync`; CircuitPython
-  auto-reloads. No reset needed. **On the M4 this is the only way** — the S3
-  can take `deploy.sh push` over WiFi because it has native networking and the
-  web workflow's HTTP server; the M4's ESP32-over-SPI co-processor has no
-  server side at all, so its firmware needs the cable. A self-update path is
-  possible and undecided: `TODO.md` §0d.13.
+  auto-reloads. No reset needed. The S3 can also take `deploy.sh push` over
+  WiFi (native networking, web-workflow HTTP server). The M4 has no server
+  side at all — its ESP32 is a SPI co-processor — so **it updates itself
+  instead**: `fw_check()` asks `GET /firmware/64x32/code.py` with the ETag it
+  installed last, 30 s after its first successful connect and hourly after
+  that, verifies length and Adler-32 over the bytes it wrote, keeps the old
+  file as `/code.py.bak` and reloads into the new one. A build that cannot
+  reach a healthy state three boots running is rolled back by `boot.py`.
+  **Rebuilding the image is therefore how the M4 gets new firmware**; the
+  cable is the recovery path, not the delivery path.
+- **Serve firmware for a self-update**: `GET /firmware/<panel>/code.py` returns
+  the `boards/` copy baked into the image with an `ETag`, `X-Firmware-Adler32`
+  and `X-Firmware-Bytes`, and answers `If-None-Match` with a 304 — so the image
+  is the firmware's delivery channel, and rebuilding it is how a board gets new
+  code. `GET /firmware` lists what the running image carries.
 - **Update `boot.py`**: requires a hard reset to take effect. `sync`, then
   **eject the volume** (`diskutil unmount /Volumes/CIRCUITPY`), then press
   RESET (or run `microcontroller.reset()` from the REPL).
@@ -2110,25 +2120,15 @@ kubectl -n visuals logs deploy/led-visualsgen --since=60s | grep probe=mac
   ```
   and Ctrl-D to soft-reload. The console then prints which slot it opened.
   (Index 1 means the first gif when no `/server.gif` is cached.)
-- **Turn a panel dark.** On the S3: `POST /p/s3/show {"kind": "black"}` — one
-  CTL line, one `nvm` byte, and only when the slot actually changes. **On the
-  M4 there is no network way**, because its line handler knows `PING`, `NEW`
-  and `BYE` and logs everything else as `srv: stream? …`; the server refuses a
-  control kind for a board that reports no slots (400, "no control channel")
-  rather than queueing a line into the void. Three options, cheapest first:
-  the **DOWN button** walks the carousel to slot 0, which is black and costs
-  one `nvm` byte; the REPL `nvm[2] = 0` recipe above does the same over USB;
-  or publish a black loop, which is the only remote one and costs a single
-  flash sector, not a bake:
-  ```sh
-  python3 -c 'from PIL import Image; import sys
-  im = Image.new("P", (64, 32), 0); im.putpalette([0,0,0]*256)
-  im.save(sys.stdout.buffer, "GIF", save_all=True, duration=1000, loop=0)' > black.gif
-  curl -X PUT --data-binary @black.gif -H 'Content-Type: image/gif' \
-       http://192.0.2.159:8080/p/m4/current.gif          # 141 bytes
-  ```
-  141 bytes against the 100-700 KB a pattern or catalog bake writes. It does
-  take over the served loop, so the next bake replaces it.
+- **Turn a panel dark.** `POST /p/<panel>/show {"kind": "black"}` on either
+  board now: one CTL line down the held stream, one `nvm` byte, and only when
+  the slot actually changes. Nothing is written to flash, so this is the
+  cheapest thing either panel can be asked to do, and it is how a scene should
+  end a night. The M4 gained it with the firmware that reports `X-Slots`
+  (2026-10-25); before that its line handler knew only `PING`/`NEW`/`BYE` and
+  the server refused the kind outright (400, "no control channel") rather than
+  queueing a line into the void. The **DOWN button** still walks the carousel
+  to slot 0, and `nvm[2] = 0` from the REPL does it over USB.
 - **Point a board at the cluster**: add `MATRIX_LED_SERVER =
   "http://192.0.2.159:8080"` to `/Volumes/CIRCUITPY/settings.toml` — the
   bare origin, identical on both boards, because each firmware appends its own

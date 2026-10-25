@@ -80,6 +80,7 @@ import shutil
 import threading
 import time
 import traceback
+import zlib
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -164,6 +165,15 @@ PANELS = (
 # Which panel the unscoped /current.gif and /stream aliases mean. This is the
 # board whose deployed firmware predates panel-scoped routes.
 LEGACY_PANEL = "m4"
+
+# The firmware the boards pull for themselves. The M4's ESP32 is a SPI
+# co-processor with no HTTP server of its own, so nothing can push code.py to
+# it; the image that serves this file is the delivery channel, and a board
+# polls this route with If-None-Match until a rebuild changes the answer.
+FIRMWARE_ROOT = Path(os.environ.get("FIRMWARE_DIR")
+                     or Path(__file__).resolve().parent.parent / "boards")
+FIRMWARE_FILES = {"m4": "matrixportal-m4/code.py",
+                  "s3": "matrixportal-s3/code.py"}
 
 
 def _norm(name: str) -> str:
@@ -2631,6 +2641,37 @@ def etag_matches(header: str | None, etag: str) -> bool:
     return False
 
 
+_firmware_lock = threading.Lock()
+_firmware_digests: dict = {}
+
+
+def firmware_file(panel: Panel) -> tuple[bytes, str, int]:
+    """The bytes of a panel's code.py, its ETag and its adler32.
+
+    The file is read on every hit because a rebuilt image is the only thing
+    that can change it and nothing downstream would notice a stale copy; the
+    digests are memoized on (path, mtime, size) so a board polling hourly
+    costs a stat and a read, not a hash. adler32 travels along because the
+    board checks what it wrote to flash with it — it has no hashlib it can
+    count on, and a truncated download is the failure that would otherwise
+    brick it.
+    """
+    path = FIRMWARE_ROOT / FIRMWARE_FILES[panel.id]
+    try:
+        data = path.read_bytes()
+        st = path.stat()
+    except OSError as exc:
+        raise ApiError(404, f"this image carries no firmware for {panel.id} "
+                            f"({path}); GET /firmware lists what it has") from exc
+    key = (st.st_mtime_ns, st.st_size)
+    with _firmware_lock:
+        hit = _firmware_digests.get(path)
+        if hit is None or hit[0] != key:
+            hit = (key, _etag(data), zlib.adler32(data) & 0xFFFFFFFF)
+            _firmware_digests[path] = hit
+    return data, hit[1], hit[2]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "led-visualsgen/" + ledwall.__version__
@@ -2744,6 +2785,10 @@ class Handler(BaseHTTPRequestHandler):
                     and self.command == "GET":
                 self._pattern_preview(unquote(parts[1]))
                 return
+            if len(parts) == 3 and parts[0] == "firmware" and parts[2] == "code.py" \
+                    and self.command == "GET":
+                self._firmware(unquote(parts[1]))
+                return
             self._json(404, {"error": f"no route for {self.command} {path}"})
         except ApiError as exc:
             self._error(exc)
@@ -2768,6 +2813,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/docs": self._docs_index,
                 "/mirror": self._mirror_status,
                 "/scenes": self._scenes_list,
+                "/firmware": self._firmware_list,
                 "/icon.png": self._icon,
                 # The M4's deployed firmware predates panel-scoped paths and
                 # the board has no OTA path: same handlers, one hop earlier.
@@ -3270,6 +3316,38 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, f"no doc {name!r}; GET /docs lists them")
         self._respond(200, entry[0].read_bytes(), "text/markdown; charset=utf-8",
                       (("Cache-Control", "max-age=300"),))
+
+    def _firmware(self, panel_name: str):
+        """GET /firmware/<panel>/code.py: the board updating itself.
+
+        The M4 cannot be written to over WiFi, so the move is a pull: it asks
+        with the ETag it installed last time and gets a 304 nearly always.
+        Cache-Control: no-cache means revalidate — a proxy must not answer
+        from its own copy, or a rebuilt image would never reach the board.
+        """
+        panel = resolve_panel(panel_name)
+        data, etag, adler = firmware_file(panel)
+        headers = (("ETag", etag),
+                   ("X-Firmware-Adler32", str(adler)),
+                   ("X-Firmware-Bytes", str(len(data))),
+                   ("Cache-Control", "no-cache"))
+        if etag_matches(self.headers.get("If-None-Match"), etag):
+            self._respond(304, b"", "text/x-python", headers)
+            return
+        self._respond(200, data, "text/x-python", headers)
+
+    def _firmware_list(self):
+        """What this image can hand a board, with the digests it would send,
+        so a human can tell which build is on the wall without a board."""
+        out = []
+        for panel in PANELS:
+            try:
+                data, etag, adler = firmware_file(panel)
+            except ApiError:
+                continue
+            out.append({"panel": panel.id, "file": "code.py", "bytes": len(data),
+                        "etag": etag, "adler32": adler})
+        self._json(200, {"firmware": out})
 
     def _mirror_status(self):
         """What the git mirror last did. Enough to answer "is my effect in the
