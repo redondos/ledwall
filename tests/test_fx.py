@@ -7,7 +7,9 @@ import pytest
 
 from ledwall import fxsim
 
-FX = fxsim.fx_names()
+# Pinned to the repo's own effects: an effect a developer pushed into the
+# server's writable directory must not change what the contract tests cover.
+FX = fxsim.fx_names([fxsim.FX_DIR])
 
 
 @pytest.fixture(scope="module", params=FX)

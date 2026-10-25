@@ -74,8 +74,10 @@ import io
 import json
 import os
 import re
+import shutil
 import threading
 import time
+import traceback
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -89,7 +91,7 @@ from PIL import Image, ImageSequence
 # installed into the image (and into uv's project env locally), so there is
 # no path to resolve.
 import ledwall
-from ledwall import fxsim, gen, geometry, live
+from ledwall import boardweb, fxsim, gen, geometry, live
 from ledwall.sink import TcpSink, rgb888_to_frame
 
 PATTERNS = gen.PATTERNS
@@ -794,6 +796,205 @@ def stream_knob_schema() -> dict:
                "help": "what runs behind the text"},
     }
 
+
+def board_web(panel: Panel) -> boardweb.BoardWeb:
+    """A client for one panel's CircuitPython web workflow.
+
+    The password is per panel (`env WEB_PASSWORD_<ID>`, a Secret in the
+    cluster) and is the only credential this server holds for hardware. It is
+    not configured by default: without it `PUT /fx/<name>.py` answers 503 and
+    the server can still do everything else, which is the posture we want — an
+    effect push is the one operation that writes to a device."""
+    host = panel.stream_host
+    if host is None:
+        raise ApiError(503, f"{panel.id} has no address on the boards' network "
+                            f"(env STREAM_HOST_{panel.id.upper()})")
+    password = os.environ.get("WEB_PASSWORD_" + panel.id.upper())
+    if not password:
+        raise ApiError(503, f"this server holds no web-workflow password for "
+                            f"{panel.id} (env WEB_PASSWORD_{panel.id.upper()}), "
+                            f"so it cannot write to the board's flash")
+    return boardweb.BoardWeb(host, password)
+
+
+# A module name the board can import: snake_case, no dots, no dashes.
+FX_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
+FX_MAX_BYTES = 64 * 1024
+
+
+def validate_fx(name: str, scratch: Path) -> dict:
+    """Run a candidate effect under the simulator and return its measured
+    numbers, or raise ApiError(422) saying which rule it broke.
+
+    This is the fx contract (`fx/README.md`) and the rules `tests/test_fx.py`
+    pins, checked against a file that is not on the search path yet. What it
+    cannot check is the board-only half: a frame's *allocation*, which numpy
+    hides because numpy allocates a temporary for every operation anyway. The
+    board is the only honest test of that, and it contains the failure itself
+    — `run_fx` drops an effect that raises and unloads the module, like an
+    undecodable gif. So this gate proves the shape, the darkness and the
+    motion; the panel proves the budget."""
+    try:
+        mod = fxsim.load(name, [scratch])
+    except Exception as exc:
+        raise ApiError(422, f"{name} does not import: {exc}",
+                       detail=traceback.format_exc()) from exc
+    try:
+        size = mod.SIZE
+        if not isinstance(size, int) or size <= 0 or fxsim.PANEL % size:
+            raise ValueError(f"SIZE must be an int dividing {fxsim.PANEL}, not {size!r}")
+        if not isinstance(mod.FPS, int) or mod.FPS < 0:
+            raise ValueError(f"FPS must be an int >= 0, not {mod.FPS!r}")
+        if not (callable(getattr(mod, "palette", None))
+                and callable(getattr(mod, "start", None))):
+            raise ValueError("needs palette(pal) and start(size)")
+        fxsim.knob_schema(mod)  # raises on a malformed KNOBS row
+    except Exception as exc:
+        raise ApiError(422, f"{name}: {exc}", detail=traceback.format_exc()) from exc
+
+    try:
+        sim = fxsim.Sim(name, dirs=[scratch], seed=1)
+        for _ in range(30):  # warm-up: drops and seeds have to land
+            sim.frame()
+        idx = np.asarray(sim.frame())
+        if idx.shape != (sim.size, sim.size) or idx.dtype != np.uint8:
+            raise ValueError(f"frame() returned {idx.shape} {idx.dtype}; the board "
+                             f"blits ({sim.size}, {sim.size}) uint8 palette indices")
+        stats = sim.stats(frames=60)
+    except ApiError:
+        raise
+    except Exception as exc:
+        raise ApiError(422, f"{name} raised while rendering: {exc}",
+                       detail=traceback.format_exc()) from exc
+
+    # The same three rules the contract tests enforce, in the same order, so a
+    # rejection here reads like the test that would have caught it.
+    if not 1.0 <= stats["mean_lum"] <= 85.0:
+        raise ApiError(422, f"{name}: mean luminance {stats['mean_lum']:.1f}/255 is "
+                            f"outside 1..85 — dark by construction, but it must light up. "
+                            f"Put the black in the palette, not in the maths.")
+    if stats["peak"] < 64:
+        raise ApiError(422, f"{name}: peak {stats['peak']} — nothing in the palette "
+                            f"actually lights up")
+    if stats["moving"] < 0.9:
+        raise ApiError(422, f"{name}: only {stats['moving'] * 100:.0f}% of frames differ; "
+                            f"an effect has to move")
+    if not (sim.pal.rgb.sum(axis=1) == 0).any():
+        raise ApiError(422, f"{name}: no palette entry is exactly black, so the "
+                            f"'nothing here' index glows")
+    knobs = fxsim.knob_schema(mod)
+    for key, k in knobs.items():
+        for end in ("min", "max"):
+            try:
+                ends = fxsim.Sim(name, dirs=[scratch], seed=1, knobs={key: k[end]})
+                for _ in range(12):
+                    ends.frame()
+            except Exception as exc:
+                raise ApiError(422, f"{name}: {key}={k[end]} ({end}) breaks it: {exc}. "
+                                    f"Every point on a slider has to render.",
+                               detail=traceback.format_exc()) from exc
+    return {"size": sim.size, "fps": int(mod.FPS), "knobs": len(knobs),
+            "mean_lum": round(stats["mean_lum"], 1), "peak": int(stats["peak"]),
+            "moving": round(stats["moving"], 3)}
+
+
+class FxLibrary:
+    """On-board effects: the seed set baked into the image (`fx/`) and the set
+    pushed since, which lives both on the PVC and **on the board's flash**.
+
+    An effect only exists where it runs, so the push *is* the write: validate
+    under the simulator, keep the source on the PVC as the record of what was
+    sent, write it to the board over the CircuitPython web workflow, and read
+    it back to prove the bytes arrived. The board needs no reboot —
+    `build_slots()` re-scans `/fx` on every carousel lap — and because the
+    effect is on flash it keeps playing with this server deleted, which is the
+    whole reason to prefer one over a live script.
+
+    The catalog dict is shared with `Handler.fx` and `Previewer`, so it is
+    mutated in place rather than replaced."""
+
+    def __init__(self, seed: Path, user: Path | None, catalog: dict,
+                 board):
+        self.seed = seed
+        self.user = user
+        self.catalog = catalog
+        self.board = board
+        self._lock = threading.Lock()
+
+    def origin(self, name: str) -> str | None:
+        info = self.catalog.get(name)
+        return info.get("origin") if info else None
+
+    def path(self, name: str) -> Path | None:
+        try:
+            return fxsim.fx_path(name)
+        except FileNotFoundError:
+            return None
+
+    def refresh(self):
+        fresh = fxsim.fx_catalog()
+        self.catalog.clear()
+        self.catalog.update(fresh)
+
+    def put(self, name: str, text: bytes) -> dict:
+        if not FX_NAME.fullmatch(name):
+            raise ApiError(400, "effect names are 1-32 chars of a-z, 0-9 and "
+                                "underscore, starting with a letter: the board "
+                                "imports the file as a module")
+        if len(text) > FX_MAX_BYTES:
+            raise ApiError(413, f"effect over {FX_MAX_BYTES // 1024} KB")
+        if self.user is None:
+            raise ApiError(503, "this server has no writable fx/ (no DATA_DIR)")
+        if self.origin(name) == "seed":
+            raise ApiError(409, f"{name!r} is part of the seed set baked into the "
+                                f"image; change it in the repo and rebuild, or "
+                                f"pick another name")
+        board = self.board()
+        with self._lock:
+            scratch = self.user / f".candidate-{name}"
+            scratch.mkdir(parents=True, exist_ok=True)
+            (scratch / f"{name}.py").write_bytes(text)
+            try:
+                measured = validate_fx(name, scratch)
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
+            # The board is the thing that has to end up holding it, so it goes
+            # first: a flash write that fails must not leave the PVC claiming
+            # an effect the panel has never seen.
+            try:
+                action = board.write(f"fx/{name}.py", text)
+                back = board.read(f"fx/{name}.py")
+            except boardweb.BoardWebError as exc:
+                raise ApiError(502, f"the board would not take it: {exc}") from exc
+            if back != text:
+                raise ApiError(502, f"the board stored {len(back)} bytes of "
+                                    f"{len(text)}; flash write did not land")
+            self.user.mkdir(parents=True, exist_ok=True)
+            tmp = self.user / f".{name}.tmp.py"
+            tmp.write_bytes(text)
+            os.replace(tmp, self.user / f"{name}.py")
+            self.refresh()
+            info = dict(self.catalog[name])
+        log(f"[fx] {name}: {action} on the board, {len(text)} bytes, "
+            f"mean {measured['mean_lum']}, {measured['knobs']} knobs")
+        return {"name": name, "origin": "user", "bytes": len(text),
+                "board": action, "checks": measured,
+                "doc": info["doc"], "notes": info["notes"], "knobs": info["knobs"]}
+
+    def delete(self, name: str):
+        if self.origin(name) is None:
+            raise ApiError(404, f"no effect {name!r}")
+        if self.origin(name) == "seed":
+            raise ApiError(409, f"{name!r} is baked into the image and into the "
+                                f"board's own flash; it cannot be deleted here")
+        board = self.board()
+        with self._lock:
+            try:
+                board.delete(f"fx/{name}.py")
+            except boardweb.BoardWebError as exc:
+                raise ApiError(502, f"the board would not drop it: {exc}") from exc
+            (self.user / f"{name}.py").unlink(missing_ok=True)
+            self.refresh()
 
 class LiveLibrary:
     """Live scripts (live/README.md): the seed set baked into the image and
@@ -1891,6 +2092,7 @@ class Handler(BaseHTTPRequestHandler):
     presets: Presets
     catalog: Catalog
     scripts: LiveLibrary
+    effects: FxLibrary  # the writable half of fx/, pushed to the board's flash
 
     # ---- plumbing ----------------------------------------------------------
 
@@ -1970,6 +2172,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if len(parts) == 2 and parts[0] == "docs" and self.command == "GET":
                 self._docs(unquote(parts[1]))
+                return
+            if len(parts) == 2 and parts[0] == "fx":
+                self._fx_item(unquote(parts[1]))
                 return
             if len(parts) == 2 and parts[0] == "live":
                 self._live_item(unquote(parts[1]))
@@ -2197,6 +2402,38 @@ class Handler(BaseHTTPRequestHandler):
 
     def _fx(self):
         self._json(200, {"fx": self.fx})
+
+    def _fx_item(self, leaf: str):
+        """`/fx/<name>.py`: GET the source, PUT one (validated under the
+        simulator, then written to the board's flash). `/fx/<name>`: GET the
+        entry, DELETE it from both places.
+
+        This is the only path in the server that writes to hardware, and it is
+        deliberately narrow: one directory on the board, one file extension,
+        a name that has to be an importable module, and nothing lands on flash
+        that has not rendered 60 frames here first."""
+        if leaf.endswith(".py"):
+            name = leaf[:-3]
+            if self.command == "GET":
+                path = self.effects.path(name)
+                if path is None:
+                    raise ApiError(404, f"no effect {name!r}")
+                self._respond(200, path.read_bytes(), "text/x-python; charset=utf-8")
+            elif self.command == "PUT":
+                self._json(200, self.effects.put(name, self._read_body(FX_MAX_BYTES)))
+            else:
+                raise ApiError(405, "effect sources take GET and PUT")
+        else:
+            if self.command == "GET":
+                info = self.fx.get(leaf)
+                if info is None:
+                    raise ApiError(404, f"no effect {leaf!r}")
+                self._json(200, {"name": leaf, **info})
+            elif self.command == "DELETE":
+                self.effects.delete(leaf)
+                self._json(200, {"name": leaf, "deleted": True})
+            else:
+                raise ApiError(405, "effect entries take GET and DELETE")
 
     def _fx_preview(self, name: str):
         if name not in self.fx:
@@ -2625,6 +2862,12 @@ def main():
     bakery = Bakery(data_dir)
     bakery.load()
 
+    # Effects pushed since the image was built live on the PVC and shadow a
+    # seed effect of the same name. Registered before the catalog is built so
+    # the first `GET /fx` already lists them.
+    user_fx = data_dir / "fx"
+    fxsim.SEARCH_DIRS = [fxsim.FX_DIR, user_fx]
+
     # Same posture as the UI: a bad KNOBS row in fx/ is a packaging error
     # that fails at boot (fx_catalog validates), not a 500 on the first tap.
     try:
@@ -2644,6 +2887,8 @@ def main():
     streaming = [p for p in PANELS if p.stream_host] or [PANEL_INDEX["s3"]]
     Handler.scripts = LiveLibrary(live.SEED_LIVE_DIR, data_dir / "live", streaming[0].geo)
     Handler.scripts.load()
+    Handler.effects = FxLibrary(fxsim.FX_DIR, user_fx, fx_catalog,
+                                lambda: board_web(streaming[0]))
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     log("[serve] led-visualsgen on http://%s:%d (data %s, ui %d bytes)"

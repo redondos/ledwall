@@ -34,6 +34,30 @@ def _load_server():
     return mod
 
 
+class FakeFlash:
+    """What `BoardWeb` does, in a dict: the board's /fx directory."""
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+        self.refuse = None  # set to a BoardWebError to simulate a board saying no
+
+    def write(self, path, data):
+        if self.refuse:
+            raise self.refuse
+        existed = path in self.files
+        self.files[path] = data
+        return "replaced" if existed else "created"
+
+    def read(self, path):
+        return self.files[path]
+
+    def delete(self, path):
+        self.files.pop(path, None)
+
+    def list_fx(self):
+        return sorted(p.split("/")[-1] for p in self.files)
+
+
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
     srv = _load_server()
@@ -53,6 +77,14 @@ def server(tmp_path_factory):
     srv.Handler.scripts = srv.LiveLibrary(srv.live.SEED_LIVE_DIR, data / "live",
                                           srv.PANEL_INDEX["s3"].geo)
     srv.Handler.scripts.load()
+    # The writable half of fx/, with a board that lives in memory: the HTTP
+    # half of the push is pinned in tests/test_boardweb.py against a real
+    # web-workflow server, so here the board is a dict and what is under test
+    # is the gate in front of it.
+    srv.fxsim.SEARCH_DIRS = [srv.fxsim.FX_DIR, data / "fx"]
+    flash = FakeFlash()
+    srv.Handler.effects = srv.FxLibrary(srv.fxsim.FX_DIR, data / "fx",
+                                        srv.Handler.fx, lambda: flash)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
     httpd.daemon_threads = True
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -60,9 +92,10 @@ def server(tmp_path_factory):
     base = "http://127.0.0.1:%d" % httpd.server_address[1]
     yield type("S", (), {"mod": srv, "base": base, "port": httpd.server_address[1],
                          "presets_path": data / "presets.json",
-                         "bakery": bakery})
+                         "bakery": bakery, "flash": flash})
     httpd.shutdown()
     httpd.server_close()
+    srv.fxsim.SEARCH_DIRS = [srv.fxsim.FX_DIR]  # a module-global; leave it as found
 
 
 def call(server, method, path, body=None, headers=None):
@@ -296,6 +329,133 @@ def test_fx_catalog(server):
                     "step": 5, "scope": "palette", "help": "brightest channel value"}
     # declaration order survives JSON: the UI lays sliders out in it
     assert list(aurora["knobs"])[:2] == ["PEAK", "GAMMA"]
+
+
+# A minimal effect that satisfies the fx contract: a diagonal band sweeping
+# over a palette whose index 0 is true black.
+GOOD_FX = b'''"""Band: a lit diagonal sweeping over black.
+
+    Notes for the tune sheet: the band is one compare per frame against a
+    precomputed x+y grid, which is the cheapest moving thing that is still an
+    effect.
+    """
+from ulab import numpy as np
+
+SIZE = 32
+FPS = 10
+WIDTH = 6
+KNOBS = {"WIDTH": (2, 16, 1, "frame", "band thickness in cells")}
+
+def palette(pal):
+    for i in range(256):
+        pal[i] = (i << 16) | (i << 8) | i
+    pal[0] = 0x000000
+
+class State:
+    def __init__(self, size):
+        self.size = size
+        self.d = np.zeros((size, size))
+        for y in range(size):
+            for x in range(size):
+                self.d[y, x] = x + y
+        self.t = 0
+
+    def frame(self):
+        self.t = (self.t + 1) % (2 * self.size)
+        near = np.abs(self.d - self.t) < WIDTH
+        return np.array(near * 200, dtype=np.uint8)
+
+def start(size):
+    return State(size)
+'''
+
+
+def test_pushing_an_effect_validates_it_then_writes_it_to_the_board(server):
+    """`PUT /fx/<name>.py` is the only path that writes to hardware: it must
+    render here before it reaches flash, and the board's copy is the proof."""
+    status, _, body = call(server, "PUT", "/fx/band.py", GOOD_FX,
+                           {"Content-Type": "text/x-python"})
+    body = json.loads(body)
+    assert status == 200, body
+    assert body["board"] == "created" and body["origin"] == "user"
+    assert body["checks"]["size"] == 32 and body["checks"]["moving"] >= 0.9
+    assert 1.0 <= body["checks"]["mean_lum"] <= 85.0
+    # on the board, byte for byte
+    assert server.flash.files["fx/band.py"] == GOOD_FX
+    # and in everything the UI reads
+    cat = jcall(server, "GET", "/fx")[2]["fx"]
+    assert cat["band"]["origin"] == "user" and cat["aurora"]["origin"] == "seed"
+    assert cat["band"]["notes"].startswith("Notes for the tune sheet")
+    assert call(server, "GET", "/fx/band.py")[2] == GOOD_FX
+    assert call(server, "GET", "/fx/band/preview.gif")[0] == 200
+    # a second push replaces rather than duplicates
+    assert json.loads(call(server, "PUT", "/fx/band.py", GOOD_FX,
+                           {"Content-Type": "text/x-python"})[2])["board"] == "replaced"
+    # and DELETE takes it off the board as well as off the PVC
+    assert jcall(server, "DELETE", "/fx/band")[0] == 200
+    assert "fx/band.py" not in server.flash.files
+    assert "band" not in jcall(server, "GET", "/fx")[2]["fx"]
+
+
+def test_an_effect_that_breaks_a_rule_never_reaches_the_board(server):
+    """Each rejection names the rule, and leaves the board untouched — the
+    expensive half of this feature is refusing to write."""
+    before = dict(server.flash.files)
+
+    blank = GOOD_FX.replace(b"near * 200", b"near * 0")
+    status, _, body = call(server, "PUT", "/fx/blank.py", blank,
+                           {"Content-Type": "text/x-python"})
+    assert status == 422 and b"mean luminance" in body
+
+    still = GOOD_FX.replace(b"self.t = (self.t + 1) % (2 * self.size)", b"self.t = 8")
+    status, _, body = call(server, "PUT", "/fx/still.py", still,
+                           {"Content-Type": "text/x-python"})
+    assert status == 422 and b"frames differ" in body
+
+    glaring = GOOD_FX.replace(b"pal[0] = 0x000000", b"pal[0] = 0x202020")
+    status, _, body = call(server, "PUT", "/fx/glaring.py", glaring,
+                           {"Content-Type": "text/x-python"})
+    assert status == 422 and b"exactly black" in body
+
+    broken = b'"""Broken."""\nSIZE = 32\nFPS = 1\n'  # no palette/start
+    assert call(server, "PUT", "/fx/broken.py", broken,
+                {"Content-Type": "text/x-python"})[0] == 422
+
+    odd_size = GOOD_FX.replace(b"SIZE = 32", b"SIZE = 30")
+    status, _, body = call(server, "PUT", "/fx/oddsize.py", odd_size,
+                           {"Content-Type": "text/x-python"})
+    assert status == 422 and b"dividing 64" in body
+
+    # a slider whose bottom end divides by zero: the board range-checks the
+    # uint8 conversion, so this has to fail here, not on the panel
+    bad_knob = GOOD_FX.replace(b"np.abs(self.d - self.t) < WIDTH",
+                               b"np.abs(self.d - self.t) < 12 / (WIDTH - 2)")
+    status, _, body = call(server, "PUT", "/fx/badknob.py", bad_knob,
+                           {"Content-Type": "text/x-python"})
+    assert status == 422 and b"WIDTH=2" in body and b"slider" in body
+
+    assert call(server, "PUT", "/fx/Band-2.py", GOOD_FX,
+                {"Content-Type": "text/x-python"})[0] == 400      # not a module name
+    assert call(server, "PUT", "/fx/aurora.py", GOOD_FX,
+                {"Content-Type": "text/x-python"})[0] == 409      # seed, in the image
+    assert jcall(server, "DELETE", "/fx/aurora")[0] == 409
+    assert jcall(server, "DELETE", "/fx/nothing")[0] == 404
+    assert server.flash.files == before
+
+
+def test_a_board_that_refuses_the_write_is_a_502_and_changes_nothing(server):
+    """A flash write that fails must not leave the server listing an effect
+    the panel has never seen: the board goes first for exactly this reason."""
+    server.flash.refuse = server.mod.boardweb.BoardWebError(
+        409, "USB is active and preventing filesystem modification")
+    try:
+        status, _, body = call(server, "PUT", "/fx/nope.py", GOOD_FX,
+                               {"Content-Type": "text/x-python"})
+        assert status == 502 and b"USB is active" in body
+    finally:
+        server.flash.refuse = None
+    assert "nope" not in jcall(server, "GET", "/fx")[2]["fx"]
+    assert call(server, "GET", "/fx/nope.py")[0] == 404
 
 
 def test_fx_preview_is_a_panel_sized_gif(server):

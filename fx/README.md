@@ -7,6 +7,26 @@ carousel slot each. The same file also runs under CPython + numpy through
 it gets near the panel. This page is the whole contract; `tests/test_fx.py`
 enforces the checkable parts of it on every file here.
 
+**You can deploy one of these from outside the repo** (0.8.4):
+`PUT /fx/<name>.py` validates the module under the simulator and then writes
+it to the board's flash over CircuitPython's web workflow. The board re-scans
+`/fx` on every carousel lap, so it appears as a slot within seconds, with no
+reboot and no USB. That is the path hermes uses, and the reason to prefer an
+effect over a live script: **an effect is on the board**, so it keeps playing
+with the server deleted, the pod rescheduled or the WiFi down. A live script
+dies with its stream.
+
+What the validator refuses, before anything is written (`422`, naming the
+rule): a module that will not import; `SIZE` that does not divide 64; a
+missing `palette`/`start`; a malformed `KNOBS` row; a frame that is not
+`(SIZE, SIZE)` uint8; mean luminance outside 1..85; a peak under 64; fewer
+than 90 % of frames differing; a palette with no true black; and any knob that
+breaks rendering at either end of its slider. What it *cannot* check is the
+allocation budget below — numpy allocates a temporary for every operation, so
+the simulator cannot see what ulab would do. The board is the only honest test
+of that, and it contains its own failure: `run_fx` drops an effect that raises
+and unloads the module, like an undecodable gif.
+
 ## The contract `code.py` drives
 
 ```python
@@ -127,6 +147,21 @@ uv run pytest tests/test_fx.py                       # the contract, per file
 cp fx/NAME.py /Volumes/CIRCUITPY/fx/                 # it is a slot on next boot
 echo "fx NAME" | nc -w 3 198.51.100.195 5002         # and switch to it
 ```
+
+From anywhere that can reach the server — which is the only loop hermes has —
+the same cycle is three calls:
+
+```sh
+curl -T NAME.py -H 'Content-Type: text/x-python' $S/fx/NAME.py   # 200 {checks,…} or 422
+curl -s $S/fx/NAME/preview.gif?WIDTH=8 -o /tmp/x.gif             # look at it
+curl -s -X POST $S/p/s3/show -d '{"kind":"fx","name":"NAME","wait":8}'
+```
+
+The `200` carries `checks`: the measured `mean_lum`, `peak` and `moving` the
+validator saw, plus `board: "created" | "replaced"` — the board's own answer,
+after the source was read back and compared byte for byte. `DELETE /fx/<name>`
+removes it from the board and the server; the effects baked into the image are
+`409` (change them in the repo and rebuild).
 
 Then watch the board's `fx: NAME …` frame-time line on the console: that is
 the only measurement of the budget that counts. `CIRCUITPY/bench_fx.py`

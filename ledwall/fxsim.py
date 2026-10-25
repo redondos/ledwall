@@ -18,7 +18,7 @@ Effect contract, as boards/matrixportal-s3/code.py `open_fx` drives it:
     palette(pal)  fills a displayio.Palette(256): pal[i] = 0xRRGGBB
     start(size)   -> state with .frame() -> SIZExSIZE uint8 palette indices
 """
-import importlib
+import importlib.util
 import sys
 import textwrap
 import types
@@ -74,18 +74,53 @@ class Palette:
         return (int(r) << 16) | (int(g) << 8) | int(b)
 
 
-def fx_names(fx_dir: Path = FX_DIR) -> list[str]:
-    return sorted(p.stem for p in fx_dir.glob("*.py") if not p.stem.startswith("_"))
+SEARCH_DIRS: list[Path] = [FX_DIR]
 
 
-def load(name: str, fx_dir: Path = FX_DIR):
-    """Import fx/<name>.py the way the board does (bare module name)."""
+def _dirs(dirs: list[Path] | None) -> list[Path]:
+    return list(SEARCH_DIRS if dirs is None else dirs)
+
+
+def fx_names(dirs: list[Path] | None = None) -> list[str]:
+    names = set()
+    for d in _dirs(dirs):
+        names.update(p.stem for p in d.glob("*.py") if not p.stem.startswith("_"))
+    return sorted(names)
+
+
+def fx_path(name: str, dirs: list[Path] | None = None) -> Path:
+    """Where `name` lives: the last directory that has it wins, so an effect
+    hermes pushed into the writable directory shadows the seed of the same
+    name."""
+    for d in reversed(_dirs(dirs)):
+        p = d / (name + ".py")
+        if p.is_file():
+            return p
+    raise FileNotFoundError("no effect named %r" % name)
+
+
+def load(name: str, dirs: list[Path] | None = None):
+    """Import <dir>/<name>.py the way the board does: the module sees itself
+    under the bare effect name.
+
+    The source is read from the resolved path on every call, so an effect the
+    server overwrote in place is re-executed rather than served from a cache.
+    The sys.modules entry is keyed on that path, not on the bare name, so a
+    candidate being validated in a scratch directory and a live effect of the
+    same name on the PVC cannot serve each other's code.
+    """
     install()
-    d = str(fx_dir)
-    if d not in sys.path:
-        sys.path.insert(0, d)
-    sys.modules.pop(name, None)  # a fresh module per load, like the board
-    return importlib.import_module(name)
+    path = fx_path(name, dirs)
+    key = "ledwall.fx:%s" % path
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(key, None)
+        raise
+    return mod
 
 
 SCOPES = ("frame", "palette", "start")
@@ -140,20 +175,26 @@ def knob_coerce(spec: dict, value) -> int | float:
     return round(v, 6)
 
 
-def fx_catalog(fx_dir: Path = FX_DIR) -> dict:
+def fx_catalog(dirs: list[Path] | None = None) -> dict:
     """Every effect's static description for `GET /fx`.
 
     The module docstring is two things: its first line is the caption the UI
     puts under the picture, and everything after it is the effect's own notes
     — how it works, what the knobs do to it, what to try. They ship with the
     code they describe, so an effect can never end up with someone else's
-    explanation."""
+    explanation.
+
+    `origin` says where the file came from: "seed" for the effects in the
+    repo, "user" for one pushed into a writable directory."""
     cat = {}
-    for name in fx_names(fx_dir):
-        mod = load(name, fx_dir)
+    dirs = _dirs(dirs)
+    for name in fx_names(dirs):
+        path = fx_path(name, dirs)
+        mod = load(name, dirs)
         doc, notes = split_doc(mod.__doc__)
         cat[name] = {"size": int(mod.SIZE), "fps": int(mod.FPS),
-                     "doc": doc, "notes": notes, "knobs": knob_schema(mod)}
+                     "doc": doc, "notes": notes, "knobs": knob_schema(mod),
+                     "origin": "seed" if path.parent == FX_DIR else "user"}
     return cat
 
 
@@ -197,13 +238,14 @@ class Sim:
     board (its FPS, or `default_fps` when it runs flat out), which sets how
     far the virtual clock advances per frame."""
 
-    def __init__(self, name: str, fx_dir: Path = FX_DIR, seed: int | None = None,
+    def __init__(self, name: str, dirs: list[Path] | None = None,
+                 seed: int | None = None,
                  default_fps: float = 12.0, knobs: dict | None = None):
         if seed is not None:
             import random
             random.seed(seed)
             numpy.random.seed(seed)
-        self.mod = load(name, fx_dir)
+        self.mod = load(name, dirs)
         self.name = name
         self.size = int(self.mod.SIZE)
         if self.size <= 0 or PANEL % self.size:
