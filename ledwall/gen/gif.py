@@ -59,6 +59,28 @@ def export_gif(path: str, pattern: str, text: str, bg: str, fps: float,
         f"{xf}-frame crossfade wrap" if xf else "hard seam at wrap"))
 
 
+def export_loop_gif(path: str, render, fps: float, seconds: float,
+                    crossfade: float = 0.5, colors: int = 256):
+    """Bake `seconds` of any frame renderer into a GIF a device loops forever.
+
+    `render(t) -> HxWx3 uint8` is whatever makes the frames — a test
+    renderer, a live script in its worker. Asking for a wall-clock duration
+    means the result is never a whole period of anything, so the tail fades
+    into pre-roll frames whose natural successor is frame 0: the file plays
+    for hours and the seam would otherwise be a visible cut once a lap.
+    """
+    n = max(1, round(seconds * fps))
+    xf = min(round(crossfade * fps), n // 2) if crossfade > 0 else 0
+    raw = [np.asarray(render(i / fps), dtype=np.float32) for i in range(n + xf)]
+    px = raw[xf:]
+    for k in range(xf):
+        w = (k + 1) / xf
+        j = n - xf + k
+        px[j] = px[j] * (1.0 - w) + raw[k] * w
+    _write_gif(path, px, fps, colors,
+               f"{xf}-frame crossfade wrap" if xf else "hard seam at wrap")
+
+
 def export_video_gif(path: str, source: VideoSource, fps: float, seconds: float,
                      geo: Geometry, crossfade: float = 0.5, colors: int = 256):
     """Bake `seconds` of a video into a GIF for the device's flash playlist.

@@ -20,7 +20,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageSequence
 
 ROOT = Path(__file__).resolve().parent.parent
 SLOTS = "*black:0:black server:1:server gif:2:rain fx:7:aurora fx:8:gray_scott"
@@ -1491,3 +1491,207 @@ def test_a_panel_with_no_firmware_in_the_image_is_a_404(server, tmp_path):
         assert [f["panel"] for f in jcall(server, "GET", "/firmware")[2]["firmware"]] == ["m4"]
     finally:
         srv.FIRMWARE_ROOT = before
+
+
+# ---- flash gif slots: replacing what the board's own carousel plays ----------
+
+def m4_slots(*names):
+    """An M4's X-Slots: black, the served loop, then one gif slot per name."""
+    words = ["*black:0:black", "server:1:server"]
+    words += [f"gif:{i + 2}:{n}" for i, n in enumerate(names)]
+    return " ".join(words)
+
+
+def m4_board(server, *names):
+    etag = call(server, "GET", "/p/m4/current.gif")[1].get("ETag")
+    board = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots(*names))
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] >= 1)
+    return board
+
+
+def ctl_line(board):
+    """The next control line, skipping the keep-alives."""
+    while True:
+        line = board.line()
+        if line != "PING":
+            return line
+
+
+def slot_rows(server, panel="m4"):
+    return {s["name"]: s for s in jcall(server, "GET", f"/p/{panel}/gifs")[2]["slots"]}
+
+
+def test_installing_a_catalog_piece_tells_the_board_to_pull_it(server):
+    """The server stores the file and queues `pull`; the board fetches it by
+    name and says so in its next X-Slots, which is the only landing proof."""
+    asset = call(server, "GET", "/catalog/rain-window.gif?panel=m4")[2]
+    board = m4_board(server)
+    out = {}
+
+    def board_acts():
+        out["line"] = ctl_line(board)
+        board.close()
+        time.sleep(0.3)
+        out["second"] = m4_board(server, "rain")
+
+    t = threading.Thread(target=board_acts)
+    t.start()
+    status, _, body = jcall(server, "POST", "/p/m4/gifs",
+                            {"name": "rain", "catalog": "rain-window", "wait": 10})
+    t.join()
+    try:
+        assert status == 200, body
+        assert out["line"] == "CTL pull rain"
+        assert body["landed"] is True and body["queued"] == ["pull rain"]
+        assert body["source"] == {"kind": "catalog", "name": "rain-window"}
+        assert body["bytes"] == len(asset)
+
+        # The data plane: the bytes the board just pulled, and a second pull
+        # that costs nothing.
+        st, hdrs, raw = call(server, "GET", "/p/m4/gifs/rain.gif")
+        assert st == 200 and raw == asset
+        assert hdrs["ETag"] == body["etag"]
+        st304, _, empty = call(server, "GET", "/p/m4/gifs/rain.gif",
+                               headers={"If-None-Match": hdrs["ETag"]})
+        assert st304 == 304 and empty == b""
+
+        listing = jcall(server, "GET", "/p/m4/gifs")[2]
+        assert listing["max_files"] == server.mod.SLOT_MAX_FILES
+        assert listing["used_bytes"] == len(asset)
+        row = next(s for s in listing["slots"] if s["name"] == "rain")
+        assert row["on_board"] is True and row["bytes"] == len(asset)
+    finally:
+        out["second"].close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+    assert jcall(server, "GET", "/p/m4/gifs/nope.gif")[0] == 404
+
+
+def test_a_live_script_bakes_into_a_slot_as_a_loop_at_panel_geometry(server):
+    """The whole point of the renderer: something generative on a board that
+    cannot take frames. The slot is pending until the board reports it."""
+    board = m4_board(server, "rain")
+    try:
+        status, _, body = jcall(server, "POST", "/p/m4/gifs",
+                                {"name": "crawl", "live": "ticker", "seconds": 2,
+                                 "fps": 5, "colors": 32,
+                                 "knobs": {"MESSAGE": "SLOT"}, "wait": 0})
+        assert status == 202, body
+        assert body["landed"] is False and body["queued"] == ["pull crawl"]
+        assert body["source"] == {"kind": "live", "name": "ticker"}
+        assert ctl_line(board) == "CTL pull crawl"
+
+        raw = call(server, "GET", "/p/m4/gifs/crawl.gif")[2]
+        im = Image.open(io.BytesIO(raw))
+        assert im.size == (64, 32)
+        # PIL drops frames identical to their predecessor, so this counts
+        # motion, not the 10 the renderer handed it.
+        assert sum(1 for _ in ImageSequence.Iterator(im)) > 1
+        assert len(raw) == body["bytes"]
+        row = slot_rows(server)["crawl"]
+        assert row["bytes"] == len(raw) and row["on_board"] is False
+
+        for bad in ({"name": "nope", "live": "ticker", "seconds": 90},
+                    {"name": "nope", "live": "ticker", "fps": 99},
+                    {"name": "nope", "live": "ticker", "colors": 2},
+                    {"name": "nope", "live": "ticker", "knobs": {"NOPE": 1}},
+                    {"name": "nope", "live": "no-such-script"},
+                    {"name": "nope", "pattern": "plasma", "knobs": {"NOPE": 1}},
+                    {"name": "Nope", "pattern": "plasma"},
+                    {"name": "nope", "pattern": "plasma", "catalog": "rain-window"},
+                    {"name": "nope", "catalog": "rain-window", "fps": 10},
+                    {"name": "nope"}):
+            assert jcall(server, "POST", "/p/m4/gifs", bad)[0] == 400, bad
+        assert "nope" not in slot_rows(server)
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_slots_are_refused_past_the_count_and_past_the_flash_budget(server):
+    """Both limits are the board's, not the server's: it holds every slot on
+    one small filesystem, beside the loop the server already serves it."""
+    srv = server.mod
+    jcall(server, "PUT", "/catalog/slot-dot.gif", _tiny_gif((64, 32)),
+          {"Content-Type": "image/gif"})
+    slots = server.bakery.stores["m4"].gifs
+    board = m4_board(server, "rain")
+    fillers = []
+    try:
+        while len(slot_rows(server)) < srv.SLOT_MAX_FILES:
+            name = "filler-%d" % len(slot_rows(server))
+            status, _, body = jcall(server, "POST", "/p/m4/gifs",
+                                    {"name": name, "catalog": "slot-dot", "wait": 0})
+            assert status == 202, body
+            fillers.append(name)
+        status, _, body = jcall(server, "POST", "/p/m4/gifs",
+                                {"name": "one-too-many", "catalog": "slot-dot",
+                                 "wait": 0})
+        assert status == 400, body
+        assert str(srv.SLOT_MAX_FILES) in body["error"]
+        assert "one-too-many" not in slot_rows(server)
+    finally:
+        for name in fillers:
+            slots.drop(name)
+
+    # Now the bytes. Tell the panel it has exactly 1000 spare bytes beyond
+    # what it is already holding, and watch the arithmetic come back.
+    try:
+        asset = call(server, "GET", "/catalog/rain-window.gif?panel=m4")[2]
+        served = len(call(server, "GET", "/p/m4/current.gif")[2])
+        used = jcall(server, "GET", "/p/m4/gifs")[2]["used_bytes"]
+        call(server, "GET", "/p/m4/gifs/rain.gif",
+             headers={"X-Flash-Free": str(srv.FLASH_MARGIN + served + used + 1000)})
+        assert jcall(server, "GET", "/p/m4/gifs")[2]["free_bytes"] == 1000
+        status, _, body = jcall(server, "POST", "/p/m4/gifs",
+                                {"name": "overflow", "catalog": "rain-window",
+                                 "wait": 0})
+        assert status == 413, body
+        for number in (len(asset), used, used + len(asset), used + 1000):
+            assert str(number) in body["error"], (number, body["error"])
+        assert "overflow" not in slot_rows(server)
+    finally:
+        call(server, "GET", "/p/m4/gifs/rain.gif",
+             headers={"X-Flash-Free": "2000000"})
+        board.close()
+        jcall(server, "DELETE", "/catalog/slot-dot")
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_deleting_a_slot_queues_drop_and_takes_the_file_with_it(server):
+    path = server.bakery.stores["m4"].gifs.file("rain")
+    assert path.exists()
+    board = m4_board(server, "rain", "crawl")
+    out = {}
+
+    def board_acts():
+        out["line"] = ctl_line(board)
+        board.close()
+        time.sleep(0.3)
+        out["second"] = m4_board(server, "crawl")
+
+    t = threading.Thread(target=board_acts)
+    t.start()
+    status, _, body = jcall(server, "DELETE", "/p/m4/gifs/rain?wait=10")
+    t.join()
+    try:
+        assert status == 200, body
+        assert out["line"] == "CTL drop rain"
+        assert body["landed"] is True and body["deleted"] is True
+        assert not path.exists()
+        assert "rain" not in slot_rows(server)
+        assert jcall(server, "DELETE", "/p/m4/gifs/rain")[0] == 404
+        assert jcall(server, "GET", "/p/m4/gifs/rain.gif")[0] == 404
+    finally:
+        out["second"].close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_a_slot_needs_a_board_holding_the_stream(server):
+    """Nothing to relay `pull` to is a 409 — but the file is stored, so the
+    same POST once the board is back is all it takes."""
+    status, _, body = jcall(server, "POST", "/p/m4/gifs",
+                            {"name": "offline", "catalog": "rain-window", "wait": 0})
+    assert status == 409, body
+    assert "offline.gif is stored here" in body["error"]
+    assert slot_rows(server)["offline"]["on_board"] is False
+    server.bakery.stores["m4"].gifs.drop("offline")

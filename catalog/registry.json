@@ -951,6 +951,76 @@
       ],
       "description": "Water seen side-on. Black above, one bright waterline rolling across the panel as three waves meet and pass (two travel right, one back left), and below it deep blue water lit by a sparse, slowly shifting caustic web that bends with the surface above it.",
       "notes": "Requested as 'liquid, water moving, minimal but appealing'. Rendered natively at both geometries (a row-double would thicken the hairline waterline to 2 px and stair-step it). Caustics are sampled in SURFACE coordinates (depth below the line), so crests bend the web beneath them -- that coupling is what makes it one liquid. All temporal rates integer cycles/loop. THREE FIXES: (1) first render had caustics as bright as the waterline right under it, so the defining element got lost -- caustics dimmed to (30,85,120), fade in over 3 px below the surface, ridges thinned (1.6 -> 2.4); asserted caustic peak < 0.65x line peak (now 64 vs 179). (2) dimming exposed the water body fill as the loudest thing underwater (median luma 10, contrast 2.0x = flat slab); DEEP_RGB halved, contrast 3.3x m4 / 4.1x s3. (3) waterline detector took the brightest pixel per column and latched onto caustics in 6/64 columns, reporting a 10 px span the waves cannot produce; it now takes the topmost lit pixel (sky is asserted black) and is cross-checked against the wave model in every column."
+    },
+    {
+      "id": "0-particles",
+      "name": "Particles (flash slot 0)",
+      "description": "Drifting particle field, baked for the board's own playlist.",
+      "tags": [
+        "ambient",
+        "abstract"
+      ],
+      "created": "2026-08-25",
+      "seconds": 6.0,
+      "fps": 25.0,
+      "frames": 150,
+      "colors": null
+    },
+    {
+      "id": "1-lastcall-particles",
+      "name": "Last Call — Particles",
+      "description": "Bar-gig playlist, 2026-08: particles under the Last Call caption.",
+      "tags": [
+        "text",
+        "bar"
+      ],
+      "created": "2026-08-25",
+      "seconds": 6.0,
+      "fps": 25.0,
+      "frames": 150,
+      "colors": null
+    },
+    {
+      "id": "2-lastcall-sweep",
+      "name": "Last Call — Sweep",
+      "description": "Bar-gig playlist, 2026-08: a sweep behind the Last Call caption.",
+      "tags": [
+        "text",
+        "bar"
+      ],
+      "created": "2026-08-25",
+      "seconds": 6.0,
+      "fps": 25.0,
+      "frames": 150,
+      "colors": null
+    },
+    {
+      "id": "3-lastcall-plasma",
+      "name": "Last Call — Plasma",
+      "description": "Bar-gig playlist, 2026-08: plasma behind the Last Call caption.",
+      "tags": [
+        "text",
+        "bar"
+      ],
+      "created": "2026-08-25",
+      "seconds": 12.0,
+      "fps": 25.0,
+      "frames": 300,
+      "colors": null
+    },
+    {
+      "id": "4-lastcall-fire",
+      "name": "Last Call — Fire",
+      "description": "Bar-gig playlist, 2026-08: fire behind the Last Call caption.",
+      "tags": [
+        "text",
+        "bar"
+      ],
+      "created": "2026-08-25",
+      "seconds": 6.0,
+      "fps": 25.0,
+      "frames": 150,
+      "colors": null
     }
   ],
   "builtins": [

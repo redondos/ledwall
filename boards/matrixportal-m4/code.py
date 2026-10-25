@@ -248,6 +248,9 @@ srv_got_new = False  # a NEW line arrived: a bake waits on /current.gif
 srv_got_bye = False  # the server closed its 10-minute cap
 srv_got_ctl = False  # a CTL line set ctl_target: the carousel must move
 ctl_target = None  # carousel index a CTL line asked for, taken by gif_mode
+slot_queue = []  # ("pull"|"drop", name) relayed by the server, drained by
+#   stream_service where the open gif can be handed back first
+slot_dirty = False  # /gifs changed: reconnect so X-Slots re-reports it
 fw_etag = None  # last firmware etag installed, from /code.etag
 fw_next = 0.0  # monotonic of the next self-update check (0 = not scheduled)
 fw_healthy = False  # this code.py has run long enough to clear nvm[3]
@@ -605,9 +608,153 @@ def ctl_apply(cmd):
         return "ok %d %s" % (ctl_target, verb)
     if verb == "list":
         return "ok " + slots_report()
+    if verb in ("pull", "drop"):
+        if len(parts) < 2:
+            return "err %s wants a slot name" % verb
+        name = parts[1]
+        if not slot_name_ok(name):
+            return "err %s is not a slot name" % name[:24]
+        # Queued, not done here: both touch the flash, and the carousel may
+        # have the very file open through gifio. stream_service drains the
+        # queue where it can hand the file back first, exactly as a NEW bake
+        # does. The carousel is left alone — installing is not showing.
+        if (verb, name) not in slot_queue:
+            slot_queue.append((verb, name))
+        return "ok %s %s queued" % (verb, name)
     # `fx`, `set`, `unset` and the rest of the S3's grammar reach here. Saying
     # so is better than a silent drop: the server turns a refusal into a 400.
     return "err %s is not supported on this board" % verb
+
+
+def slot_name_ok(name):
+    """A slot name the server would accept: lowercase, digits, dashes, <= 24.
+
+    Checked on the board too, because this one becomes a filename under
+    /gifs: a relayed `..` or a slash must never reach open().
+    """
+    if not 1 <= len(name) <= 24:
+        return False
+    for ch in name:
+        if not (("a" <= ch <= "z") or ("0" <= ch <= "9") or ch == "-"):
+            return False
+    return name[0] != "-"
+
+
+def slot_path(name):
+    return "%s/%s.gif" % (GIF_DIR, name)
+
+
+def slot_free():
+    """Bytes installable right now, for the refusal below."""
+    try:
+        st = os.statvfs("/")
+    except (OSError, AttributeError):
+        return None
+    return st[1] * st[4]
+
+
+def slot_pull(name, release=None):
+    """Fetch one named slot into /gifs. True when the file changed.
+
+    The same conditional-GET shape as srv_fetch, against
+    <SERVER_ROOT>/gifs/<name>.gif: stream to a .tmp, check the GIF magic and
+    the length, then rename. `release` closes the playing gif first, because
+    replacing the file the decoder is reading is how FAT corruption happens.
+    """
+    url = SERVER_BASE.rstrip("/") + SERVER_ROOT + "/gifs/" + name + ".gif"
+    tmp = slot_path(name) + ".tmp"
+    resp = None
+    got = 0
+    length = 0
+    bad = False
+    try:
+        resp = srv_session.get(url, headers={"Accept": "image/gif"},
+                               timeout=HTTP_TIMEOUT_S)
+        if resp.status_code != 200:
+            print("srv: slot %s http %d" % (name, resp.status_code))
+            resp.close()
+            return False
+        length = int(resp.headers.get("content-length") or 0)
+        if not 0 < length <= MAX_GIF_BYTES:
+            print("srv: refusing %d bytes for slot %s" % (length, name))
+            resp.close()
+            return False
+        free = slot_free()
+        if free is not None and length > free - 8192:
+            print("srv: slot %s needs %d, only %d free" % (name, length, free))
+            resp.close()
+            return False
+        if release is not None:
+            release()  # from here on we write
+        head = b""
+        with open(tmp, "wb") as out:
+            for part in resp.iter_content(1024):
+                if len(head) < 6:
+                    head += part[:6 - len(head)]
+                    if len(head) == 6 and head not in (b"GIF87a", b"GIF89a"):
+                        bad = True
+                        break
+                got += len(part)
+                if got > length:
+                    bad = True
+                    break
+                out.write(part)
+        resp.close()
+    except Exception as err:  # noqa: BLE001 - as srv_fetch: a network fault
+        #   may cost one slot install, never the panel
+        if resp is not None:
+            resp.close()
+        print("srv: slot %s failed (%s)" % (name, err))
+        bad = True
+    finally:
+        gc.collect()
+    if bad or got != length:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        print("srv: slot %s not installed" % name)
+        return False
+    try:
+        try:
+            os.remove(slot_path(name))
+        except OSError:
+            pass
+        os.rename(tmp, slot_path(name))
+    except OSError as err:
+        print("srv: cannot install slot %s (%s)" % (name, err))
+        return False
+    print("srv: slot %s installed, %d bytes" % (name, length))
+    return True
+
+
+def slot_drop(name, release=None):
+    """Remove one named slot. True when a file went away."""
+    if release is not None:
+        release()
+    try:
+        os.remove(slot_path(name))
+    except OSError:
+        print("srv: slot %s was not there" % name)
+        return False
+    print("srv: slot %s removed" % name)
+    return True
+
+
+def slot_drain(release=None):
+    """Run the queued pull/drop commands. True when /gifs changed.
+
+    Called from stream_service, at the one depth where the esp32spi chain
+    still fits the pystack and where the caller can hand back an open gif.
+    """
+    changed = False
+    while slot_queue:
+        verb, name = slot_queue.pop(0)
+        if verb == "pull":
+            changed = slot_pull(name, release) or changed
+        else:
+            changed = slot_drop(name, release) or changed
+    return changed
 
 
 def fw_load_etag():
@@ -908,6 +1055,7 @@ def stream_service(release=None):
     `release` is forwarded to srv_fetch: see there for why it matters.
     """
     global srv_next, srv_fails, srv_got_new, srv_got_bye, srv_last_rx, fw_next
+    global slot_dirty
     srv_next = time.monotonic() + STREAM_CHECK_S  # rescheduled again below on
     #   failure paths; this covers the early returns
     if srv_state < 0 or srv_url is None:
@@ -989,6 +1137,16 @@ def stream_service(release=None):
         srv_got_bye = False
         stream_close("server cap")
         srv_next = time.monotonic()
+    elif slot_queue or slot_dirty:
+        # A pull or a drop rewrote /gifs. Reconnect so the next X-Slots
+        # reports the new set: that report is the server's only evidence the
+        # install landed, and the carousel picks the file up on its own lap.
+        if slot_queue and may_install:
+            slot_dirty = slot_drain(release) or slot_dirty
+        if not slot_queue:
+            stream_close("slots changed" if slot_dirty else "slot command")
+            srv_next = time.monotonic()
+            slot_dirty = False
     elif srv_got_ctl:
         # The carousel is about to move (gif_mode consumes the flag); drop the
         # stream so the reconnect re-sends X-Slots with the new `*`. That
@@ -1345,7 +1503,7 @@ def gif_mode():
                         break
                     stream_service(release_slot)
                     if open_gif_released:
-                        print("gif: new server gif")
+                        print("gif: flash rewritten (bake or slot); rescanning")
                         break
                     if srv_got_ctl:
                         break  # the loop head takes ctl_target

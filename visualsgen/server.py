@@ -354,6 +354,79 @@ class Previewer:
         return data
 
 
+# Flash slots: the GIFs the board's carousel plays off its own filesystem,
+# the set this server can replace over WiFi. A name is the file's stem on a
+# FAT volume the board writes with 8.3-era code, so: lowercase, digits and
+# hyphens, short. The count is what a lap of the carousel and one small
+# filesystem can carry; the byte budget is enforced per panel against cap().
+SLOT_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,23}")
+SLOT_MAX_FILES = 12
+# Bake bounds for the two generative sources. Narrower than a /pattern bake
+# on purpose: a slot is written to flash and then played for hours, so the
+# honest knobs are "how long a loop" and "how big a palette", and 20 fps is
+# already past what a board decoding from flash holds.
+SLOT_SECONDS = (2.0, 30.0)
+SLOT_FPS = (2, 20)
+SLOT_COLORS = (8, 256)
+SLOT_DEFAULTS = {"seconds": 8.0, "fps": 10, "colors": 64}
+SLOT_CROSSFADE_S = 0.5
+SLOT_WAIT_DEFAULT_S = 20.0
+SLOT_WAIT_MAX_S = 60.0
+
+
+def slot_number(body: dict, key: str, bounds: tuple, integer: bool):
+    """One bake parameter, refused rather than clamped when out of range:
+    a silently shortened loop is a bug report about something else."""
+    value = body.get(key, SLOT_DEFAULTS[key])
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or (integer and not isinstance(value, int)):
+        raise ApiError(400, f"{key} must be "
+                            f"{'an integer' if integer else 'a number'}")
+    low, high = bounds
+    if not low <= value <= high:
+        raise ApiError(400, f"{key} must be between {low:g} and {high:g}, "
+                            f"got {value:g} (out of range is refused, not clamped)")
+    return int(value) if integer else float(value)
+
+
+def bake_slot_gif(kind: str, ref: str, panel: Panel, scripts: "LiveLibrary",
+                  bake_lock: threading.Lock, scratch_dir: Path,
+                  seconds: float, fps: int, colors: int, knobs: dict) -> bytes:
+    """Render a live script or a test pattern at this panel's geometry into
+    the looping GIF bytes a flash slot holds.
+
+    This is the only route anything generative has onto a board with no
+    frame port: the server renders, the board downloads a file. The scratch
+    file goes under $DATA_DIR because the pod's root filesystem is read-only
+    and there is no /tmp.
+    """
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    path = scratch_dir / f"slot-{panel.id}-{kind}-{ref}.scratch.gif"
+    with bake_lock:  # one CPU-heavy render at a time; same lock as bake()
+        src = None
+        try:
+            if kind == "live":
+                try:
+                    src = live.ScriptSource(scripts.path(ref), panel.geo, knobs)
+                except live.ScriptError as exc:
+                    raise ApiError(422, f"{ref}: {exc}", detail=exc.detail) from exc
+                render = src.frame
+            else:
+                render, _ = gen.make_test_renderer(ref, knobs.get("text", ""),
+                                                   knobs.get("bg", "plasma"),
+                                                   panel.geo)
+            try:
+                gen.export_loop_gif(str(path), render, float(fps), seconds,
+                                    crossfade=SLOT_CROSSFADE_S, colors=colors)
+            except live.ScriptError as exc:
+                raise ApiError(422, f"{ref}: {exc}", detail=exc.detail) from exc
+            return path.read_bytes()
+        finally:
+            if src is not None:
+                src.close()
+            path.unlink(missing_ok=True)
+
+
 SEED_CATALOG_DIR = Path(__file__).resolve().parent.parent / "catalog"
 CATALOG_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 CATALOG_MAX_TAGS = 20
@@ -1449,6 +1522,118 @@ class Snapshot:
         }
 
 
+class GifSlots:
+    """One panel's replaceable flash GIFs: `<panel>/gifs/<name>.gif` on disk
+    plus a `slots.json` row per file — bytes, ETag, where it came from, when.
+
+    The board pulls these by name and keeps every one of them on a single
+    small filesystem at once, so the manifest is also the budget: what is
+    already installed is what a new slot has to fit beside. Nothing here
+    describes slot 0 — black is synthesised on the board, not a file.
+    """
+
+    def __init__(self, panel: Panel, data_dir: Path):
+        self.panel = panel
+        self.dir = data_dir / "gifs"
+        self.manifest = data_dir / "slots.json"
+        self._lock = threading.Lock()
+        self.items: dict[str, dict] = {}
+
+    def load(self):
+        if not self.manifest.exists():
+            return
+        try:
+            data = json.loads(self.manifest.read_text())
+        except ValueError:
+            log(f"[gifs:{self.panel.id}] {self.manifest} is not JSON; starting empty")
+            return
+        if not isinstance(data, dict):
+            return
+        # A row whose file did not survive is a row about nothing: acting on
+        # it would tell the board to pull a 404.
+        self.items = {k: v for k, v in data.items()
+                      if isinstance(v, dict) and self.file(k).exists()}
+        if self.items:
+            log(f"[gifs:{self.panel.id}] adopted {len(self.items)} slot(s), "
+                f"{self.used()} bytes: {', '.join(sorted(self.items))}")
+        if len(self.items) != len(data):
+            self._save()
+
+    def file(self, name: str) -> Path:
+        return self.dir / f"{name}.gif"
+
+    def _save(self):
+        _write_atomic(self.manifest, json.dumps(self.items, indent=2, sort_keys=True)
+                      .encode() + b"\n")
+
+    def _used(self) -> int:
+        return sum(int(row.get("bytes", 0)) for row in self.items.values())
+
+    def _room(self, name: str):
+        if name not in self.items and len(self.items) >= SLOT_MAX_FILES:
+            raise ApiError(400, f"{self.panel.id} already holds {SLOT_MAX_FILES} "
+                                f"gif slots, which is the limit "
+                                f"(SLOT_MAX_FILES={SLOT_MAX_FILES}): "
+                                f"{', '.join(sorted(self.items))}. Delete one first.")
+
+    def used(self) -> int:
+        with self._lock:
+            return self._used()
+
+    def list(self) -> dict:
+        with self._lock:
+            return {k: dict(v) for k, v in sorted(self.items.items())}
+
+    def get(self, name: str) -> dict | None:
+        with self._lock:
+            row = self.items.get(name)
+            return dict(row) if row is not None else None
+
+    def room(self, name: str):
+        """Refuse a thirteenth slot before anything is rendered for it."""
+        with self._lock:
+            self._room(name)
+
+    def put(self, name: str, data: bytes, source: dict, budget: int,
+            bound: str) -> dict:
+        """Write the file and its manifest row, or refuse with the sum.
+
+        Both limits are re-checked here, under the lock, because the count
+        was checked before the render and the bytes only exist after it.
+        """
+        row = {"bytes": len(data), "etag": _etag(data), "source": source,
+               "at": _now_iso()}
+        with self._lock:
+            self._room(name)
+            others = self._used() - int(self.items.get(name, {}).get("bytes", 0))
+            if others + len(data) > budget:
+                raise ApiError(
+                    413,
+                    f"{name}.gif is {len(data)} bytes and {self.panel.id}'s other "
+                    f"slots are {others}: {others + len(data)} together, over the "
+                    f"{budget} bytes left for slots ({bound} minus the served "
+                    f"loop). Delete a slot, or bake with fewer colors, a lower "
+                    f"fps, or fewer seconds.")
+            self.dir.mkdir(parents=True, exist_ok=True)
+            _write_atomic(self.file(name), data)
+            self.items[name] = row
+            self._save()
+        log(f"[gifs:{self.panel.id}] stored {name}.gif: {len(data)} bytes from "
+            f"{source['kind']} {source['name']}, etag {row['etag']}")
+        return dict(row)
+
+    def drop(self, name: str) -> dict:
+        with self._lock:
+            row = self.items.pop(name, None)
+            if row is None:
+                raise ApiError(404, f"{self.panel.id} has no gif slot {name!r}; "
+                                    f"it has {', '.join(sorted(self.items)) or 'none'}")
+            self.file(name).unlink(missing_ok=True)
+            self._save()
+        log(f"[gifs:{self.panel.id}] dropped {name}.gif ({row.get('bytes')} bytes)")
+        return dict(row)
+
+
 class Store:
     """One panel's slice of $DATA_DIR: its GIF, sidecars, and stream waiters."""
 
@@ -1484,6 +1669,9 @@ class Store:
         # fresh report from the one it started with).
         self.fetched: dict | None = None
         self.slots_seq = 0
+        # The replaceable carousel files this panel carries, as opposed to
+        # `slots` above, which is what the board says it is actually holding.
+        self.gifs = GifSlots(panel, data_dir)
         self.streamer = Streamer(panel)
 
     # ---- lifecycle ---------------------------------------------------------
@@ -1491,6 +1679,7 @@ class Store:
     def load(self):
         """Adopt existing state on startup (pod restart, PVC reuse)."""
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.gifs.load()
         if self.device_file.exists():
             try:
                 dev = json.loads(self.device_file.read_text())
@@ -1732,6 +1921,17 @@ class Store:
                        device.get("last_seen", "?"))
                 )
         return self.panel.cap, f"{self.panel.id}'s static cap"
+
+    def slot_budget(self) -> tuple[int, str]:
+        """How many bytes all the carousel files may add up to, and why.
+
+        The board holds the slots *and* the served /server.gif on one flash
+        at the same time, so the served loop is spent capacity: what is left
+        for slots is cap() minus whatever is published right now.
+        """
+        cap, bound = self.cap()
+        served = len(self.snapshot.data) if self.snapshot else 0
+        return max(0, cap - served), bound
 
     def bake(self, params: dict) -> Snapshot:
         """Render one loop at this panel's geometry and publish it."""
@@ -2755,6 +2955,12 @@ class Handler(BaseHTTPRequestHandler):
                                            ", ".join(sorted(scoped))))
                 leaf(self.bakery.store(resolve_panel(unquote(parts[1]))))
                 return
+            if len(parts) == 4 and parts[0] == "p" and parts[2] == "gifs":
+                # One slot file: the only /p/<panel>/ path with a name under
+                # the leaf, because the board addresses a slot by its name.
+                self._gif_slot(self.bakery.store(resolve_panel(unquote(parts[1]))),
+                               unquote(parts[3]))
+                return
             if len(parts) == 3 and parts[0] == "fx" and parts[2] == "preview.gif" \
                     and self.command == "GET":
                 self._fx_preview(unquote(parts[1]))
@@ -2826,6 +3032,7 @@ class Handler(BaseHTTPRequestHandler):
                 "status": self._status_one,
                 "shows": self._shows_one,
                 "now.gif": self._now_gif,
+                "gifs": self._gifs,
             },
         )
 
@@ -2836,7 +3043,8 @@ class Handler(BaseHTTPRequestHandler):
                         "ctl": self._post_ctl,
                         "knob": self._post_knob,
                         "scene": self._post_scene,
-                        "show": self._post_show})
+                        "show": self._post_show,
+                        "gifs": self._post_gifs})
 
     def do_PUT(self):
         self._dispatch({}, {"current.gif": self._put_gif})
@@ -3151,6 +3359,233 @@ class Handler(BaseHTTPRequestHandler):
         if "preset" in body:
             result["preset"] = body["preset"]
         self._json(status, result)
+
+    def _gifs(self, store: Store):
+        """What this panel's carousel is meant to be holding, and what the
+        board says it actually holds. A slot it has not pulled yet is
+        `on_board: false` — pending, rather than invented."""
+        rows = store.gifs.list()
+        used = sum(row["bytes"] for row in rows.values())
+        budget, _ = store.slot_budget()
+        on_board = {s["name"] for s in (store.slots or ()) if s["kind"] == "gif"}
+        self._json(200, {
+            "panel": store.panel.id,
+            "max_files": SLOT_MAX_FILES,
+            "free_bytes": max(0, budget - used),
+            "used_bytes": used,
+            "slots": [{"name": name, **row, "on_board": name in on_board}
+                      for name, row in rows.items()],
+        })
+
+    def _relay_slot(self, store: Store, line: str, settled, wait_s: float,
+                    stored: str = "") -> dict:
+        """Queue one slot command on the held stream and wait for the board's
+        own report to agree with it.
+
+        Same channel and same refusals as a show: a line queued with nobody
+        listening would fire at an arbitrary later moment. The evidence is a
+        *fresh* X-Slots report — one newer than the one we started with —
+        whose gif names satisfy `settled`.
+        """
+        t0 = time.monotonic()
+        with store.change:
+            seq0 = store.slots_seq
+            if store.slots is None and store.streams:
+                raise ApiError(400, f"{store.panel.id} reports no slots, so it has no "
+                                    f"control channel: its firmware takes only "
+                                    f"NEW/BYE and would ignore `{line}`{stored}")
+            if store.streams == 0:
+                raise ApiError(409, f"{store.panel.id} holds no /stream right now "
+                                    f"(off, on USB, or reconnecting); nothing to "
+                                    f"relay `{line}` to{stored}")
+            store.ctl_queue.append(line)
+            store.change.notify_all()
+
+            def gif_names() -> set:
+                return {s["name"] for s in store.slots or () if s["kind"] == "gif"}
+
+            def landed() -> bool:
+                return store.slots_seq > seq0 and settled(gif_names())
+
+            store.change.wait_for(landed, timeout=max(0.0, wait_s))
+            ok = landed()
+            evidence = {"waited_s": round(time.monotonic() - t0, 2),
+                        "slots_reported_since": store.slots_seq > seq0,
+                        "on_board": sorted(gif_names())}
+        return {"queued": [line], "landed": ok, "evidence": evidence}
+
+    def _post_gifs(self, store: Store):
+        """Install one GIF into a flash slot and tell the board to come and
+        get it.
+
+        Body is a slot name plus exactly one source: `{"catalog": ID}` for a
+        stored piece already at this panel's geometry, `{"live": ID}` or
+        `{"pattern": NAME}` for a loop baked here and now. Deliberately no
+        raw upload: a slot is something the library can reproduce.
+        200 landed / 202 queued, the evidence rule of /show.
+        """
+        try:
+            body = json.loads(self._read_body(MAX_JSON_BYTES))
+        except ValueError as exc:
+            raise ApiError(400, "body is not JSON") from exc
+        if not isinstance(body, dict):
+            raise ApiError(400, 'body wants {"name": ..., '
+                                '"catalog"|"live"|"pattern": ...}')
+        unknown = set(body) - {"name", "catalog", "live", "pattern", "seconds",
+                               "fps", "colors", "knobs", "wait"}
+        if unknown:
+            raise ApiError(400, f"unknown field(s): {', '.join(sorted(unknown))}")
+        name = body.get("name")
+        if not isinstance(name, str) or not SLOT_NAME.fullmatch(name):
+            raise ApiError(400, "name must match ^[a-z0-9][a-z0-9-]{0,23}$: it is "
+                                "the filename the board keeps on its flash")
+        sources = [k for k in ("catalog", "live", "pattern") if k in body]
+        if len(sources) != 1:
+            raise ApiError(400, f"body wants exactly one source — catalog, live or "
+                                f"pattern (got {', '.join(sources) or 'none'})")
+        kind = sources[0]
+        ref = body[kind]
+        if not isinstance(ref, str) or not ref:
+            raise ApiError(400, f"{kind} must name one")
+        wait = body.get("wait", SLOT_WAIT_DEFAULT_S)
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)) \
+                or not 0 <= wait <= SLOT_WAIT_MAX_S:
+            raise ApiError(400, f"wait must be a number of seconds, "
+                                f"0..{SLOT_WAIT_MAX_S:g}")
+        # The count limit is checked before anything is rendered for a name
+        # that cannot be stored; GifSlots.put re-checks it under its lock.
+        store.gifs.room(name)
+        cap, bound = store.cap()
+        if kind == "catalog":
+            for field in ("seconds", "fps", "colors", "knobs"):
+                if field in body:
+                    raise ApiError(400, f"{field} is for live and pattern bakes; a "
+                                        f"catalog slot is the stored asset verbatim")
+            path = self.catalog.asset(ref, store.panel.id)
+            if path is None:
+                if self.catalog.get(ref) is None:
+                    raise ApiError(400, f"no catalog entry {ref!r}; GET /catalog "
+                                        f"lists them")
+                raise ApiError(400, f"catalog entry {ref!r} has no "
+                                    f"{store.panel.geometry} asset for {store.panel.id}")
+            data = path.read_bytes()
+        else:
+            knobs = body.get("knobs") or {}
+            if not isinstance(knobs, dict):
+                raise ApiError(400, "knobs must be an object")
+            seconds = slot_number(body, "seconds", SLOT_SECONDS, integer=False)
+            fps = slot_number(body, "fps", SLOT_FPS, integer=True)
+            colors = slot_number(body, "colors", SLOT_COLORS, integer=True)
+            data = bake_slot_gif(kind, ref, store.panel, self.scripts,
+                                 self.bakery.bake_lock, self.bakery.dir, seconds,
+                                 fps, colors,
+                                 self._slot_knobs(kind, ref, knobs))
+        if len(data) > cap:
+            raise ApiError(413, f"{name}.gif is {len(data)} bytes, over {cap} — the "
+                                f"limit is {bound}; retry with fewer colors, a lower "
+                                f"fps, or fewer seconds")
+        gif_seconds, frames = validate_gif(data, store.panel, cap)
+        budget, bound = store.slot_budget()
+        row = store.gifs.put(name, data, {"kind": kind, "name": ref}, budget, bound)
+        result = {"panel": store.panel.id, "name": name, "source": row["source"],
+                  "bytes": row["bytes"], "etag": row["etag"], "at": row["at"],
+                  "seconds": gif_seconds, "frames": frames}
+        result.update(self._relay_slot(
+            store, f"pull {name}", lambda names: name in names, float(wait),
+            stored=f" — {name}.gif is stored here, so POST again once it is back"))
+        if not result["landed"]:
+            result["note"] = (f"no X-Slots report naming {name} within {wait:g} s; "
+                              f"the board may still be downloading — poll "
+                              f"GET /p/{store.panel.id}/gifs (on_board)")
+        self._json(200 if result["landed"] else 202, result)
+
+    def _slot_knobs(self, kind: str, ref: str, knobs: dict) -> dict:
+        """Coerce a bake's parameters: a live script's own KNOBS, or the two
+        a test pattern has. Unknown keys are a 400, never a silent default."""
+        if kind == "live":
+            info = self.scripts.get(ref)
+            if info is None:
+                raise ApiError(400, f"no live script {ref!r}; GET /live lists them")
+            out = {}
+            for key, value in knobs.items():
+                if key not in info["knobs"]:
+                    raise ApiError(400, f"live {ref} has no knob {key!r}; it has "
+                                        f"{', '.join(info['knobs']) or 'none'}")
+                try:
+                    out[key] = live.coerce(info["knobs"][key], value)
+                except ValueError as exc:
+                    raise ApiError(400, f"{key}: {exc}") from exc
+            return out
+        if ref not in PATTERNS:
+            raise ApiError(400, f"pattern must be one of {', '.join(PATTERNS)}")
+        extra = set(knobs) - {"text", "bg"}
+        if extra:
+            raise ApiError(400, f"pattern {ref} has no knob(s) "
+                                f"{', '.join(sorted(extra))}; it has text, bg")
+        text = knobs.get("text", "")
+        if not isinstance(text, str) or len(text) > MAX_TEXT_CHARS:
+            raise ApiError(400, f"text must be a string of at most "
+                                f"{MAX_TEXT_CHARS} characters")
+        bg = knobs.get("bg", "plasma")
+        if bg not in BACKGROUNDS:
+            raise ApiError(400, f"bg must be one of {', '.join(BACKGROUNDS)}")
+        if ref == "text" and not text.strip():
+            raise ApiError(400, "pattern text requires a non-empty knobs.text")
+        return {"text": text.strip(), "bg": bg}
+
+    def _gif_slot(self, store: Store, leaf: str):
+        """`GET /p/<panel>/gifs/<name>.gif` is the data plane: the bytes the
+        board downloads when it is told to pull one, with the manifest's
+        ETag so a re-pull is a 304. `DELETE /p/<panel>/gifs/<name>` tells the
+        board to drop it, waits for its report to agree, then forgets it."""
+        if self.command == "GET":
+            if not leaf.endswith(".gif"):
+                raise ApiError(404, f"slot files are "
+                                    f"/p/{store.panel.id}/gifs/<name>.gif")
+            name = leaf[:-4]
+            row = self._slot_row(store, name)
+            self._note_flash_header(store)
+            headers = (("ETag", row["etag"]), ("Cache-Control", "no-cache"))
+            if etag_matches(self.headers.get("If-None-Match"), row["etag"]):
+                self._respond(304, b"", "image/gif", headers)
+                return
+            try:
+                data = store.gifs.file(name).read_bytes()
+            except OSError as exc:
+                raise ApiError(404, f"{name} is in {store.panel.id}'s manifest but "
+                                    f"its file is gone") from exc
+            self._respond(200, data, "image/gif", headers)
+            return
+        if self.command != "DELETE":
+            raise ApiError(405, "gif slots take GET and DELETE")
+        name = leaf
+        self._slot_row(store, name)
+        raw = self._query().get("wait")
+        try:
+            wait = SLOT_WAIT_DEFAULT_S if raw is None else float(raw)
+        except ValueError as exc:
+            raise ApiError(400, "wait must be a number of seconds") from exc
+        if not 0 <= wait <= SLOT_WAIT_MAX_S:
+            raise ApiError(400, f"wait must be 0..{SLOT_WAIT_MAX_S:g} seconds")
+        result = {"panel": store.panel.id, "name": name, "deleted": True}
+        result.update(self._relay_slot(store, f"drop {name}",
+                                       lambda names: name not in names, wait))
+        # The server forgets it either way: it is the record of what it has
+        # offered, and a board that missed the line drops the file on the
+        # next one rather than holding a slot nothing can replace.
+        result["bytes"] = store.gifs.drop(name)["bytes"]
+        if not result["landed"]:
+            result["note"] = (f"no X-Slots report without {name} within {wait:g} s; "
+                              f"it is gone from the server either way — poll "
+                              f"GET /p/{store.panel.id}/gifs (on_board)")
+        self._json(200 if result["landed"] else 202, result)
+
+    def _slot_row(self, store: Store, name: str) -> dict:
+        row = store.gifs.get(name)
+        if row is None:
+            raise ApiError(404, f"{store.panel.id} has no gif slot {name!r}; "
+                                f"GET /p/{store.panel.id}/gifs lists them")
+        return row
 
     def _catalog(self):
         self._json(200, {"items": self.catalog.public(),
