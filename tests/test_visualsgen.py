@@ -85,6 +85,10 @@ def server(tmp_path_factory):
     flash = FakeFlash()
     srv.Handler.effects = srv.FxLibrary(srv.fxsim.FX_DIR, data / "fx",
                                         srv.Handler.fx, lambda: flash)
+    # No token in tests: the mirror is wired but off, which is also the
+    # posture of a server nobody has given GitHub credentials to.
+    srv.Handler.mirror = srv.Mirror(data, None)
+    srv.Handler.mirror.start()
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
     httpd.daemon_threads = True
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -868,6 +872,43 @@ def test_catalog_upload_flow_renders_both_geometries_and_shows(server):
 
     assert jcall(server, "DELETE", "/catalog/test-comet")[0] == 200
     assert jcall(server, "GET", "/catalog/test-comet")[0] == 404
+
+
+def test_the_mirror_collects_sources_and_only_sourceless_pixels(server):
+    """What reaches git: every authored .py at the path it would occupy in the
+    repo, plus a GIF *only* for a piece with no generator script — git keeps
+    every version of a blob forever and a script's GIF is reproducible."""
+    call(server, "PUT", "/live/mirrored.py", GOOD_SCRIPT, {"Content-Type": "text/x-python"})
+    call(server, "PUT", "/fx/mirrored.py", GOOD_FX, {"Content-Type": "text/x-python"})
+    jcall(server, "PUT", "/catalog/with-src.gif", _tiny_gif((64, 32)),
+          {"Content-Type": "image/gif"})
+    call(server, "PUT", "/catalog/with-src.py", b"print('gen')\n",
+         {"Content-Type": "text/x-python"})
+    jcall(server, "PUT", "/catalog/no-src.gif", _tiny_gif((64, 32)),
+          {"Content-Type": "image/gif"})
+
+    files = server.mod.Handler.mirror.collect()
+    assert files["live/mirrored.py"] == GOOD_SCRIPT
+    assert files["fx/mirrored.py"] == GOOD_FX
+    assert files["catalog/incoming/with-src.py"] == b"print('gen')\n"
+    assert "catalog/incoming/with-src.gif" not in files      # the script is enough
+    assert files["catalog/incoming/no-src.gif"].startswith(b"GIF")
+    assert "catalog/incoming/registry.json" in files
+    # nothing from the image's seed sets: those are already in the repo
+    assert "fx/aurora.py" not in files and "live/ticker.py" not in files
+
+    head, body = server.mod.Mirror._message(files)
+    assert head.startswith("Authored through the API: 1 effect, 1 live script")
+    assert "- `fx/mirrored.py` — Band: a lit diagonal sweeping over black." in body
+
+    # with no token the endpoints say so rather than pretending to work
+    status, _, info = jcall(server, "GET", "/mirror")
+    assert status == 200 and info["mirror"]["state"].startswith("off")
+    assert info["branch"] is None
+    assert jcall(server, "POST", "/mirror", {})[0] == 503
+
+    for path in ("/live/mirrored", "/fx/mirrored", "/catalog/with-src", "/catalog/no-src"):
+        jcall(server, "DELETE", path)
 
 
 def test_catalog_upload_validation(server):

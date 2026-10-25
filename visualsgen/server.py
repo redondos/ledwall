@@ -91,7 +91,7 @@ from PIL import Image, ImageSequence
 # installed into the image (and into uv's project env locally), so there is
 # no path to resolve.
 import ledwall
-from ledwall import boardweb, fxsim, gen, geometry, live
+from ledwall import boardweb, fxsim, gen, geometry, gitmirror, live
 from ledwall.sink import TcpSink, rgb888_to_frame
 
 PATTERNS = gen.PATTERNS
@@ -817,6 +817,21 @@ def board_web(panel: Panel) -> boardweb.BoardWeb:
     return boardweb.BoardWeb(host, password)
 
 
+def git_mirror():
+    """The mirror's GitHub client, or None when this server has no token.
+
+    Mirroring is the one feature that is off by default and silent about it:
+    a wall that cannot reach GitHub is still a working wall, and the token is
+    write access to the repo this code came from, so it is configured
+    deliberately (`GIT_MIRROR_TOKEN`, a sops-managed Secret) or not at all."""
+    token = os.environ.get("GIT_MIRROR_TOKEN")
+    repo = os.environ.get("GIT_MIRROR_REPO", "redondos/ledwall")
+    if not token:
+        return None
+    return gitmirror.GitMirror(repo, token,
+                               branch=os.environ.get("GIT_MIRROR_BRANCH", "fx-inbox"))
+
+
 # A module name the board can import: snake_case, no dots, no dashes.
 FX_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 FX_MAX_BYTES = 64 * 1024
@@ -1072,6 +1087,155 @@ class LiveLibrary:
                                            **live.describe_script(self.seed / f"{item_id}.py", self.geo)}
                 except live.ScriptError:
                     pass
+
+
+class Mirror:
+    """Pushes what was authored through the API into git, a few minutes after
+    the last write.
+
+    Everything hermes writes — an effect, a live script, a catalog piece —
+    lands on the PVC and, for effects, on the board's flash. Neither is a
+    record: an image rebuild reverts to the seed sets, a reflash wipes the
+    board, and nobody can read a diff of what the agent changed between
+    attempts. So the files are mirrored to a branch of this repo with one pull
+    request left open against `main`, which is the owner's review surface:
+    merge to make something a seed, close the PR to reject an experiment. The
+    artefact keeps running on the panel either way — rejecting only declines
+    to adopt it.
+
+    Debounced rather than immediate, by `MIRROR_DEBOUNCE_S`: an author's
+    422-fix-422 loop collapses into one commit of the version that survived,
+    and a flash write never waits on GitHub being up.
+
+    What it mirrors, and only this (`GitMirror` enforces the prefixes):
+      fx/<name>.py              effects, which become seed effects when merged
+      live/<id>.py              live scripts
+      catalog/incoming/<id>.py  a piece's generator script, with its metadata
+      catalog/incoming/<id>.gif only when a piece has no script — the GIF is
+                                derived from the script wherever there is one,
+                                and git keeps every version of a blob forever
+    """
+
+    def __init__(self, data_dir: Path, client, debounce_s: float = 300.0):
+        self.data = data_dir
+        self.client = client          # a GitMirror, or None when unconfigured
+        self.debounce_s = debounce_s
+        self._cv = threading.Condition()
+        self._due: float | None = None
+        self.last: dict = {"state": "idle" if client else "off (no GIT_MIRROR_TOKEN)"}
+
+    def start(self):
+        if self.client is None:
+            log("[mirror] off: no GIT_MIRROR_TOKEN")
+            return
+        threading.Thread(target=self._loop, daemon=True, name="mirror").start()
+        log(f"[mirror] {self.client.repo} branch {self.client.branch}, "
+            f"{self.debounce_s:g}s after the last write")
+
+    def schedule(self):
+        """Called after any successful authored write. Resets the timer, so a
+        burst of writes produces one sync at the end of the burst."""
+        if self.client is None:
+            return
+        with self._cv:
+            self._due = time.monotonic() + self.debounce_s
+            self.last = {**self.last, "state": "pending"}
+            self._cv.notify_all()
+
+    def _loop(self):
+        while True:
+            with self._cv:
+                while self._due is None:
+                    self._cv.wait()
+                wait = self._due - time.monotonic()
+                if wait > 0:
+                    self._cv.wait(wait)
+                    continue      # a later write pushed the deadline out
+                self._due = None
+            try:
+                self.sync()
+            except Exception as exc:          # a mirror must never take the server down
+                log(f"[mirror] failed: {exc}")
+                self.last = {"state": "error", "error": str(exc), "at": _now_iso()}
+
+    def collect(self) -> dict:
+        """The authored files as {repo path: bytes}."""
+        out: dict[str, bytes] = {}
+        for sub, prefix in (("fx", "fx/"), ("live", "live/")):
+            root = self.data / sub
+            if root.is_dir():
+                for path in sorted(root.glob("*.py")):
+                    if not path.name.startswith("."):
+                        out[prefix + path.name] = path.read_bytes()
+        cat = self.data / "catalog"
+        if cat.is_dir():
+            sources = {p.stem for p in sorted((cat / "src").glob("*.py"))} \
+                if (cat / "src").is_dir() else set()
+            for path in sorted((cat / "src").glob("*.py")) if sources else ():
+                out[f"catalog/incoming/{path.name}"] = path.read_bytes()
+            registry = cat / "registry.json"
+            if registry.is_file():
+                out["catalog/incoming/registry.json"] = registry.read_bytes()
+            # A piece with no generator script exists only as pixels, so the
+            # pixels are the only thing worth keeping. One asset, the square
+            # one where there is a choice.
+            for assets in ("gifs-s3", "gifs"):
+                adir = cat / assets
+                if not adir.is_dir():
+                    continue
+                for path in sorted(adir.glob("*.gif")):
+                    # The same directories hold the boards' flash playlists
+                    # (`0-particles.gif`); only that numeric prefix comes off,
+                    # never a dash inside a catalog id like `no-src`.
+                    item = re.sub(r"^\d+-", "", path.stem)
+                    key = f"catalog/incoming/{item}.gif"
+                    if item not in sources and key not in out:
+                        out[key] = path.read_bytes()
+        return out
+
+    def sync(self) -> dict:
+        if self.client is None:
+            raise ApiError(503, "mirroring is off: this server has no GIT_MIRROR_TOKEN")
+        files = self.collect()
+        if not files:
+            self.last = {"state": "clean", "changed": [], "at": _now_iso()}
+            return self.last
+        head, body = self._message(files)
+        result = self.client.sync(files, head, body)
+        self.last = {"state": "synced" if result["changed"] else "clean",
+                     "at": _now_iso(), **result}
+        if result["changed"]:
+            log(f"[mirror] {len(result['changed'])} file(s) -> "
+                f"{self.client.branch} {str(result.get('commit'))[:8]}"
+                + (f", PR #{result['pr']['number']}" if result.get("pr") else ""))
+        return self.last
+
+    @staticmethod
+    def _message(files: dict) -> tuple[str, str]:
+        """One line naming the shape of the batch, then a body listing each
+        file with its own first docstring line — so the PR reads as what the
+        author said it was making, not as a list of paths."""
+        kinds = {"fx/": 0, "live/": 0, "catalog/incoming/": 0}
+        for path in files:
+            for prefix in kinds:
+                if path.startswith(prefix):
+                    kinds[prefix] += 1
+        shape = ", ".join(f"{n} {name}" for name, n in
+                          (("effect", kinds["fx/"]), ("live script", kinds["live/"]),
+                           ("catalog piece", kinds["catalog/incoming/"])) if n)
+        lines = []
+        for path, data in sorted(files.items()):
+            caption = ""
+            if path.endswith(".py"):
+                text = data.decode("utf-8", "replace").lstrip()
+                if text.startswith(('"""', "'''")):
+                    caption = text[3:].splitlines()[0].rstrip('"\' ')
+            lines.append(f"- `{path}` — {caption}" if caption else f"- `{path}`")
+        return (f"Authored through the API: {shape or 'nothing'}",
+                "Pushed by led-visualsgen. Every effect here rendered 60 frames under "
+                "the simulator and ran on the board before it reached this branch; "
+                "the allocation budget is the one rule only the panel can check.\n\n"
+                + "\n".join(lines))
 
 
 class Streamer:
@@ -2093,6 +2257,7 @@ class Handler(BaseHTTPRequestHandler):
     catalog: Catalog
     scripts: LiveLibrary
     effects: FxLibrary  # the writable half of fx/, pushed to the board's flash
+    mirror: Mirror      # what hermes authors, mirrored into git for review
 
     # ---- plumbing ----------------------------------------------------------
 
@@ -2209,6 +2374,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/catalog": self._catalog,
                 "/live": self._live_list,
                 "/docs": self._docs_index,
+                "/mirror": self._mirror_status,
                 "/icon.png": self._icon,
                 # The M4's deployed firmware predates panel-scoped paths and
                 # the board has no OTA path: same handlers, one hop earlier.
@@ -2225,7 +2391,8 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self):
-        self._dispatch({"/pattern": self._post_pattern},
+        self._dispatch({"/pattern": self._post_pattern,
+                        "/mirror": self._post_mirror},
                        {"pattern": self._post_pattern_scoped,
                         "ctl": self._post_ctl,
                         "knob": self._post_knob,
@@ -2420,7 +2587,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, f"no effect {name!r}")
                 self._respond(200, path.read_bytes(), "text/x-python; charset=utf-8")
             elif self.command == "PUT":
-                self._json(200, self.effects.put(name, self._read_body(FX_MAX_BYTES)))
+                info = self.effects.put(name, self._read_body(FX_MAX_BYTES))
+                self.mirror.schedule()
+                self._json(200, info)
             else:
                 raise ApiError(405, "effect sources take GET and PUT")
         else:
@@ -2431,6 +2600,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"name": leaf, **info})
             elif self.command == "DELETE":
                 self.effects.delete(leaf)
+                self.mirror.schedule()
                 self._json(200, {"name": leaf, "deleted": True})
             else:
                 raise ApiError(405, "effect entries take GET and DELETE")
@@ -2565,6 +2735,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "PUT":
                 data = self._read_body(max(p.cap for p in PANELS))
                 item = self.catalog.put_gif(item_id, data)
+                self.mirror.schedule()
                 self._json(200, {"id": item_id,
                                  "item": {k: v for k, v in item.items() if not k.startswith("_")}})
             else:
@@ -2578,6 +2749,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._respond(200, path.read_bytes(), "text/x-python; charset=utf-8")
             elif self.command == "PUT":
                 self.catalog.put_source(item_id, self._read_body(256 * 1024))
+                self.mirror.schedule()
                 self._json(200, {"id": item_id, "source": True})
             else:
                 raise ApiError(405, "catalog sources take GET and PUT")
@@ -2594,9 +2766,11 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     raise ApiError(400, "body is not JSON") from exc
                 item = self.catalog.put_meta(item_id, meta)
+                self.mirror.schedule()
                 self._json(200, {k: v for k, v in item.items() if not k.startswith("_")})
             elif self.command == "DELETE":
                 self.catalog.delete(item_id)
+                self.mirror.schedule()
                 self._json(200, {"id": item_id, "deleted": True})
             else:
                 raise ApiError(405, "catalog entries take GET, PUT, DELETE")
@@ -2692,6 +2866,33 @@ class Handler(BaseHTTPRequestHandler):
         self._respond(200, entry[0].read_bytes(), "text/markdown; charset=utf-8",
                       (("Cache-Control", "max-age=300"),))
 
+    def _mirror_status(self):
+        """What the git mirror last did. Enough to answer "is my effect in the
+        PR yet?" without opening GitHub."""
+        self._json(200, {"mirror": self.mirror.last,
+                         "repo": getattr(self.mirror.client, "repo", None),
+                         "branch": getattr(self.mirror.client, "branch", None),
+                         "debounce_s": self.mirror.debounce_s,
+                         "files": sorted(self.mirror.collect())})
+
+    def _post_mirror(self):
+        """`{}` syncs now instead of waiting out the debounce;
+        `{"reset": true}` points the branch back at main — the other half of
+        rejecting an experiment, after the PR is closed."""
+        body = {}
+        if int(self.headers.get("Content-Length") or 0):
+            try:
+                body = json.loads(self._read_body(MAX_JSON_BYTES))
+            except ValueError as exc:
+                raise ApiError(400, "body is not JSON") from exc
+        if self.mirror.client is None:
+            raise ApiError(503, "mirroring is off: this server has no GIT_MIRROR_TOKEN")
+        if body.get("reset"):
+            self.mirror.client.reset_branch()
+            self._json(200, {"reset": True, "branch": self.mirror.client.branch})
+            return
+        self._json(200, self.mirror.sync())
+
 
     def _live_list(self):
         self._json(200, {"scripts": self.scripts.public()})
@@ -2709,6 +2910,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._respond(200, path.read_bytes(), "text/x-python; charset=utf-8")
             elif self.command == "PUT":
                 info = self.scripts.put(item_id, self._read_body(live.SCRIPT_MAX_BYTES))
+                self.mirror.schedule()
                 self._json(200, info)
             else:
                 raise ApiError(405, "live scripts take GET and PUT")
@@ -2720,6 +2922,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, info)
             elif self.command == "DELETE":
                 self.scripts.delete(leaf)
+                self.mirror.schedule()
                 self._json(200, {"id": leaf, "deleted": True})
             else:
                 raise ApiError(405, "live entries take GET and DELETE")
@@ -2889,6 +3092,9 @@ def main():
     Handler.scripts.load()
     Handler.effects = FxLibrary(fxsim.FX_DIR, user_fx, fx_catalog,
                                 lambda: board_web(streaming[0]))
+    Handler.mirror = Mirror(data_dir, git_mirror(),
+                            float(os.environ.get("MIRROR_DEBOUNCE_S", 300)))
+    Handler.mirror.start()
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     log("[serve] led-visualsgen on http://%s:%d (data %s, ui %d bytes)"
