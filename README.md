@@ -221,15 +221,11 @@ function, not a closure.
 
 ## Pending work — see `TODO.md`
 
-`TODO.md` is the canonical list. Do not duplicate its detail here; this
-section exists only to make the one blocking item impossible to miss.
+`TODO.md` is the canonical list. Do not duplicate its detail here.
 
-**As of 2026-09-04 the repo is ahead of the M4 hardware.** `boards/matrixportal-m4/code.py`
-carries a `stream_service()` fix the M4 board has not received, because
-deploying needs USB and the board was not attached. Exposure is low but not
-zero; the S3 is fixed *and* deployed. Steps, acceptance and background:
-`TODO.md` item 1 and
-`docs/operations/incident-2026-09-04-s3-server-livelock.md`.
+**Both boards now match the repo.** The `stream_service()` fix reached the M4
+on 2026-10-25, the first time the board was attached since it landed
+(background: `docs/operations/incident-2026-09-04-s3-server-livelock.md`).
 
 One consequence to know before running any verification snippet in this repo:
 `boards/matrixportal-m4/code.py` no longer matches `backups/CIRCUITPY-20260825-pre10x/`. That

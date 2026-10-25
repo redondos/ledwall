@@ -1,10 +1,3 @@
-# ==> UNDEPLOYED AS OF 2026-09-04: this file is AHEAD of the M4 board. <==
-# The stream_service() read-error path no longer returns with a pending NEW
-# (search "Fall through rather than return"). The board still runs the old
-# code because deploying needs USB and it was not attached.
-# Steps, acceptance and the byte-identity caveat: TODO.md item 1.
-# Background: docs/operations/incident-2026-09-04-s3-server-livelock.md
-#
 # MatrixPortal M4: tri-mode display for 64x32 HUB75 matrix.
 #
 # Modes, switched automatically:

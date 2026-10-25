@@ -1157,6 +1157,10 @@ def test_live_script_library_and_show(server, frame_port):
     assert call(server, "GET", "/live/dot.py")[2] == GOOD_SCRIPT
     st, _, gif = call(server, "GET", "/live/dot/preview.gif?panel=s3&SPEED=4")
     assert st == 200 and Image.open(io.BytesIO(gif)).size == (64, 64)
+    # The same script at the other panel is a different picture, not the
+    # cached square one: the M4 is 64x32 and asked for it second.
+    st, _, gif = call(server, "GET", "/live/dot/preview.gif?panel=m4&SPEED=4")
+    assert st == 200 and Image.open(io.BytesIO(gif)).size == (64, 32)
 
     # show it, tune it live, stop it
     status, _, body = jcall(server, "POST", "/p/s3/show",

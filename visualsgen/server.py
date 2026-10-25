@@ -288,7 +288,11 @@ class Previewer:
     def render_live(self, path: Path, geo: geometry.Geometry, knobs: dict) -> bytes:
         """A few seconds of a live script with these knob values, from a
         worker that is started and stopped for the purpose."""
-        key = ("live", str(path), path.stat().st_mtime_ns, tuple(sorted(knobs.items())))
+        # The geometry belongs in the key: the same script at 64x32 and 64x64
+        # is two different GIFs, and without it `?panel=m4` was served the
+        # S3's square render (found 2026-10-25, when the M4 came back).
+        key = ("live", str(path), path.stat().st_mtime_ns, geo.name,
+               tuple(sorted(knobs.items())))
         with self._lock:
             hit = self._cache.get(key)
         if hit is not None:
