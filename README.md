@@ -2027,10 +2027,71 @@ Manifests live in the homelab gitops repo at
 Bump the tag in `values/microk8s.yaml` and the chart's `values.yaml` together
 after a rebuild.
 
+### Network topology — three subnets, one of them NATed
+
+Three address ranges, and knowing which is which saves an hour of
+misdiagnosis (it cost one on 2026-10-25):
+
+| Range | What lives there |
+|---|---|
+| `198.51.100.0/24` | the Nest mesh: **both panels** and the Mac. The S3 is `198.51.100.195` |
+| `192.0.2.0/24` | the upstream LAN the cluster is on. The MetalLB VIP `192.0.2.159` and the ingress `192.0.2.154` |
+| `203.0.113.3` | the node's own interface. Not reachable from either LAN; `kubectl` only |
+
+**The Nest router NATs 86 → 1, so everything on the WiFi side reaches the
+server as a single source address, `192.0.2.8`** (the router's WAN
+address). That is the whole reason the Calico ingress rule is written as LAN
+`192.0.2.0/24`: a per-device allowlist of `198.51.100.x` would match
+nothing, and **the server cannot tell the panels apart by source IP** — in
+`[http]` logs an M4 fetch and a laptop curl look identical. Both appear as:
+
+```
+[http] 192.0.2.8 "GET /p/64x32/stream HTTP/1.1" 200 -
+```
+
+Use the request path (`/p/64x32/` is the M4, `/p/64x64/` the S3) or
+`X-Flash-Free` to attribute traffic, never the address. Requests arriving via
+the ingress instead show the ingress controller's **pod** IP (`10.1.x.x`), so
+"human through the hostname" and "board through the VIP" are at least
+distinguishable.
+
+The direction that matters for each board is different, which is why one
+asymmetry is invisible until something breaks:
+
+- **Board → server** works from 86 through the NAT. This is the M4's only
+  channel, and why its `MATRIX_LED_SERVER` has always been correct.
+- **Server → board** works too (the pod connects to `198.51.100.195:5001/5002`
+  directly, and cluster DNS resolves the board's `.lan` name). This is the
+  S3's frame path, `STREAM_HOST_S3`.
+
+**Testing from the Mac needs one precaution.** This laptop also runs a VPN
+whose `utun11` claims `192.0.2.0/24` and black-holes it, so a plain
+`curl http://192.0.2.159:8080/` times out while the boards are fine. Bind to
+the LAN interface to test the path a board actually takes:
+
+```sh
+curl --interface 198.51.100.40 http://192.0.2.159:8080/healthz   # 200
+curl http://192.0.2.159:8080/healthz                             # times out via utun11
+```
+
+A tagged probe is how the NAT was confirmed, and is the fastest way to re-check
+it after any router change — the URL comes back in the server log under
+whatever source address the server actually sees:
+
+```sh
+curl -s --interface 198.51.100.40 "http://192.0.2.159:8080/healthz?probe=mac" >/dev/null
+kubectl -n visuals logs deploy/led-visualsgen --since=60s | grep probe=mac
+```
+
+
 ## Device maintenance
 
 - **Update `code.py`**: copy to `/Volumes/CIRCUITPY/` and `sync`; CircuitPython
-  auto-reloads. No reset needed.
+  auto-reloads. No reset needed. **On the M4 this is the only way** — the S3
+  can take `deploy.sh push` over WiFi because it has native networking and the
+  web workflow's HTTP server; the M4's ESP32-over-SPI co-processor has no
+  server side at all, so its firmware needs the cable. A self-update path is
+  possible and undecided: `TODO.md` §0d.13.
 - **Update `boot.py`**: requires a hard reset to take effect. `sync`, then
   **eject the volume** (`diskutil unmount /Volumes/CIRCUITPY`), then press
   RESET (or run `microcontroller.reset()` from the REPL).
