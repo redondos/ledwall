@@ -1114,7 +1114,7 @@ def stream_service(release=None):
     `release` is forwarded to srv_fetch: see there for why it matters.
     """
     global srv_next, srv_fails, srv_got_new, srv_got_bye, srv_last_rx, fw_next
-    global slot_dirty
+    global slot_dirty, reset_mode
     srv_next = time.monotonic() + STREAM_CHECK_S  # rescheduled again below on
     #   failure paths; this covers the early returns
     if srv_state < 0 or srv_url is None:
@@ -1205,6 +1205,17 @@ def stream_service(release=None):
         if not slot_queue:
             stream_close("slots changed" if slot_dirty else "slot command")
             srv_next = time.monotonic()
+            if slot_dirty:
+                # And start over. Measured 2026-10-25 on the panel: after two
+                # ~100 KB pulls the board could not allocate the decoder's
+                # 24 KB for ANY slot — every open failed, the carousel parked
+                # on black and stayed there through four relayed commands,
+                # and only a restart brought pictures back. gc.collect() is no
+                # answer: a collect does not defragment, and the download
+                # buffers leave the heap in pieces. Two seconds of reload is
+                # the cheap, deterministic fix, and the rescan it forces is
+                # one the new file needs anyway.
+                reset_mode = "reload"
             slot_dirty = False
     elif srv_got_ctl:
         # The carousel is about to move (gif_mode consumes the flag); drop the
