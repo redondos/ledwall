@@ -2021,8 +2021,33 @@ def test_the_examples_only_name_things_this_panel_really_has(server):
     to be a route that exists — the failure mode of a hand-written cheat sheet
     is naming an effect the board does not carry, which is worse than no help
     at all."""
+    # With the state production actually has: a reporting board, a scene and a
+    # preset. The first version of this test had none of those and passed
+    # while the endpoint raised on every real request (Scenes.list() is a
+    # mapping, and iterating it gives names, not rows).
+    etag = call(server, "GET", "/p/s3/current.gif")[1].get("ETag")
+    assert jcall(server, "PUT", "/scenes/evening",
+                 {"steps": [{"kind": "fx", "name": "aurora", "seconds": 30},
+                            {"kind": "black", "name": "black", "seconds": 30}],
+                  "loop": True})[0] in (200, 201)
+    assert jcall(server, "PUT", "/presets/calm",
+                 {"kind": "fx", "name": "aurora"})[0] in (200, 201)
+    board = FakeBoard(server, panel="s3", etag=etag)
+    try:
+        assert wait_for(lambda: server.bakery.stores["s3"].slots)
+        check_examples_are_honest(server)
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+    check_examples_are_honest(server)  # and with no board reporting at all
+
+
+def check_examples_are_honest(server):
     shows = jcall(server, "GET", "/p/s3/shows")[2]["shows"]
     real = {(e["kind"], e["name"]) for e in shows}
+    live_ids = {s["id"] for s in jcall(server, "GET", "/live")[2]["scripts"]}
+    scenes = set(jcall(server, "GET", "/scenes")[2]["scenes"])
+    presets = set(jcall(server, "GET", "/presets")[2]["presets"])
     payload = jcall(server, "GET", "/p/s3/examples")[2]
     assert payload["panel"] == "s3" and payload["geometry"] == "64x64"
     rows = [e for sec in payload["sections"] for e in sec["examples"]]
@@ -2038,7 +2063,11 @@ def test_the_examples_only_name_things_this_panel_really_has(server):
         if path.endswith("/gifs") and "catalog" in body:
             assert ("catalog", body["catalog"]) in real, row
         if path.endswith("/gifs") and "live" in body:
-            assert body["live"] in {s["id"] for s in jcall(server, "GET", "/live")[2]["live"]}, row
+            assert body["live"] in live_ids, row
+        if isinstance(body.get("scene"), str):
+            assert body["scene"] in scenes, row
+        if isinstance(body.get("preset"), str):
+            assert body["preset"] in presets, row
 
     # The S3 cannot take flash slots: its firmware has no pull/drop, so the
     # examples say so instead of offering an install that would 202 forever.
@@ -2054,5 +2083,4 @@ def test_the_examples_only_name_things_this_panel_really_has(server):
     slots = next(sec for sec in m4["sections"] if "Replace what lives" in sec["title"])
     assert "of 12 files" in slots["note"] and "flash write" in slots["note"]
 
-    both = jcall(server, "GET", "/examples")[2]["panels"]
-    assert set(both) == {"m4", "s3"}
+    assert set(jcall(server, "GET", "/examples")[2]["panels"]) == {"m4", "s3"}

@@ -2628,7 +2628,7 @@ STREAMED_KINDS = ("stream", "live")  # kinds the Streamer serves (frames over :5
 CTL_KINDS = ("black", "gif", "fx")
 
 
-def examples_for(store: Store, shows: list[dict], scenes: list, presets: dict,
+def examples_for(store: Store, shows: list[dict], scenes: dict, presets: dict,
                  slots: dict, live_names: list[str]) -> list[dict]:
     """Worked examples of every verb this panel answers, with real names.
 
@@ -2750,7 +2750,12 @@ def examples_for(store: Store, shows: list[dict], scenes: list, presets: dict,
                     f"POST /p/{pid}/show", {"kind": "stream", "name": "stop"})
                  if store.panel.stream_host else None])
 
-    scene_names = [s["name"] for s in scenes] if scenes else []
+    # Scenes.list() is a {name: spec} mapping; iterating it gives names. Was
+    # written as a list of rows here and crashed in production on the first
+    # panel that had a scene, which no local test had — the fixture starts
+    # empty. Accept either shape and take the names.
+    scene_names = sorted(scenes) if isinstance(scenes, dict) else \
+        [s["name"] if isinstance(s, dict) else str(s) for s in (scenes or ())]
     section("Slideshows",
             "A scene steps through shows on a timer. Steps that only switch "
             "slots are free; a step that bakes rewrites flash, and the server "
