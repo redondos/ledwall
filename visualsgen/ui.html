@@ -41,6 +41,13 @@
                                       shows with a dwell each, loop, shuffle
     POST /p/<panel>/scene             run one on a panel, and pause, resume,
                                       skip a show or stop the one running
+    GET  /p/<panel>/gifs              the board's flash slots: name, bytes,
+                                      where each came from, on_board
+    POST /p/<panel>/gifs              install one into a slot, from the
+                                      library or a bake, and tell the board
+                                      to come and get it
+    DELETE /p/<panel>/gifs/<name>     drop one from the flash
+    GET  /p/<panel>/gifs/<n>.gif      a slot's own bytes, as a thumbnail
 
   Deliberately NOT used: GET /p/<panel>/stream. That is the device push
   channel and the server holds it open in a handler thread; a browser tab left
@@ -283,6 +290,35 @@
     padding: 4px 8px; margin-right: 8px; font: inherit; cursor: pointer;
   }
 
+  /* -------------------------------------------------------- flash slots */
+
+  /* The install row: one source, one name, and — for the two bakes — the
+     three numbers the server takes. Same ink as .upload, because it is the
+     other place on this page where something is written rather than shown. */
+  .slotform {
+    margin-top: 12px;
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    font-size: 13px; color: var(--mut);
+  }
+  .slotform select, .slotform input {
+    background: none; color: var(--ink);
+    border: 1px solid var(--line); border-radius: 2px;
+    padding: 4px 6px; font-size: 13px;
+  }
+  /* The dropdown itself is drawn by the OS and needs its own colours, or it
+     opens as white-on-white over this page. */
+  .slotform option, .slotform optgroup { background: var(--bg); color: var(--ink); }
+  .slotform select { flex: 1 1 200px; min-width: 0; max-width: 100%; }
+  .slotform input.named { flex: 1 1 140px; min-width: 0; }
+  .slotform input.num { width: 76px; flex: none; }
+  .slotform label { display: flex; gap: 6px; align-items: center; }
+  .slotform select:focus-visible, .slotform input:focus-visible {
+    border-color: var(--sel); outline: none;
+  }
+  /* The one button on this page that writes to a board's flash takes a line
+     of its own, so it is never the far end of a row being typed into. */
+  .slotform .go { flex: 1 1 100%; text-align: left; }
+
   /* ------------------------------------------------------------- scenes */
 
   /* A scene has no picture of its own and a step is read, reordered and
@@ -512,6 +548,21 @@
      different tempo from the 5 s status poll. */
   const SCENE_TICK_MS = 1000;
 
+  /* The board's filename rule for a flash slot, applied here so a name it
+     would refuse never costs an install. */
+  const SLOT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
+  /* What the server takes for the two generative slot sources, and what it
+     uses when a field is left out. Narrower than a /pattern bake on purpose:
+     a slot is written to flash once and then played for hours. */
+  const SLOT_BAKE = {
+    seconds: { def: 8, min: 2, max: 30, step: 0.5, whole: false },
+    fps: { def: 10, min: 2, max: 20, step: 1, whole: true },
+    colors: { def: 64, min: 8, max: 256, step: 8, whole: true },
+  };
+  /* An install renders up to 30 s of frames, stores them, and then waits for
+     the board to say it has the file; the server's own wait is 20 s. */
+  const SLOT_TIMEOUT_MS = 90000;
+
   /* One short phrase per generator. The server has no description for these
      (they are functions in bridge.py), and a bare "sweep" tells a visitor
      nothing. Help text only; never sent. */
@@ -539,6 +590,20 @@
     busy: {},            // id -> true while a show is in flight
     armed: "",           // preset name armed for deletion
     armedAt: 0,
+    /* The board's flash slots as GET /p/<panel>/gifs last reported them, and
+       the server's sentence from the read that failed. Fetched when the tab
+       is opened and after anything that changes them — never on the poll. */
+    gifs: {},            // id -> {max_files, free_bytes, used_bytes, slots:[]}
+    gifsError: {},       // id -> why the last read of that list failed
+    gifsPending: {},     // id -> true while that read is in flight
+    /* The install row as it is being filled in, kept per panel so a status
+       poll repainting the tab does not cost the owner what they typed. */
+    slotForm: {},        // id -> {source, name, touched, seconds, fps, colors}
+    slotBusy: {},        // id -> true while an install or a delete is in flight
+    /* GET /live, for slot sources: the Live tab reads scripts off /shows, but
+       that list is empty on a board with no frame port — and a slot bake is
+       rendered here and downloaded, so a script is installable on one. */
+    scripts: [],         // [{id, doc, knobs, fps, origin}]
     sheet: null,
     /* The last PUT /live failure for a panel: {error, traceback}, kept so a
        re-render of the tab does not lose the author's stack. */
@@ -921,6 +986,9 @@
     const after = [s && s.now && s.now.key, s && s.slots_at].join("|");
     if (p && after !== before[p]) {
       await loadShows(p);
+      /* A fresh report is also how a pending install becomes on_board, so
+         the flash list follows the same edge while that tab is open. */
+      if (state.tab === "slots") await loadSlots(p);
       renderLibrary();
     }
   }
@@ -993,6 +1061,40 @@
     const r = await api("/fx", null, LIST_TIMEOUT_MS);
     state.fx = r && r.ok && r.body.fx && typeof r.body.fx === "object"
       ? r.body.fx : {};
+  }
+
+  /* The live scripts, as slot sources. /shows carries them only for a panel
+     with a frame port; a slot bake is rendered by the server and downloaded
+     by the board, so every script is installable on every panel. */
+  async function loadScripts() {
+    const r = await api("/live", null, LIST_TIMEOUT_MS);
+    if (r && r.ok && Array.isArray(r.body.scripts)) state.scripts = r.body.scripts;
+  }
+
+  /* What the server holds for this board's carousel, and which of it the
+     board has actually fetched (`on_board`). Kept apart from /shows: /shows
+     is what the board says it is holding, this is what it is meant to hold.
+     A failed read is never an empty list — "nothing installed" is a lie when
+     the truth is that the manifest could not be read. */
+  async function loadSlots(id) {
+    const r = await api("/p/" + encodeURIComponent(id) + "/gifs", null,
+      LIST_TIMEOUT_MS);
+    if (r && r.ok && Array.isArray(r.body.slots)) {
+      state.gifs[id] = r.body;
+      state.gifsError[id] = "";
+    } else {
+      state.gifsError[id] = r ? (r.body.error || ("HTTP " + r.status))
+        : "no reply from the server";
+    }
+  }
+
+  function loadSlotsOnce(id) {
+    if (state.gifsPending[id]) return;
+    state.gifsPending[id] = true;
+    Promise.all([loadSlots(id), loadScripts()]).then(() => {
+      state.gifsPending[id] = false;
+      if (state.target === id && state.tab === "slots") renderLibrary();
+    });
   }
 
   /* ------------------------------------------------------------- showing */
@@ -1078,6 +1180,14 @@
       img.alt = "";
       img.loading = "lazy";
       img.decoding = "async";
+      /* A 404 — or a GIF the decoder refuses — otherwise renders as an
+         invisible gap inside the black box, which reads as a load that never
+         finishes. Fall back to the note the blank tile already has. */
+      img.addEventListener("error", () => {
+        img.remove();
+        thumb.classList.add("blank");
+        thumb.dataset.note = opts.note || "no preview";
+      });
       img.src = opts.src;
       thumb.appendChild(img);
     } else {
@@ -1151,6 +1261,13 @@
        so it never grows an empty tab to tap. */
     if (shows.some((s) => s.kind === "fx")) tabs.push(["effects", "Effects"]);
     tabs.push(["gifs", "GIFs"], ["patterns", "Patterns"]);
+    /* Replacing what is on the flash needs a board that reports what it is
+       holding — the same report that puts `gif` and `black` in this list, and
+       the same control channel that is told to pull a new file. A panel that
+       has never reported has no slots to show and no way to be told. */
+    if (shows.some((s) => s.kind === "gif" || s.kind === "black")) {
+      tabs.push(["slots", "Slots"]);
+    }
     /* Live frames need a frame-port address the server can reach; the M4
        has none, so the tab is not there at all rather than failing on tap. */
     if (panelOf(id).stream) tabs.push(["live", "Live"]);
@@ -1191,6 +1308,9 @@
         /* The scene list is fetched once at boot; opening the tab is the
            moment a stale one would be noticed, so it is refreshed then. */
         if (key === "scenes") loadScenes().then(renderLibrary);
+        /* The flash list is a fact about the board that nothing else on this
+           page refetches; opening the tab is when it has to be current. */
+        if (key === "slots") loadSlotsOnce(id);
       });
       host.appendChild(b);
     });
@@ -1200,17 +1320,23 @@
     /* The running-now block is rebuilt with the pane, so the countdown must
        not keep writing into the nodes that just went away. */
     state.sceneNow = null;
-    /* Four tabs instead of six is not a loading state. Say why once, at the
-       top, rather than leaving someone hunting for Effects on a board that
-       cannot run one. */
-    if (tabs.length < 5) {
+    /* A missing tab is not a loading state. Say why once, at the top, rather
+       than leaving someone hunting for Effects on a board that cannot run
+       one — and name only what is actually absent on this panel. */
+    const has = (key) => tabs.some((t) => t[0] === key);
+    if (!has("effects") || !has("live")) {
+      const lacks = [];
+      if (!has("live")) lacks.push("no frame port for live frames");
+      if (!has("effects")) lacks.push("no effects of its own");
       pane.appendChild(el("p", "note",
-        panelOf(id).label + " plays baked GIFs from its own flash: it has no "
-        + "frame port for live frames and no control channel for effects, so it "
-        + "takes GIFs and patterns only."));
+        panelOf(id).label + " has " + lacks.join(" and ")
+        + ", so those sections are not here."
+        + (has("slots")
+          ? " What is on its flash, and how to replace it, is under Slots." : "")));
     }
     if (state.tab === "effects") renderEffects(pane, id);
     else if (state.tab === "gifs") renderGifs(pane, id);
+    else if (state.tab === "slots") renderSlots(pane, id);
     else if (state.tab === "patterns") renderPatterns(pane, id);
     else if (state.tab === "live") renderLive(pane, id);
     else if (state.tab === "scenes") renderScenes(pane, id);
@@ -1332,6 +1458,375 @@
     }
 
     pane.appendChild(buildCatalogAdd(id));
+  }
+
+  /* --------------------------------------------------------- flash slots */
+
+  /* The board's own carousel: the files on its flash, which this page can
+     replace over the air. Every install downloads 100-700 KB to the board and
+     writes it to a chip with a finite number of writes in it, so nothing here
+     happens as a side effect of a tap meant to look at something: the write
+     has one button that says what it does, and the budget is on screen before
+     anyone fills it. Slot 0 is black and is synthesised by the board rather
+     than stored, so it is not a file here and can never be replaced. */
+  function renderSlots(pane, id) {
+    const data = state.gifs[id];
+    if (!data) {
+      if (state.gifsError[id]) {
+        pane.appendChild(el("p", "note bad",
+          "could not read what is on the flash: " + state.gifsError[id]));
+        const row = el("div", "under");
+        const again = el("button", "link", "try again");
+        again.type = "button";
+        again.addEventListener("click", () => {
+          state.gifsError[id] = "";
+          loadSlotsOnce(id);
+          renderLibrary();
+        });
+        row.appendChild(again);
+        pane.appendChild(row);
+      } else {
+        loadSlotsOnce(id);
+        pane.appendChild(el("p", "note", "reading what is on the flash \u2026"));
+      }
+      return;
+    }
+
+    const slots = data.slots || [];
+    const max = Number(data.max_files) || 0;
+    pane.appendChild(el("p", "note",
+      slots.length + (max ? " of " + max + " files" : (slots.length === 1
+        ? " file" : " files")) + " \u00b7 " + fmtKb(data.used_bytes)
+      + " used \u00b7 " + fmtKb(data.free_bytes)
+      + " free \u00b7 slot 0 is black and is not a file"));
+
+    if (slots.length) {
+      const ar = panelAr(id);
+      const shows = showsOf(id);
+      const g = grid(pane);
+      slots.forEach((s) => {
+        const from = s.source && s.source.kind
+          ? s.source.kind + " " + s.source.name : "source unknown";
+        const entry = shows.find((x) => x.kind === "gif" && x.name === s.name);
+        const under = el("div", "under");
+        const kill = el("button", "link",
+          state.armed === "slot:" + s.name ? "delete again to confirm" : "delete");
+        kill.type = "button";
+        kill.disabled = !!state.slotBusy[id];
+        kill.addEventListener("click", () => deleteSlot(id, s.name));
+        under.appendChild(kill);
+        g.appendChild(tile({
+          /* The slot's own bytes, keyed by the manifest ETag so replacing a
+             name does not leave the previous frames on screen. */
+          src: "/p/" + encodeURIComponent(id) + "/gifs/"
+            + encodeURIComponent(s.name) + ".gif?v="
+            + encodeURIComponent(String(s.etag || "")),
+          ar: ar,
+          title: s.name,
+          /* on_board is the honest difference between "the server holds this
+             file" and "the board has it": a pending pull is not a slow load. */
+          meta: [fmtKb(s.bytes), from,
+            s.on_board ? "on the board" : "not on the board yet"]
+            .join(" \u00b7 "),
+          current: !!(entry && entry.current),
+          under: under,
+          /* Only a file the board actually holds can be played; asking for a
+             pending one names a slot its carousel does not know. */
+          onShow: s.on_board && entry
+            ? () => postShow(id, { kind: "gif", name: s.name }, s.name) : null,
+        }));
+      });
+    } else {
+      pane.appendChild(el("p", "note",
+        "The server holds no slot file for this board yet."));
+    }
+
+    pane.appendChild(buildSlotInstall(id, data));
+  }
+
+  function fmtKb(n) {
+    const kb = (Number(n) || 0) / 1024;
+    return (kb > 0 && kb < 10 ? kb.toFixed(1) : String(Math.round(kb))) + " KB";
+  }
+
+  /* A slot source is something the library can reproduce: a stored piece at
+     this panel's geometry, a live script, or a test pattern. No raw upload —
+     the server refuses one, because a file on the flash has to be
+     re-creatable from the library after the board is wiped. */
+  function slotSources(id) {
+    const out = [];
+    state.catalog.forEach((it) => {
+      if (it.assets && it.assets[id]) {
+        out.push({ key: "catalog:" + it.id, kind: "catalog", ref: it.id,
+                   label: it.name || it.id, group: "library GIFs" });
+      }
+    });
+    state.scripts.forEach((it) => {
+      out.push({ key: "live:" + it.id, kind: "live", ref: it.id,
+                 label: it.id, group: "live scripts" });
+    });
+    /* `text` bakes the owner's words and this row has nowhere to type them —
+       the same reason the scene picker leaves it out. */
+    showsOf(id).forEach((s) => {
+      if (s.kind === "pattern" && s.name !== "text") {
+        out.push({ key: "pattern:" + s.name, kind: "pattern", ref: s.name,
+                   label: s.name, group: "patterns" });
+      }
+    });
+    return out;
+  }
+
+  /* The name the board will keep, derived from the source id the way the
+     catalog derives its own ids, cut to the 24 characters the filename takes. */
+  function slotNameFrom(ref) {
+    return String(ref || "").toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "")
+      .slice(0, 24).replace(/-+$/, "");
+  }
+
+  /* Which part of the rule this name broke, in words: "invalid name" sends
+     someone to the regex to find out what is wrong with theirs. */
+  function slotWhyBad(name) {
+    if (!name) return "name the slot first \u2014 it is the filename the board keeps";
+    if (name.length > 24) {
+      return "\u201c" + name + "\u201d is " + name.length
+        + " characters; a slot filename takes 24";
+    }
+    /* The character set first: it is what a title pasted in here breaks, and
+       "must start with a letter" about a name full of spaces is a half
+       answer that costs a second try. */
+    if (/[^a-z0-9-]/.test(name)) {
+      return "a slot name is lowercase letters, digits and dashes only \u2014 "
+        + "\u201c" + name + "\u201d is not";
+    }
+    return "a slot name has to start with a lowercase letter or a digit, "
+      + "not a dash";
+  }
+
+  function slotFormOf(id) {
+    const opts = slotSources(id);
+    let f = state.slotForm[id];
+    /* A remembered source that is no longer offered (its catalog entry was
+       deleted) would post a 400; the row starts over on whatever is first. */
+    if (!f || !opts.some((o) => o.key === f.source)) {
+      const first = opts[0];
+      f = state.slotForm[id] = {
+        source: first ? first.key : "",
+        name: first ? slotNameFrom(first.ref) : "",
+        touched: false,
+        seconds: String(SLOT_BAKE.seconds.def),
+        fps: String(SLOT_BAKE.fps.def),
+        colors: String(SLOT_BAKE.colors.def),
+      };
+    }
+    return f;
+  }
+
+  function slotAssetBytes(id, cid) {
+    const entry = showsOf(id).find((s) => s.kind === "catalog" && s.name === cid);
+    return (entry && entry.bytes) || 0;
+  }
+
+  function buildSlotInstall(id, data) {
+    const sec = el("div", "group");
+    sec.appendChild(el("h2", null, "install into a slot"));
+    const opts = slotSources(id);
+    if (!opts.length) {
+      sec.appendChild(el("p", "note",
+        "Nothing in the library has an asset for this panel yet."));
+      return sec;
+    }
+    const f = slotFormOf(id);
+    const chosen = opts.find((o) => o.key === f.source) || opts[0];
+    const row = el("div", "slotform");
+
+    const sel = el("select");
+    sel.setAttribute("aria-label", "what to install");
+    let group = null;
+    opts.forEach((o) => {
+      if (!group || group.label !== o.group) {
+        group = el("optgroup");
+        group.label = o.group;
+        sel.appendChild(group);
+      }
+      const opt = el("option", null, o.label);
+      opt.value = o.key;
+      group.appendChild(opt);
+    });
+    sel.value = f.source;
+    sel.addEventListener("change", () => {
+      f.source = sel.value;
+      const o = opts.find((x) => x.key === f.source);
+      /* A name the owner typed is theirs; an untouched one follows the
+         source, so the ordinary case is one pick and one button. */
+      if (o && !f.touched) f.name = slotNameFrom(o.ref);
+      renderLibrary();
+    });
+
+    const name = el("input", "named");
+    name.type = "text";
+    name.maxLength = 24;
+    name.placeholder = "slot name";
+    name.value = f.name;
+    name.setAttribute("aria-label", "name for this file on the board's flash");
+    /* Typed into, never re-rendered under the caret. */
+    name.addEventListener("input", () => {
+      f.name = name.value;
+      f.touched = true;
+    });
+    name.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); installSlot(id); }
+    });
+    row.append(sel, name);
+
+    if (chosen.kind !== "catalog") {
+      /* Only a bake has these: a catalog slot is the stored asset verbatim,
+         and the server refuses the fields outright. */
+      ["seconds", "fps", "colors"].forEach((key) => {
+        const spec = SLOT_BAKE[key];
+        const lab = el("label", null, key);
+        const inp = el("input", "num");
+        inp.type = "number";
+        inp.min = String(spec.min);
+        inp.max = String(spec.max);
+        inp.step = String(spec.step);
+        inp.value = f[key];
+        inp.title = "the server takes " + spec.min + "\u2013" + spec.max
+          + ", default " + spec.def;
+        inp.setAttribute("aria-label", key + " for this bake");
+        inp.addEventListener("input", () => { f[key] = inp.value; });
+        lab.appendChild(inp);
+        row.appendChild(lab);
+      });
+    }
+
+    const bytes = chosen.kind === "catalog" ? slotAssetBytes(id, chosen.ref) : 0;
+    const go = el("button", "btn go",
+      (chosen.kind === "catalog"
+        ? "write it to the board's flash"
+        : "bake it and write to the board's flash")
+      + (bytes ? " \u00b7 " + fmtKb(bytes) : ""));
+    go.type = "button";
+    go.disabled = !!state.slotBusy[id];
+    go.addEventListener("click", () => installSlot(id));
+    row.appendChild(go);
+    sec.appendChild(row);
+    sec.appendChild(el("p", "note",
+      "That downloads the file to the board and writes it to flash \u2014 the "
+      + "one expensive action on this page, 100-700 KB a time. It does not "
+      + "change what is showing: play the new slot from the list above once "
+      + "the board has it."));
+    return sec;
+  }
+
+  /* One POST, and the server's own answer about it. 200 landed, 202 stored
+     here and not yet confirmed by the board, 400/409 refused — and a refusal
+     is reported in the server's words, never paraphrased into a success. */
+  async function installSlot(id) {
+    if (state.slotBusy[id]) return;
+    const opts = slotSources(id);
+    const f = slotFormOf(id);
+    const chosen = opts.find((o) => o.key === f.source);
+    if (!chosen) { said(id, "pick something to install first", true); return; }
+    const name = String(f.name || "").trim();
+    if (!SLOT_NAME_RE.test(name)) { said(id, slotWhyBad(name), true); return; }
+    const data = state.gifs[id] || {};
+    const slots = data.slots || [];
+    const held = slots.some((s) => s.name === name);
+    if (!held && data.max_files && slots.length >= data.max_files) {
+      said(id, "the board already holds " + data.max_files
+        + " files \u2014 delete one before installing another", true);
+      return;
+    }
+    const body = { name: name };
+    body[chosen.kind] = chosen.ref;
+    if (chosen.kind === "catalog") {
+      const bytes = slotAssetBytes(id, chosen.ref);
+      /* The flash budget is the server's to enforce, but a refusal that was
+         knowable here would cost a download first. */
+      if (bytes && !held && typeof data.free_bytes === "number"
+          && bytes > data.free_bytes) {
+        said(id, chosen.label + " is " + fmtKb(bytes) + " and only "
+          + fmtKb(data.free_bytes) + " is free \u2014 delete a slot first", true);
+        return;
+      }
+    } else {
+      for (const key of ["seconds", "fps", "colors"]) {
+        const spec = SLOT_BAKE[key];
+        const n = Number(f[key]);
+        if (!isFinite(n) || n < spec.min || n > spec.max) {
+          said(id, key + " must be between " + spec.min + " and " + spec.max
+            + "; the server refuses the rest rather than clamping it", true);
+          return;
+        }
+        if (spec.whole && Math.round(n) !== n) {
+          said(id, key + " must be a whole number", true);
+          return;
+        }
+        body[key] = spec.whole ? Math.round(n) : n;
+      }
+    }
+    state.slotBusy[id] = true;
+    renderLibrary();
+    said(id, "installing " + name + " \u2026 writing to the board's flash");
+    const r = await api("/p/" + encodeURIComponent(id) + "/gifs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }, SLOT_TIMEOUT_MS);
+    state.slotBusy[id] = false;
+    if (!r) {
+      said(id, "no reply from the server; " + name
+        + " may or may not have been installed", true);
+    } else if (r.status === 202) {
+      /* Stored here, not yet confirmed by the board. The server's sentence
+         says what to poll, so it is passed through verbatim. */
+      said(id, r.body.note
+        || (name + " is queued; the board will fetch it"), true);
+    } else if (r.ok) {
+      said(id, name + " landed on the board \u00b7 " + fmtKb(r.body.bytes)
+        + " from " + chosen.kind + " " + chosen.ref
+        + " \u00b7 it is not showing: tap it above to play it");
+    } else {
+      said(id, r.body.error || ("HTTP " + r.status), true);
+    }
+    setTimeout(refreshStatus, 1000);
+    await Promise.all([loadSlots(id), loadShows(id)]);
+    renderLibrary();
+  }
+
+  /* Two taps, like every other delete here: this one takes a file off the
+     board as well as off the server, and there is no undo for either. */
+  async function deleteSlot(id, name) {
+    if (state.slotBusy[id]) return;
+    const armKey = "slot:" + name;
+    if (state.armed !== armKey || Date.now() - state.armedAt > ARM_MS) {
+      state.armed = armKey;
+      state.armedAt = Date.now();
+      renderLibrary();
+      said(id, "delete " + name + " from the board's flash? tap delete again", true);
+      return;
+    }
+    state.armed = "";
+    state.slotBusy[id] = true;
+    renderLibrary();
+    said(id, "deleting " + name + " \u2026");
+    const r = await api("/p/" + encodeURIComponent(id) + "/gifs/"
+      + encodeURIComponent(name), { method: "DELETE" }, SLOT_TIMEOUT_MS);
+    state.slotBusy[id] = false;
+    if (!r) {
+      said(id, "no reply from the server; " + name + " may still be there", true);
+    } else if (r.status === 202) {
+      said(id, r.body.note || (name + " is gone from the server; the board "
+        + "has not confirmed yet"), true);
+    } else if (r.ok) {
+      said(id, "deleted " + name + " from the board's flash");
+    } else {
+      said(id, r.body.error || ("HTTP " + r.status), true);
+    }
+    setTimeout(refreshStatus, 1000);
+    await Promise.all([loadSlots(id), loadShows(id)]);
+    renderLibrary();
   }
 
   function renderPatterns(pane, id) {
