@@ -4274,10 +4274,24 @@ class Handler(BaseHTTPRequestHandler):
                                               {k: v for k, v in (now.get("knobs") or {}).items()
                                                if k not in STREAM_BASE_KNOBS})
         elif kind == "gif":
-            path = self.catalog.flash_gif(name, store.panel.id)
+            # Two places a gif the board plays can come from, and the slots
+            # come first: anything installed through POST /p/<panel>/gifs is
+            # stored here under the name the board reports, while the catalog
+            # only knows the stock playlist. Looking in the catalog alone made
+            # every installed slot a 404 — a blank panel card on the page for
+            # a picture the server itself rendered and still holds.
+            path = None
+            if name in store.gifs.list():
+                candidate = store.gifs.file(name)
+                if candidate.exists():
+                    path = candidate
+            if path is None:
+                path = self.catalog.flash_gif(name, store.panel.id)
             if path is None:
                 raise ApiError(404, f"{store.panel.id} plays its own gif {name!r}, "
-                                    f"which the catalog does not hold")
+                                    f"which is neither one of its slots here nor "
+                                    f"in the catalog — it was loaded over USB, so "
+                                    f"the server has no copy to show")
             data = path.read_bytes()
         else:  # black
             data = black_gif(store.panel.width, store.panel.height)

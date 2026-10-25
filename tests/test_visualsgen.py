@@ -2084,3 +2084,47 @@ def check_examples_are_honest(server):
     assert "of 12 files" in slots["note"] and "flash write" in slots["note"]
 
     assert set(jcall(server, "GET", "/examples")[2]["panels"]) == {"m4", "s3"}
+
+
+def test_the_preview_shows_an_installed_slot_the_catalog_never_heard_of(server):
+    """The page's panel card is `now.gif`, and for a gif it used to look only
+    in the catalog. Every slot installed through POST /p/<panel>/gifs is named
+    by the user, not the catalog, so the card went blank for exactly the
+    pictures the server rendered itself and still holds on disk — reported from
+    the wall on 2026-10-25 as "always blank on the m4"."""
+    # 409 = no board holding a stream, which is fine here: the bytes are
+    # stored either way, and storing them is the half this test is about.
+    status, _, slot = jcall(server, "POST", "/p/m4/gifs",
+                            {"name": "mine", "pattern": "plasma",
+                             "seconds": 2, "fps": 2, "colors": 32, "wait": 0})
+    assert status in (200, 202, 409), slot
+    assert any(r["name"] == "mine" and r["bytes"] > 0
+               for r in jcall(server, "GET", "/p/m4/gifs")[2]["slots"])
+
+    etag = call(server, "GET", "/p/m4/current.gif")[1].get("ETag")
+    board = FakeBoard(server, panel="m4", etag=etag,
+                      slots="black:0:black server:1:server *gif:2:mine")
+    try:
+        assert wait_for(lambda: (jcall(server, "GET", "/p/m4/status")[2]["now"] or {})
+                        .get("name") == "mine")
+        st, hdrs, body = call(server, "GET", "/p/m4/now.gif")
+        assert st == 200, body
+        assert hdrs["X-Now"] == "gif mine"
+        im = Image.open(io.BytesIO(body))
+        assert im.size == (64, 32) and im.n_frames > 1
+        assert body == call(server, "GET", "/p/m4/gifs/mine.gif")[2]
+
+        # A name from neither place is still an honest 404, and says why.
+        board.close()
+        assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+    finally:
+        board.close()
+    board = FakeBoard(server, panel="m4", etag=etag,
+                      slots="black:0:black server:1:server *gif:2:from-usb")
+    try:
+        assert wait_for(lambda: (jcall(server, "GET", "/p/m4/status")[2]["now"] or {})
+                        .get("name") == "from-usb")
+        st, _, payload = jcall(server, "GET", "/p/m4/now.gif")
+        assert st == 404 and "no copy to show" in payload["error"]
+    finally:
+        board.close()
