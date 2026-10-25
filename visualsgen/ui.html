@@ -1683,12 +1683,35 @@
     renderLibrary();
   }
 
+
+  /* `knobs` means two different things depending on where it came from: on a
+     preset or a scene step it is {KEY: value}, but on a `/shows` entry it is
+     the *schema*, {KEY: {type, default, min, max, …}}. Thumbnails take values,
+     so a schema is reduced to its defaults — without this the scene picker
+     built `?PEAK=[object Object]` and every preview 400'd. */
+  function knobValues(knobs) {
+    const out = {};
+    Object.keys(knobs || {}).forEach((k) => {
+      const v = knobs[k];
+      if (v !== null && typeof v === "object") {
+        if (v.default !== undefined) out[k] = v.default;
+      } else if (v !== undefined) {
+        out[k] = v;
+      }
+    });
+    return out;
+  }
+
   /* A show spec's thumbnail — a preset's, a scene step's, a picker tile's —
      is whatever that kind's own preview endpoint would render, so every list
      of saved shows stays image-first. */
   function presetThumb(spec, id) {
     if (!spec) return "";
-    if (spec.kind === "fx") return fxPreviewUrl(spec.name, spec.knobs || {});
+    if (spec.kind === "fx") {
+      /* A `/shows` entry carries the board's current values in `values` and
+         the schema in `knobs`; a preset carries values in `knobs`. */
+      return fxPreviewUrl(spec.name, knobValues(spec.values || spec.knobs));
+    }
     if (spec.kind === "catalog") return catalogUrl(spec.name, id);
     /* A flash file the catalog also holds has the same artwork under its id;
        one it does not keeps the black box. */
@@ -1698,7 +1721,7 @@
     }
     if (spec.kind === "pattern" && spec.name !== "text") return patternUrl(spec.name, id);
     if (spec.kind === "stream" && isFxStream(spec.name)) {
-      const knobs = Object.assign({}, spec.knobs || {});
+      const knobs = knobValues(spec.knobs);
       STREAM_BASE_KNOBS.forEach((k) => delete knobs[k]);
       return fxPreviewUrl(spec.name.slice(3), knobs);
     }
