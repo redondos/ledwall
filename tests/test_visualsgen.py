@@ -89,6 +89,17 @@ def server(tmp_path_factory):
     # posture of a server nobody has given GitHub credentials to.
     srv.Handler.mirror = srv.Mirror(data, None)
     srv.Handler.mirror.start()
+    srv.Handler.scenes = srv.Scenes(data / "scenes.json")
+    srv.Handler.scenes.load()
+    for panel in srv.PANELS:
+        store = bakery.stores[panel.id]
+        runner = srv.SceneRunner(
+            store, data / panel.id / "scene.json",
+            lambda spec, wait, _s=store: srv.run_show(_s, spec, wait,
+                                                      srv.Handler.catalog,
+                                                      srv.Handler.scripts))
+        bakery.runners[panel.id] = runner
+        store.scene_runner = runner
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
     httpd.daemon_threads = True
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -1275,3 +1286,112 @@ def test_docs_are_served_from_the_image(server):
     assert b"def start(geo)" in text and b"KNOBS" in text
     assert b"Allocation rules" in call(server, "GET", "/docs/fx")[2]
     assert jcall(server, "GET", "/docs/nope")[0] == 404
+
+
+# ---- scenes: the slideshow ---------------------------------------------------
+
+def test_a_scene_runs_in_order_and_can_be_steered(server, frame_port):
+    """The runner drives the same show path the API does, reports 1-based
+    progress, and holds whatever is on the panel when it stops."""
+    # fx/black reach the panel over the CTL relay, so a board has to be holding
+    # /stream. It must connect with the published etag: without one the server
+    # answers NEW immediately and the hold ends before the scene starts.
+    hdrs = call(server, "GET", "/p/s3/current.gif")[1]
+    board = FakeBoard(server, etag=hdrs.get("ETag"))
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] >= 1)
+    steps = [{"kind": "fx", "name": "aurora", "seconds": 600},
+             {"kind": "live", "name": "ticker", "knobs": {"MESSAGE": "SCENE"}, "seconds": 600},
+             {"kind": "black", "name": "black", "seconds": 600}]
+    status, _, body = jcall(server, "PUT", "/scenes/evening",
+                            {"steps": steps, "loop": True})
+    assert status == 200, body
+    assert [s["name"] for s in body["scene"]["steps"]] == ["aurora", "ticker", "black"]
+    assert jcall(server, "GET", "/scenes")[2]["scenes"]["evening"]["loop"] is True
+
+    status, _, body = jcall(server, "POST", "/p/s3/scene", {"scene": "evening"})
+    assert status == 200, body
+    sc = body["scene"]
+    assert sc["name"] == "evening" and sc["of"] == 3 and sc["playing"] is True
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        sc = jcall(server, "GET", "/p/s3/status")[2]["scene"]
+        if sc and sc["current"] and sc["current"]["name"] == "aurora":
+            break
+        time.sleep(0.1)
+    assert sc["step"] == 1 and sc["current"]["name"] == "aurora", sc
+    assert sc["next_at"] and sc["last_error"] is None
+
+    # next advances without waiting out the dwell
+    sc = jcall(server, "POST", "/p/s3/scene", {"next": True})[2]["scene"]
+    assert sc["step"] == 2
+    time.sleep(0.6)
+    sc = jcall(server, "GET", "/p/s3/status")[2]["scene"]
+    assert sc["current"]["name"] == "ticker"
+
+    sc = jcall(server, "POST", "/p/s3/scene", {"pause": True})[2]["scene"]
+    assert sc["playing"] is False and sc["next_at"] is None
+    assert jcall(server, "POST", "/p/s3/scene", {"resume": True})[2]["scene"]["playing"] is True
+
+    # a manual show takes the panel: the scene stops rather than fighting it
+    jcall(server, "POST", "/p/s3/show", {"kind": "fx", "name": "gray_scott", "wait": 0})
+    assert jcall(server, "GET", "/p/s3/status")[2]["scene"] is None
+    assert jcall(server, "POST", "/p/s3/scene", {"next": True})[0] == 409
+
+    board.close()
+    assert jcall(server, "DELETE", "/scenes/evening")[0] == 200
+    assert jcall(server, "GET", "/scenes")[2]["scenes"] == {}
+
+
+def test_a_scene_refuses_what_would_wear_the_flash(server, frame_port):
+    """A baked step writes 100-700 KB to the board's flash every lap, so the
+    dwell floor and the one-bake rule are refusals, not advice."""
+    short = {"steps": [{"kind": "fx", "name": "aurora", "seconds": 2}]}
+    status, _, body = jcall(server, "PUT", "/scenes/too-fast", short)
+    assert status == 400 and "seconds must be 5" in body["error"]
+
+    bake = {"steps": [{"kind": "pattern", "name": "plasma", "seconds": 60}]}
+    status, _, body = jcall(server, "PUT", "/scenes/hot", bake)
+    assert status == 400 and "flash" in body["error"] and "300" in body["error"]
+
+    two = {"steps": [{"kind": "pattern", "name": "plasma", "seconds": 600},
+                     {"kind": "catalog", "name": "rain-window", "seconds": 600}]}
+    status, _, body = jcall(server, "PUT", "/scenes/hotter", two)
+    assert status == 400 and "at most one baked step" in body["error"]
+
+    # one bake held for long enough is fine
+    ok = {"steps": [{"kind": "pattern", "name": "plasma", "seconds": 600},
+                    {"kind": "fx", "name": "aurora", "seconds": 600}]}
+    assert jcall(server, "PUT", "/scenes/warm", ok)[0] == 200
+    assert jcall(server, "DELETE", "/scenes/warm")[0] == 200
+
+    # and a kind the target panel cannot show is refused when it is started
+    jcall(server, "PUT", "/scenes/s3-only",
+          {"steps": [{"kind": "live", "name": "ticker", "seconds": 600}]})
+    status, _, body = jcall(server, "POST", "/p/m4/scene", {"scene": "s3-only"})
+    assert status == 400 and "no frame port" in body["error"]
+    assert jcall(server, "DELETE", "/scenes/s3-only")[0] == 200
+
+
+def test_a_scene_outlives_the_process_that_started_it(server, frame_port):
+    """A rollout should resume the wall, not drop it to whatever is on flash."""
+    jcall(server, "PUT", "/scenes/persisted",
+          {"steps": [{"kind": "fx", "name": "aurora", "seconds": 600},
+                     {"kind": "black", "name": "black", "seconds": 600}]})
+    jcall(server, "POST", "/p/s3/scene", {"scene": "persisted"})
+    jcall(server, "POST", "/p/s3/scene", {"next": True})
+    time.sleep(0.4)
+    store = server.bakery.stores["s3"]
+    path = store.scene_runner.path
+    assert json.loads(path.read_text())["at"] in (0, 1)
+
+    fresh = server.mod.SceneRunner(store, path, lambda spec, wait: (200, {}))
+    fresh.resume_saved()
+    try:
+        resumed = fresh.status()
+        assert resumed["name"] == "persisted" and resumed["of"] == 2
+    finally:
+        fresh.cancel("test over")
+    jcall(server, "POST", "/p/s3/scene", {"stop": True})
+    assert jcall(server, "GET", "/p/s3/status")[2]["scene"] is None
+    assert not path.exists()
+    assert jcall(server, "DELETE", "/scenes/persisted")[0] == 200

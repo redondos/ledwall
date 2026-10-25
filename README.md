@@ -1085,6 +1085,61 @@ command was sent, the proof hasn't arrived, poll `/status` (`current`,
 them. Step 6 adds the catalog's GIFs as a `catalog` kind, step 7 live
 streaming as `stream` — the verb stays the same.
 
+### Scenes: a slideshow of shows
+
+A **scene** is a named, ordered list of steps, each a `/show` spec plus the
+seconds to hold it, run by one thread per panel that drives the *same*
+`run_show()` the API does — so a slideshow inherits landing evidence, knob
+coercion and every refusal the show path already knows, and there is no second
+way into a panel.
+
+```sh
+curl -X PUT $S/scenes/evening -d '{"steps":[
+  {"kind":"fx","name":"aurora","knobs":{"PEAK":120},"seconds":600},
+  {"kind":"live","name":"caustics","seconds":900},
+  {"kind":"stream","name":"fx:ripples","seconds":600}],"loop":true,"shuffle":false}'
+curl -X POST $S/p/s3/scene -d '{"scene":"evening"}'
+curl -X POST $S/p/s3/scene -d '{"next":true}'     # also pause/resume/previous/stop
+```
+
+`GET /p/<panel>/status` grows a `scene` key — `{name, step, of, playing, loop,
+shuffle, current: {kind,name,seconds}, next_at, last_error}`, `null` when
+nothing is running. `step` is **1-based and names what is on the panel**, never
+what is coming, because it is printed next to a picture someone can see.
+
+Four behaviours, each a decision rather than a default:
+
+- **Bakes are rationed, because flash wear is real and this is exactly where it
+  bites.** Switching an `fx`/`gif`/`black` slot costs one byte of NVM, and only
+  when the index changes; `live`/`stream` steps write nothing at all. A
+  `pattern` or `catalog` step makes the board download the bake and write
+  100–700 KB to its own flash **every time it comes round**. So a baked step is
+  held for `bake_min_seconds` (300) against 5 for everything else, and a scene
+  may hold at most **one** — revisiting the same baked GIF is free (the board
+  still has it as `/server.gif`), but a second one means both are re-downloaded
+  and rewritten on every lap, forever. Over the limits, `PUT /scenes/<name>` is
+  a `400` that explains the arithmetic; `GET /scenes` advertises them under
+  `limits` so the UI can refuse before the round trip.
+- **A manual show or knob cancels the scene.** A slideshow that takes the panel
+  back forty seconds after you chose something is the behaviour everyone hates
+  in televisions. Cancelling leaves whatever is on the panel exactly where it
+  is: stopping a scene is not a command to the board.
+- **A step that will not land does not stop the show.** The error goes to
+  `scene.last_error`, the step gets one second instead of its dwell, and the
+  next one runs. A slideshow that halts on one dead script is worse than one
+  that limps.
+- **It survives a restart.** The scene and position persist to
+  `$DATA_DIR/<panel>/scene.json`, so a pod rollout resumes the wall instead of
+  dropping it to whatever is on flash (measured: step 2 before a restart, back
+  up and running after it).
+
+Deliberately absent: **transitions**. A crossfade is only possible between
+things the *server* renders; there is no way to fade from a flash GIF to a live
+script, because the board owns one and the server owns the other. Faking it
+through a black step is worse than a clean cut. Also absent: **schedules**
+("start `evening` at sunset") — that belongs on top of scenes, not inside them,
+and is one cron away once this exists.
+
 ### Live content: streams, effects on the server, live scripts
 
 Everything above either lives on the board (effects, flash GIFs) or is a
@@ -1807,6 +1862,8 @@ uv run visualsgen/server.py --port 8080 --data-dir ./data
 | `GET` | `/shows`, `/p/<panel>/shows` | **The one list of what a panel can show** (0.5.0): `{"panel","shows":[{kind,name,current,…}],"presets":{…}}`. Entries come from the board's own `X-Slots` report — `black`, each `gif`, each `fx` (with `doc`, its `KNOBS` schema and the current `values`) — plus `server` (the baked loop: `etag`, `source`) and every bake `pattern` with its parameters as knobs (`text` has `text` (required) and `bg` (enum); all have `seconds`, `fps`, `colors`). A board that has never reported (the M4) lists only `server` and the patterns: those are the only kinds it can be asked for. `/shows` is the two-panel form plus the presets. |
 | `POST` | `/p/<panel>/show` | **One verb for "put this on the panel"** (0.5.0): `{"kind","name","knobs","wait"}` or `{"preset": NAME, "wait"}`. `fx` with `knobs` → `set` lines then `fx NAME` on the stream (sticky on the board); `gif`/`black`/`server` → that command; `pattern` → a bake with `knobs` as the pattern's parameters. Then it waits up to `wait` s (default 8, max 30, 0 = don't) for **landing evidence from the board itself**: for the slot kinds, a fresh `X-Slots` report (the board drops and reconnects after acting) with `*` on the requested slot; for `pattern`, the device's `200` on `current.gif` with the new etag (the request carrying `X-Flash-Free` — browsers don't count). **`200` = landed, with `evidence` `{waited_s, current, fetched, slots_reported_since}`; `202` = sent/baked but no evidence in time, with a `note` saying what to poll.** `400` names the fault (unknown kind, a gif the board didn't report, a bad knob, `text` without text); `409` as `/ctl` when the slot kinds find no stream. Nothing here is ever reported done on a timer. |
 | `GET`/`PUT`/`DELETE` | `/presets`, `/presets/<name>` | Named show requests in `$DATA_DIR/presets.json` (0.5.0). `PUT` body = a show spec without `wait` (validated like one; knobs coerced), optionally `"panel"` to pin it to one display — applying a pinned preset to the other panel is a `400`. Names: 1–48 chars of letters, digits, space, `.`, `_`, `-` (URL-encode the space). `POST /p/<panel>/show {"preset": NAME}` applies one; the response carries `preset` beside the usual `landed` evidence. |
+| `GET`/`PUT`/`DELETE` | `/scenes`, `/scenes/<name>` | Saved slideshows in `$DATA_DIR/scenes.json` (0.9.0). `PUT` body = `{"steps":[{kind,name,knobs,seconds}, …], "loop", "shuffle"}`; every step is validated as a show spec, so a scene cannot hold anything `/show` would refuse. `GET /scenes` also returns `limits` (`step_min_seconds` 5, `bake_min_seconds` 300, `bake_kinds`, `max_bake_steps` 1, `max_steps` 64) — the flash-wear rules, advertised so a client can refuse before the round trip. |
+| `POST` | `/p/<panel>/scene` | Run one: `{"scene": NAME}` or `{"steps": […]}` for an unsaved sequence, plus `{"stop"\|"pause"\|"resume"\|"next"\|"previous": true}`. `409` when steering a panel with no scene running. The runner reports through `status.scene`; a manual `/show` or `/knob` on that panel cancels it. |
 | `GET` | `/p/<panel>/now.gif` | **What the panel is showing right now**, as a picture (0.6.0): the simulator's render of the running effect with the board's live knob values, the board's own playlist file for a `gif` slot (the catalog holds the flash sets too), the served loop for `server`, a black frame for `black`. `X-Now: <kind> <name>`; `404` when nothing is known. `status.now.key` changes exactly when this picture would — the UI refetches on that, not on a timer. |
 | `GET`/`PUT`/`DELETE` | `/catalog`, `/catalog/<id>`, `/catalog/<id>.gif?panel=`, `/catalog/<id>.py` | **The library every visual lives in** (0.6.0). Two roots, one list: the seed set baked into the image (`catalog/` here — the old led-picker PVC, mirrored once; `origin: seed`, cannot be deleted) and the writable set on the pod's PVC (`$DATA_DIR/catalog/`, `origin: user`), same layout (`registry.json`, `gifs/` 64×32, `gifs-s3/` 64×64, `src/`), a user entry shadowing a seed one by id. `PUT /catalog/<id>.gif` (image/gif, 64×32 → the S3 version is derived by row-doubling, `catalog/make_s3.py`'s method; or 64×64 for an S3-only asset), `PUT /catalog/<id>` `{name, description, tags}`, `PUT /catalog/<id>.py` the generator source. This is how hermes' "generate me a …" ends up in the UI: render, three PUTs, then `POST /p/<panel>/show {"kind":"catalog","name":<id>}` — one flash write, landing on the device fetch. Entries list per-panel `assets` (no asset = not for that panel); `/shows` carries them with `current` when the served bytes match and the board sits on `server`. |
 | `GET` | `/pattern/<name>/preview.gif?panel=` | A 2 s / 12 fps bake of a generator at that panel's geometry — the library thumbnail for patterns. First call renders (1–3 s), then cached. |

@@ -9,4 +9,4 @@ visualsgen/server.py imports `ledwall.gen` so the k8s bake service renders with
 the very same generators the flash playlist was built with.
 """
 
-__version__ = "0.8.9"
+__version__ = "0.9.0"

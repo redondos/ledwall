@@ -73,12 +73,14 @@ import hashlib
 import io
 import json
 import os
+import copy
+import random
 import re
 import shutil
 import threading
 import time
 import traceback
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote
@@ -1534,6 +1536,11 @@ class Store:
         out["current"] = self.current()
         out["now"] = self.now()
         out["stream"] = self.streamer.status()
+        # The slideshow, when one is running on this panel. Set by main() once
+        # the runner exists, because the runner needs a way to show things and
+        # that is assembled after the libraries are loaded.
+        runner = getattr(self, "scene_runner", None)
+        out["scene"] = runner.status() if runner else None
         return out
 
     # ---- writes ------------------------------------------------------------
@@ -1764,6 +1771,9 @@ class Bakery:
         self.stores = {
             p.id: Store(p, data_dir / p.id, self.bake_lock) for p in PANELS
         }
+        # One slideshow per panel, filled in by main(): a runner needs to call
+        # run_show, which needs the catalog and the script library.
+        self.runners: dict[str, SceneRunner] = {}
 
     def store(self, panel: Panel) -> Store:
         return self.stores[panel.id]
@@ -1847,6 +1857,345 @@ class Presets:
                 raise ApiError(404, f"no preset {name!r}")
             del self.items[name]
             self._save()
+
+
+
+# Steps that cost a flash write on the board, and what that costs: the board
+# downloads the bake and writes 100-700 KB to its own flash, which is the wear
+# the HARD RULE in README.md exists to prevent. A scene that cycles two of them
+# rewrites flash every lap, forever, so the two limits below are refusals
+# rather than warnings. Revisiting the *same* baked gif is free — the board
+# already holds it as /server.gif — which is why one is allowed and two are not.
+BAKE_KINDS = ("pattern", "catalog")
+BAKE_MIN_SECONDS = 300.0
+STEP_MIN_SECONDS = 5.0
+STEP_MAX_SECONDS = 86400.0
+SCENE_MAX_STEPS = 64
+SCENE_MAX_BAKES = 1
+
+
+class Scenes:
+    """Named slideshows, one JSON file under $DATA_DIR beside presets.json.
+
+    A scene is an ordered list of steps, each a `/show` spec plus the seconds
+    to hold it: {"steps": [{"kind","name","knobs","seconds"}, …],
+    "loop": true, "shuffle": false}. A step is validated exactly as a show
+    request is, so a scene cannot hold anything `/show` would refuse."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self.items: dict[str, dict] = {}
+
+    def load(self):
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text())
+        except ValueError:
+            log(f"[scenes] {self.path} is not JSON; starting empty")
+            return
+        if isinstance(data, dict):
+            self.items = {k: v for k, v in data.items()
+                          if isinstance(v, dict) and isinstance(v.get("steps"), list)}
+            log(f"[scenes] loaded {len(self.items)}: {', '.join(sorted(self.items)) or 'none'}")
+
+    def _save(self):
+        _write_atomic(self.path, json.dumps(self.items, indent=2, sort_keys=True)
+                      .encode() + b"\n")
+
+    def list(self) -> dict:
+        with self._lock:
+            return {k: copy.deepcopy(v) for k, v in sorted(self.items.items())}
+
+    def get(self, name: str) -> dict:
+        with self._lock:
+            item = self.items.get(name)
+        if item is None:
+            raise ApiError(404, f"no scene {name!r}; have "
+                                f"{', '.join(sorted(self.items)) or 'none'}")
+        return copy.deepcopy(item)
+
+    def put(self, name: str, body: dict) -> dict:
+        scene = {"steps": body["steps"], "loop": body["loop"],
+                 "shuffle": body["shuffle"], "saved_at": _now_iso()}
+        with self._lock:
+            self.items[name] = scene
+            self._save()
+        return copy.deepcopy(scene)
+
+    def delete(self, name: str):
+        with self._lock:
+            if name not in self.items:
+                raise ApiError(404, f"no scene {name!r}")
+            del self.items[name]
+            self._save()
+
+
+def validate_scene(body, fx_catalog: dict, catalog: Catalog,
+                   scripts: "LiveLibrary", panel: Panel) -> dict:
+    """Shape-check a scene against one panel. Every step is validated as a show
+    spec for that panel, so an effect the M4 cannot run is refused here rather
+    than skipped at 3am."""
+    if not isinstance(body, dict) or not isinstance(body.get("steps"), list):
+        raise ApiError(400, 'body wants {"steps": [{"kind","name","seconds"}, …], '
+                            '"loop": true, "shuffle": false}')
+    steps = body["steps"]
+    if not steps:
+        raise ApiError(400, "a scene needs at least one step")
+    if len(steps) > SCENE_MAX_STEPS:
+        raise ApiError(400, f"a scene holds at most {SCENE_MAX_STEPS} steps")
+    out = []
+    bakes = 0
+    for i, raw in enumerate(steps):
+        if not isinstance(raw, dict):
+            raise ApiError(400, f"step {i + 1} is not an object")
+        seconds = raw.get("seconds", 60)
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            raise ApiError(400, f"step {i + 1}: seconds must be a number")
+        spec = validate_show_spec({k: v for k, v in raw.items() if k != "seconds"},
+                                  fx_catalog, catalog, scripts)
+        if spec["kind"] in STREAMED_KINDS and panel.stream_host is None:
+            raise ApiError(400, f"step {i + 1}: {panel.id} has no frame port, so it "
+                                f"cannot show {spec['kind']} {spec['name']!r}")
+        floor = BAKE_MIN_SECONDS if spec["kind"] in BAKE_KINDS else STEP_MIN_SECONDS
+        if not floor <= float(seconds) <= STEP_MAX_SECONDS:
+            extra = (" — a bake writes 100-700 KB to the board's flash every time "
+                     "it comes round, so it is held for minutes, not seconds"
+                     if spec["kind"] in BAKE_KINDS else "")
+            raise ApiError(400, f"step {i + 1} ({spec['kind']} {spec['name']!r}): "
+                                f"seconds must be {floor:g}..{STEP_MAX_SECONDS:g}{extra}")
+        if spec["kind"] in BAKE_KINDS:
+            bakes += 1
+            if bakes > SCENE_MAX_BAKES:
+                raise ApiError(400, "at most one baked step (pattern or catalog) per "
+                                    "scene: a second one means both are re-downloaded "
+                                    "and rewritten to flash on every lap")
+        out.append({**spec, "seconds": float(seconds)})
+    return {"steps": out, "loop": bool(body.get("loop", True)),
+            "shuffle": bool(body.get("shuffle", False))}
+
+
+class SceneRunner:
+    """Runs one panel's slideshow on its own thread.
+
+    It drives `run_show` — the same call the API makes — so a scene inherits
+    landing evidence, knob coercion and every refusal the show path already
+    knows, and there is no second way into a panel.
+
+    Three rules decide how it behaves when something goes wrong or someone
+    interferes, and each is a choice:
+
+    - **A step that will not land does not stop the show.** The error is kept
+      in `last_error` and the next step runs. A slideshow that halts on one
+      dead script is worse than one that limps.
+    - **A manual show or knob cancels the scene** (`cancel`, called from those
+      handlers). A slideshow that steals the panel back forty seconds after you
+      chose something is the behaviour everyone hates in televisions.
+    - **It survives a restart.** The running scene and position are written
+      beside the panel's other state, so a pod rollout resumes the wall instead
+      of dropping it to whatever is on flash.
+    """
+
+    def __init__(self, store: "Store", path: Path, show):
+        self.store = store
+        self.path = path          # $DATA_DIR/<panel>/scene.json
+        self.show = show          # (spec, wait) -> (status, result)
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._state: dict | None = None   # None = nothing running
+        self._thread: threading.Thread | None = None
+
+    # ---- state --------------------------------------------------------
+
+    def status(self) -> dict | None:
+        with self._lock:
+            st = self._state
+            if st is None:
+                return None
+            step = st["order"][st["at"]] if st["order"] else None
+            current = st["scene"]["steps"][step] if step is not None else None
+            return {
+                "name": st["name"],
+                "step": st["at"] + 1,            # 1-based: what the UI prints
+                "of": len(st["order"]),
+                "playing": st["playing"],
+                "loop": st["scene"]["loop"],
+                "shuffle": st["scene"]["shuffle"],
+                "current": {"kind": current["kind"], "name": current["name"],
+                            "seconds": current["seconds"]} if current else None,
+                "next_at": st["next_at"],
+                "last_error": st["last_error"],
+            }
+
+    def _persist(self):
+        st = self._state
+        try:
+            if st is None:
+                self.path.unlink(missing_ok=True)
+            else:
+                _write_atomic(self.path, json.dumps(
+                    {"name": st["name"], "scene": st["scene"], "at": st["at"],
+                     "playing": st["playing"]}, indent=2).encode() + b"\n")
+        except OSError as exc:      # a scene is not worth failing a request over
+            log(f"[scene] cannot persist {self.path}: {exc}")
+
+    def resume_saved(self):
+        """Pick up where a previous process left off, if it left anything."""
+        if not self.path.exists():
+            return
+        try:
+            saved = json.loads(self.path.read_text())
+            scene = saved["scene"]
+            assert isinstance(scene["steps"], list) and scene["steps"]
+        except (ValueError, OSError, KeyError, AssertionError, TypeError) as exc:
+            log(f"[scene] {self.path} unusable ({exc}); starting with none")
+            self.path.unlink(missing_ok=True)
+            return
+        self.start(saved.get("name") or "", scene, at=int(saved.get("at") or 0),
+                   playing=bool(saved.get("playing", True)), resumed=True)
+
+    # ---- control ------------------------------------------------------
+
+    def start(self, name: str, scene: dict, at: int = 0, playing: bool = True,
+              resumed: bool = False):
+        with self._lock:
+            order = list(range(len(scene["steps"])))
+            if scene["shuffle"]:
+                random.shuffle(order)
+            self._state = {
+                "name": name, "scene": scene, "order": order,
+                "at": max(0, min(at, len(order) - 1)),
+                "playing": playing, "next_at": None, "last_error": None,
+                "shown": False,        # the current step has not been put up yet
+                "due": 0.0,            # monotonic deadline for leaving it
+            }
+            self._persist()
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._loop, daemon=True,
+                                                name=f"scene-{self.store.panel.id}")
+                self._thread.start()
+        log(f"[scene] {self.store.panel.id}: {'resumed' if resumed else 'playing'} "
+            f"{name or 'an unsaved scene'}, {len(scene['steps'])} steps")
+        self._wake.set()
+
+    def cancel(self, why: str = "a manual show"):
+        """Stop without touching the panel: whatever is on it stays on it."""
+        with self._lock:
+            if self._state is None:
+                return False
+            name = self._state["name"]
+            self._state = None
+            self._persist()
+        log(f"[scene] {self.store.panel.id}: {name or 'scene'} stopped ({why})")
+        self._wake.set()
+        return True
+
+    def pause(self, playing: bool):
+        with self._lock:
+            if self._state is None:
+                raise ApiError(409, f"no scene is running on {self.store.panel.id}")
+            self._state["playing"] = playing
+            if playing:
+                # Resume holds the current step for a full dwell again rather
+                # than cutting to the next one the instant you press play.
+                st = self._state
+                dwell = float(st["scene"]["steps"][st["order"][st["at"]]]["seconds"])
+                st["due"] = time.monotonic() + dwell
+                st["next_at"] = _in_s(dwell)
+            else:
+                self._state["next_at"] = None
+            self._persist()
+        self._wake.set()
+
+    def skip(self, delta: int = 1):
+        with self._lock:
+            if self._state is None:
+                raise ApiError(409, f"no scene is running on {self.store.panel.id}")
+            self._advance(delta)
+        self._wake.set()
+
+    # ---- the loop -----------------------------------------------------
+
+    def _advance(self, delta: int = 1):
+        """Move to another step and mark it as not yet shown. `at` always
+        names what is on the panel, never what is coming — `status` is read by
+        a UI that prints "step 2 of 5" next to the thing it can see."""
+        st = self._state
+        nxt = st["at"] + delta
+        if nxt >= len(st["order"]) or nxt < 0:
+            if not st["scene"]["loop"]:
+                st["playing"] = False       # a finished scene holds its last step
+                st["next_at"] = None
+                return
+            if st["scene"]["shuffle"]:
+                random.shuffle(st["order"])   # a new order every lap
+            nxt %= len(st["order"])
+        st["at"] = nxt
+        st["shown"] = False
+
+    def _loop(self):
+        while True:
+            with self._lock:
+                st = self._state
+                if st is None or not st["playing"]:
+                    todo, wait = None, None
+                elif not st["shown"]:
+                    todo, wait = "show", None
+                else:
+                    todo, wait = "advance", st["due"] - time.monotonic()
+            if todo is None:
+                self._wake.wait(60)
+                self._wake.clear()
+                continue
+            if todo == "advance":
+                if wait > 0:
+                    self._wake.wait(min(wait, 5.0))
+                    self._wake.clear()
+                    continue
+                with self._lock:
+                    if self._state is not None and self._state["playing"] \
+                            and self._state["shown"]:
+                        self._advance()
+                        self._persist()
+                continue
+            with self._lock:
+                st = self._state
+                spec = dict(st["scene"]["steps"][st["order"][st["at"]]])
+                dwell = float(spec.pop("seconds"))
+                generation = (st["at"], st["order"][st["at"]])
+                # Marked before the call: a show that takes a second must not
+                # be started twice by a status poll waking this loop.
+                st["shown"] = True
+            # Outside the lock: a bake takes hundreds of milliseconds and a
+            # stream start waits on the board, and neither may block `status`.
+            error = None
+            try:
+                status, _ = self.show(spec, 0.0)
+                if status >= 400:
+                    error = f"{spec['kind']} {spec['name']}: show answered {status}"
+            except ApiError as exc:
+                error = f"{spec['kind']} {spec['name']}: {exc.message}"
+            except Exception as exc:               # never kill the thread
+                error = f"{spec['kind']} {spec['name']}: {exc}"
+            if error:
+                log(f"[scene] {self.store.panel.id}: {error}; moving on")
+            with self._lock:
+                st = self._state
+                if st is None or (st["at"], st["order"][st["at"]]) != generation:
+                    continue                        # cancelled or skipped meanwhile
+                st["last_error"] = error
+                # A step that could not be shown is not worth its dwell.
+                hold = dwell if not error else 1.0
+                st["due"] = time.monotonic() + hold
+                st["next_at"] = _in_s(hold)
+                self._persist()
+
+
+def _in_s(seconds: float) -> str:
+    """An absolute ISO instant for a relative deadline, so a browser can count
+    down without trusting its own clock against ours for anything but drift."""
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
 
 
 PRESET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,47}")
@@ -2260,6 +2609,7 @@ class Handler(BaseHTTPRequestHandler):
     scripts: LiveLibrary
     effects: FxLibrary  # the writable half of fx/, pushed to the board's flash
     mirror: Mirror      # what hermes authors, mirrored into git for review
+    scenes: Scenes      # saved slideshows; the runners live on the Bakery
 
     # ---- plumbing ----------------------------------------------------------
 
@@ -2334,6 +2684,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 2 and parts[0] == "presets":
                 self._preset(unquote(parts[1]))
                 return
+            if len(parts) == 2 and parts[0] == "scenes":
+                self._scene_item(unquote(parts[1]))
+                return
             if len(parts) == 2 and parts[0] == "catalog":
                 self._catalog_item(unquote(parts[1]))
                 return
@@ -2377,6 +2730,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/live": self._live_list,
                 "/docs": self._docs_index,
                 "/mirror": self._mirror_status,
+                "/scenes": self._scenes_list,
                 "/icon.png": self._icon,
                 # The M4's deployed firmware predates panel-scoped paths and
                 # the board has no OTA path: same handlers, one hop earlier.
@@ -2398,6 +2752,7 @@ class Handler(BaseHTTPRequestHandler):
                        {"pattern": self._post_pattern_scoped,
                         "ctl": self._post_ctl,
                         "knob": self._post_knob,
+                        "scene": self._post_scene,
                         "show": self._post_show})
 
     def do_PUT(self):
@@ -2634,6 +2989,12 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "body is not JSON") from exc
         if not isinstance(body, dict):
             raise ApiError(400, 'body wants {"fx": NAME, "knob": KEY, "value": V}')
+        # Turning a knob is taking the panel by hand, same as choosing a show:
+        # the slideshow stops rather than overwriting the adjustment seconds
+        # later. Done before the change so a 400 below leaves it alone.
+        runner = self.bakery.runners.get(store.panel.id)
+        if runner is not None:
+            runner.cancel("a knob was turned")
         if "fx" not in body and ("stream" in body or "live" in body):
             # The running stream's knobs, in place: {"stream": "fx:aurora" | "live": "ticker",
             # "knob": K, "value": V}. 409 when that is not what is running.
@@ -2698,6 +3059,11 @@ class Handler(BaseHTTPRequestHandler):
             spec = validate_show_spec(spec, self.fx, self.catalog, self.scripts)  # re-check
         else:
             spec = validate_show_spec(body, self.fx, self.catalog, self.scripts)
+        # A manual choice wins: a slideshow that takes the panel back forty
+        # seconds later is the behaviour everyone hates in televisions.
+        runner = self.bakery.runners.get(store.panel.id)
+        if runner is not None:
+            runner.cancel("a manual show")
         status, result = run_show(store, spec, float(wait), self.catalog, self.scripts)
         if "preset" in body:
             result["preset"] = body["preset"]
@@ -2943,6 +3309,69 @@ class Handler(BaseHTTPRequestHandler):
         self._send_gif(data, "max-age=60")
 
 
+    def _scenes_list(self):
+        self._json(200, {"scenes": self.scenes.list(),
+                         "limits": {"step_min_seconds": STEP_MIN_SECONDS,
+                                    "bake_min_seconds": BAKE_MIN_SECONDS,
+                                    "bake_kinds": list(BAKE_KINDS),
+                                    "max_bake_steps": SCENE_MAX_BAKES,
+                                    "max_steps": SCENE_MAX_STEPS}})
+
+    def _scene_item(self, name: str):
+        """`/scenes/<name>`: GET one, PUT to save it, DELETE to drop it. A
+        scene is validated against the streaming panel, which is the only one
+        that can show every kind — a step the *playing* panel cannot do is
+        refused again when it is started there."""
+        if not PRESET_NAME.fullmatch(name):
+            raise ApiError(400, "scene names are 1-48 chars of letters, digits, "
+                                "space, dot, underscore or dash")
+        if self.command == "GET":
+            self._json(200, {"name": name, "scene": self.scenes.get(name)})
+        elif self.command == "PUT":
+            try:
+                body = json.loads(self._read_body(MAX_JSON_BYTES))
+            except ValueError as exc:
+                raise ApiError(400, "body is not JSON") from exc
+            panel = next((p for p in PANELS if p.stream_host), PANEL_INDEX["s3"])
+            scene = validate_scene(body, self.fx, self.catalog, self.scripts, panel)
+            self._json(200, {"name": name, "scene": self.scenes.put(name, scene)})
+        elif self.command == "DELETE":
+            self.scenes.delete(name)
+            self._json(200, {"name": name, "deleted": True})
+        else:
+            raise ApiError(405, "scenes take GET, PUT, DELETE")
+
+    def _post_scene(self, store: Store):
+        """Start, stop or steer this panel's slideshow:
+        {"scene": NAME} | {"steps": […]} | {"stop"|"pause"|"resume"|"next": true}."""
+        try:
+            body = json.loads(self._read_body(MAX_JSON_BYTES))
+        except ValueError as exc:
+            raise ApiError(400, "body is not JSON") from exc
+        if not isinstance(body, dict):
+            raise ApiError(400, 'body wants {"scene": NAME} or {"steps": [...]} '
+                                'or {"stop": true}')
+        runner = self.bakery.runners[store.panel.id]
+        if body.get("stop"):
+            runner.cancel("stopped from the API")
+        elif body.get("pause"):
+            runner.pause(False)
+        elif body.get("resume"):
+            runner.pause(True)
+        elif body.get("next"):
+            runner.skip(1)
+        elif body.get("previous"):
+            runner.skip(-1)
+        elif "scene" in body or "steps" in body:
+            name = str(body.get("scene") or "")
+            raw = self.scenes.get(name) if name else body
+            scene = validate_scene(raw, self.fx, self.catalog, self.scripts, store.panel)
+            runner.start(name, scene)
+        else:
+            raise ApiError(400, 'nothing to do: send {"scene": NAME}, {"steps": [...]}, '
+                                'or one of stop/pause/resume/next/previous')
+        self._json(200, {"panel": store.panel.id, "scene": runner.status()})
+
     def _presets_list(self):
         self._json(200, {"presets": self.presets.list()})
 
@@ -3097,6 +3526,20 @@ def main():
     Handler.mirror = Mirror(data_dir, git_mirror(),
                             float(os.environ.get("MIRROR_DEBOUNCE_S", 300)))
     Handler.mirror.start()
+    Handler.scenes = Scenes(data_dir / "scenes.json")
+    Handler.scenes.load()
+    # One slideshow runner per panel. It drives run_show with the same
+    # libraries the API uses, and picks up a scene a previous process left
+    # running — a rollout should not drop the wall to whatever is on flash.
+    for panel in PANELS:
+        store = bakery.stores[panel.id]
+        runner = SceneRunner(
+            store, data_dir / panel.id / "scene.json",
+            lambda spec, wait, _s=store: run_show(_s, spec, wait,
+                                                  Handler.catalog, Handler.scripts))
+        bakery.runners[panel.id] = runner
+        store.scene_runner = runner
+        runner.resume_saved()
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     log("[serve] led-visualsgen on http://%s:%d (data %s, ui %d bytes)"

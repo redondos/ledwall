@@ -19,7 +19,7 @@
   Routes used (0.5.0 contract):
     GET  /panels                      registry: label, geometry, cap
     GET  /status                      per panel: now{kind,name,key}, device,
-                                      streams, knobs, source
+                                      streams, knobs, source, scene
     GET  /p/<panel>/now.gif           the picture of what it shows now
     GET  /p/<panel>/shows             what it can be asked to show + presets
     GET  /catalog                     archive metadata (titles, tags)
@@ -37,6 +37,10 @@
     PUT  /live/<id>.py                add one (422 carries the traceback)
     DELETE /live/<id>                 remove a user script
     GET  /live/<id>/preview.gif?panel=  a few seconds of it, as a thumbnail
+    GET/PUT/DELETE /scenes[/<name>]   saved slideshows: an ordered list of
+                                      shows with a dwell each, loop, shuffle
+    POST /p/<panel>/scene             run one on a panel, and pause, resume,
+                                      skip a show or stop the one running
 
   Deliberately NOT used: GET /p/<panel>/stream. That is the device push
   channel and the server holds it open in a handler thread; a browser tab left
@@ -147,6 +151,19 @@
   .cap .who   { font-size: 13px; color: var(--mut); }
   .cap .what  { font-size: 15px; margin-top: 2px; }
   .cap .where { font-size: 13px; color: var(--mut); margin-top: 2px; }
+  /* What a slideshow is doing belongs with the rest of "what is on": one
+     line under the picture, in caption grey. */
+  .cap .scene { font-size: 13px; color: var(--mut); margin-top: 2px; }
+  .cap .scene:empty { display: none; }
+  /* A step the scheduler could not run is the one thing in that line which
+     must not read as ordinary caption grey. */
+  .cap .scene.bad { color: var(--ink); }
+
+  /* The scene's verbs cannot live inside the caption: the whole card is the
+     panel selector and a button inside a button is not a thing. They sit
+     directly beneath it, which is still under the picture. */
+  .scenebar { display: flex; gap: 14px; padding: 0 8px; margin-top: 4px; }
+  .scenebar[hidden] { display: none; }
   .cap .say   { font-size: 13px; margin-top: 4px; }
   .cap .say:empty { display: none; }
   .cap .say.bad { color: var(--ink); text-decoration: underline;
@@ -265,6 +282,42 @@
     border: 1px solid var(--line); border-radius: 2px;
     padding: 4px 8px; margin-right: 8px; font: inherit; cursor: pointer;
   }
+
+  /* ------------------------------------------------------------- scenes */
+
+  /* A scene has no picture of its own and a step is read, reordered and
+     timed rather than looked at, so these are text rows and not tiles. The
+     grid upstairs stays for the things that have frames. */
+  .srow {
+    display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap;
+    border-top: 1px solid var(--line); padding: 8px 0;
+  }
+  .srow .nm { font-size: 15px; flex: 1 1 140px; min-width: 0; overflow-wrap: anywhere; }
+  .srow .meta { font-size: 13px; color: var(--mut); }
+  /* The step number keeps its column while the rows are shuffled around, so
+     a reorder reads as the names moving rather than the whole line. */
+  .srow .at { font-size: 13px; color: var(--mut); width: 18px; flex: none; }
+  .srow .secs {
+    width: 70px; flex: none;
+    background: none; border: 1px solid var(--line); border-radius: 2px;
+    padding: 4px 6px; font-size: 13px;
+  }
+  .srow .secs:focus-visible { border-color: var(--sel); outline: none; }
+  /* The first step cannot move up and the last cannot move down; a link
+     that does nothing has to look like it. */
+  .srow .link[disabled] { opacity: .45; cursor: default; }
+  .srow .link[disabled]:hover { color: var(--mut); }
+
+  /* loop and shuffle: two facts about the whole scene, on one line under
+     its steps. */
+  .toggles { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 12px;
+             font-size: 13px; color: var(--mut); }
+  .toggles label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+  .toggles input { accent-color: var(--ink); }
+
+  /* The server's own sentence about a save: a 400 names the step that is
+     wrong, and that is worth the ink of the page's foreground. */
+  .note.bad { color: var(--ink); }
 
   /* -------------------------------------------------------------- sheet */
 
@@ -435,6 +488,29 @@
   /* The knobs every stream has, whoever renders it: they belong to the
      streamer, not to the effect or the script, and no preview takes them. */
   const STREAM_BASE_KNOBS = ["fps", "cap"];
+  /* A scene name is stored the way a preset name is, so the same rule holds
+     and a bad one never costs a round trip. */
+  const SCENE_NAME_RE = PRESET_NAME_RE;
+  /* Long enough that a step is a show rather than a flicker, short enough
+     that a six-step scene is minutes and not an evening. A kind the server
+     holds for longer raises it; the owner types over either. */
+  const DEFAULT_STEP_S = 30;
+  /* A day. The server's ceiling, and the only one it does not report in
+     GET /scenes. */
+  const MAX_STEP_S = 86400;
+  /* What the server says it will accept, until it says otherwise: the live
+     numbers ride on GET /scenes and replace these. A bake writes hundreds
+     of kilobytes to the board's flash every time it comes round, so the
+     kinds that bake are held for minutes rather than seconds. */
+  const SCENE_LIMITS = {
+    step_min_seconds: 5,
+    bake_min_seconds: 300,
+    bake_kinds: ["pattern", "catalog"],
+    max_steps: 64,
+  };
+  /* The countdown to the next step has to move every second, which is a
+     different tempo from the 5 s status poll. */
+  const SCENE_TICK_MS = 1000;
 
   /* One short phrase per generator. The server has no description for these
      (they are functions in bridge.py), and a bare "sweep" tells a visitor
@@ -475,6 +551,25 @@
        the moment the key moves, rather than claiming a stale label. */
     pattern: {},         // id -> {name, key}
     timer: 0,
+    /* Scenes are the server's, not a panel's: one list, shared by both. An
+       older server has no /scenes at all, which is a fact about the server
+       and not an error to shout about. */
+    scenes: {},          // name -> {steps, loop, shuffle}
+    scenesMissing: false,
+    /* Why the list is empty when it is not simply empty: the server's own
+       sentence from the last failed read. */
+    scenesError: "",
+    /* The server's own rules for a step, as GET /scenes last reported them,
+       so a dwell it would refuse never costs a round trip. */
+    sceneLimits: Object.assign({}, SCENE_LIMITS),
+    /* The scene being built or edited, if any. It outlives a repaint, so a
+       status poll never costs the owner the list they are assembling. */
+    draft: null,         // {name, steps:[{kind,name,knobs?,seconds}], loop, shuffle, said, bad}
+    pick: false,         // is the "add a show" picker unfolded
+    /* The nodes of the Scenes tab's running-now block, so the one-second
+       countdown can repaint a line instead of the whole tab. */
+    sceneNow: null,
+    sceneTimer: 0,
   };
 
   /* The two choices worth remembering across a reload: which panel you had
@@ -726,13 +821,22 @@
       /* A live script that died says so here, under its panel, with the
          author's traceback: nothing else on the page can carry it. */
       const trace = el("pre", "trace");
-      cap.append(who, what, where, say, trace);
+      /* A slideshow is a property of the panel, so which scene is running
+         belongs in the caption with the rest of "what is on" — not only in
+         the tab that happens to build them. */
+      const scene = el("div", "scene", "");
+      cap.append(who, what, where, scene, say, trace);
       card.append(view, cap);
       /* The whole card is the selector: on a phone the picture is the
          biggest thing on screen and the obvious thing to tap. */
       card.addEventListener("click", () => selectPanel(p.id));
-      host.appendChild(card);
-      state.views.set(p.id, { card, img, what, where, say, trace, key: "" });
+      /* The card is a button, so the scene's own verbs cannot be inside it;
+         they go in a strip of their own directly beneath. */
+      const box = el("div");
+      const sbar = buildSceneBar(p.id);
+      box.append(card, sbar.bar);
+      host.appendChild(box);
+      state.views.set(p.id, { card, img, what, where, scene, sbar, say, trace, key: "" });
     });
   }
 
@@ -788,6 +892,7 @@
         v.trace.textContent = "";
       }
     });
+    paintScenes();
   }
 
   function said(id, text, bad) {
@@ -826,6 +931,14 @@
       if (document.hidden) return;   // a backgrounded tab is not watching
       refreshStatus();
     }, POLL_MS);
+    /* The countdown to the next step is arithmetic on a timestamp the last
+       poll already carried, so it ticks locally and costs the server
+       nothing. It repaints text in place and never rebuilds the tab. */
+    clearInterval(state.sceneTimer);
+    state.sceneTimer = setInterval(() => {
+      if (document.hidden) return;
+      if (state.registry.some((p) => (state.status[p.id] || {}).scene)) paintScenes();
+    }, SCENE_TICK_MS);
   }
 
   /* --------------------------------------------------------------- loads */
@@ -843,6 +956,30 @@
       /* An older server without /shows leaves the library empty rather than
          the page broken; the panels above still work off /status. */
       state.shows[id] = { shows: [], presets: {} };
+    }
+  }
+
+  /* The scene list belongs to the server, not to a panel, so it is fetched
+     once and shared. A 404 is this server telling us it is older than the
+     slideshow, which is a fact and not an error; anything else that goes
+     wrong is kept as the server's own sentence, because "no scenes yet" is
+     a lie when the truth is that the list could not be read. */
+  async function loadScenes() {
+    const r = await api("/scenes", null, LIST_TIMEOUT_MS);
+    if (r && r.ok && r.body.scenes && typeof r.body.scenes === "object") {
+      state.scenes = r.body.scenes;
+      if (r.body.limits && typeof r.body.limits === "object") {
+        state.sceneLimits = Object.assign({}, SCENE_LIMITS, r.body.limits);
+      }
+      state.scenesMissing = false;
+      state.scenesError = "";
+    } else if (r && r.status === 404) {
+      state.scenes = {};
+      state.scenesMissing = true;
+      state.scenesError = "";
+    } else {
+      state.scenesError = r ? (r.body.error || ("HTTP " + r.status))
+        : "no reply from the server";
     }
   }
 
@@ -877,6 +1014,10 @@
       body: JSON.stringify(body),
     }, SHOW_TIMEOUT_MS);
     state.busy[id] = false;
+    /* A manual show cancels whatever scene was running — the server does it,
+       and the page stops claiming one the moment something answered rather
+       than at the next poll. */
+    if (r && state.status[id]) state.status[id].scene = null;
 
     if (!r) {
       said(id, "no reply from the server; " + human + " may not have landed", true);
@@ -1013,7 +1154,9 @@
     /* Live frames need a frame-port address the server can reach; the M4
        has none, so the tab is not there at all rather than failing on tap. */
     if (panelOf(id).stream) tabs.push(["live", "Live"]);
-    tabs.push(["presets", "Presets"]);
+    /* Scenes are the server's and every panel can run one, so this tab is
+       always offered; an older server says so inside it. */
+    tabs.push(["presets", "Presets"], ["scenes", "Scenes"]);
     return tabs;
   }
 
@@ -1035,16 +1178,26 @@
       b.type = "button";
       b.setAttribute("role", "tab");
       b.setAttribute("aria-selected", String(key === state.tab));
-      b.addEventListener("click", () => { state.tab = key; renderLibrary(); });
+      b.addEventListener("click", () => {
+        state.tab = key;
+        renderLibrary();
+        /* The scene list is fetched once at boot; opening the tab is the
+           moment a stale one would be noticed, so it is refreshed then. */
+        if (key === "scenes") loadScenes().then(renderLibrary);
+      });
       host.appendChild(b);
     });
 
     const pane = $("pane");
     pane.textContent = "";
+    /* The running-now block is rebuilt with the pane, so the countdown must
+       not keep writing into the nodes that just went away. */
+    state.sceneNow = null;
     if (state.tab === "effects") renderEffects(pane, id);
     else if (state.tab === "gifs") renderGifs(pane, id);
     else if (state.tab === "patterns") renderPatterns(pane, id);
     else if (state.tab === "live") renderLive(pane, id);
+    else if (state.tab === "scenes") renderScenes(pane, id);
     else renderPresets(pane, id);
   }
 
@@ -1514,6 +1667,9 @@
       body: JSON.stringify({ kind: "stream", name: "stop" }),
     }, SHOW_TIMEOUT_MS);
     state.busy[id] = false;
+    /* Stopping the stream is a manual show like any other: the server drops
+       a running scene with it. */
+    if (r && state.status[id]) state.status[id].scene = null;
     if (!r) {
       said(id, "no reply from the server; the stream may still be running", true);
     } else if (!r.ok) {
@@ -1527,12 +1683,19 @@
     renderLibrary();
   }
 
-  /* A preset is a saved show spec; its thumbnail is whatever that kind's own
-     preview endpoint would render, so the tiles stay image-first. */
+  /* A show spec's thumbnail — a preset's, a scene step's, a picker tile's —
+     is whatever that kind's own preview endpoint would render, so every list
+     of saved shows stays image-first. */
   function presetThumb(spec, id) {
     if (!spec) return "";
     if (spec.kind === "fx") return fxPreviewUrl(spec.name, spec.knobs || {});
     if (spec.kind === "catalog") return catalogUrl(spec.name, id);
+    /* A flash file the catalog also holds has the same artwork under its id;
+       one it does not keeps the black box. */
+    if (spec.kind === "gif") {
+      const cid = catalogIdFor(spec.name);
+      return cid ? catalogUrl(cid, id) : "";
+    }
     if (spec.kind === "pattern" && spec.name !== "text") return patternUrl(spec.name, id);
     if (spec.kind === "stream" && isFxStream(spec.name)) {
       const knobs = Object.assign({}, spec.knobs || {});
@@ -1617,6 +1780,611 @@
     else if (!r.ok) said(id, r.body.error || ("HTTP " + r.status), true);
     else said(id, "deleted preset " + name);
     await loadShows(id);
+    renderLibrary();
+  }
+
+  /* -------------------------------------------------------------- scenes
+
+     A scene is a named sequence of shows with a dwell each. The server
+     keeps the list and runs the clock; this page assembles one, starts it
+     on a panel, and reports what the scheduler is doing. Every number here
+     is the server's own — the countdown is arithmetic on its next_at, never
+     a timer this page believes in. */
+
+  /* Durations read as a clock throughout this tab: 90 seconds is 1:30
+     whether it is one show's dwell or a whole scene's run. */
+  function clock(seconds) {
+    const s = Math.max(0, Math.round(Number(seconds) || 0));
+    const two = (n) => (n < 10 ? "0" + n : String(n));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return (h ? h + ":" + two(m) : String(m)) + ":" + two(s % 60);
+  }
+
+  function totalSeconds(steps) {
+    return (steps || []).reduce((sum, st) => sum + (Number(st.seconds) || 0), 0);
+  }
+
+  /* The name a person would use for a show, which is not always the name on
+     the wire: a library entry has a title, a flash file is numbered by its
+     slot, an `fx:` stream carries the effect's name behind a prefix. */
+  function showTitle(spec, id) {
+    if (!spec) return "";
+    const name = String(spec.name || "");
+    if (spec.kind === "black") return "off";
+    if (spec.kind === "catalog") {
+      const item = state.catalog.get(name);
+      return item ? item.name : name;
+    }
+    if (spec.kind === "gif") {
+      const cid = catalogIdFor(name);
+      return cid ? state.catalog.get(cid).name : name;
+    }
+    if (spec.kind === "stream" && isFxStream(name)) return name.slice(3);
+    return name;
+  }
+
+  /* The same plain words the caption uses, so a step reads like the panel's
+     own sentence rather than like the contract. */
+  function showWords(spec) {
+    const kind = spec && spec.kind;
+    if (kind === "fx") return "on-board effect";
+    if (kind === "catalog") return "from the library";
+    if (kind === "gif") return "in the board's flash";
+    if (kind === "black") return "a black screen";
+    if (kind === "pattern") return "baked on the server";
+    if (kind === "live") return "live script";
+    if (kind === "stream") {
+      return isFxStream(spec.name) ? "effect, rendered on the server"
+        : "live from the server";
+    }
+    return String(kind || "");
+  }
+
+  /* A baked show — a pattern or a library GIF — is downloaded by the board
+     and written to its own flash, 100-700 KB at a time. Coming back to the
+     same bake later is free, because it is already there; a second one in
+     the same scene means both are fetched and rewritten on every lap,
+     forever. That is why the server holds a bake for minutes where
+     everything else only has to be long enough to be a show, and why it
+     takes so few of them per scene. */
+  function isBake(spec) {
+    return (state.sceneLimits.bake_kinds || []).indexOf(spec && spec.kind) !== -1;
+  }
+
+  function bakeCount(steps) {
+    return (steps || []).filter(isBake).length;
+  }
+
+  /* How many baked shows a scene may hold, as the server advertises it. A
+     server that does not say is left to answer for itself: refusing a scene
+     on a rule this page invented would be worse than one round trip. */
+  function bakeQuota() {
+    const n = Number(state.sceneLimits.max_bake_steps);
+    return isFinite(n) && n >= 0 ? n : Infinity;
+  }
+
+  function bakeRule() {
+    const n = bakeQuota();
+    return "a scene takes " + n + " baked show" + (n === 1 ? "" : "s")
+      + " \u2014 a pattern or a library GIF is written to the board's flash,"
+      + " and coming back to the same one is free, but a second one means"
+      + " both are rewritten every lap";
+  }
+
+  /* The shortest dwell the server will take for a step of this kind. */
+  function stepMin(spec) {
+    const lim = state.sceneLimits;
+    const n = Number(isBake(spec) ? lim.bake_min_seconds : lim.step_min_seconds);
+    return isFinite(n) && n > 0 ? n : SCENE_LIMITS.step_min_seconds;
+  }
+
+  /* The tuning a step carries, when it carries one: enough to tell two
+     steps of the same thing apart. */
+  function knobWords(spec) {
+    const knobs = (spec && spec.knobs) || {};
+    const keys = Object.keys(knobs);
+    if (!keys.length) return "";
+    return keys.slice(0, 3).map((k) => k + "=" + knobs[k]).join(" ")
+      + (keys.length > 3 ? " \u2026" : "");
+  }
+
+  /* One line for the scheduler's status: which scene, where in it, what is
+     on now, and how long until the next thing. The position is printed
+     exactly as the server reports it — it counts its steps from one and
+     does that arithmetic there, precisely so two places cannot disagree
+     about which step is step one. The name of what is on comes from
+     `current` and never from the saved step at that position: under shuffle
+     the position is the place in this pass, not a place in the list. */
+  function sceneText(sc, id) {
+    const bits = [sc.name ? "scene " + sc.name : "a scene"];
+    if (Number(sc.of) > 0 && Number(sc.step) > 0) {
+      bits.push("step " + sc.step + " of " + sc.of);
+    }
+    if (sc.current && sc.current.name) bits.push(showTitle(sc.current, id));
+    if (sc.playing === false) {
+      bits.push("paused");
+    } else if (sc.next_at) {
+      const left = (Date.parse(sc.next_at) - Date.now()) / 1000;
+      /* A next_at in the past is the step the server has not swapped yet;
+         counting below zero would be this page inventing a fact. */
+      if (isFinite(left)) bits.push("next in " + clock(left));
+    }
+    if (sc.last_error) bits.push(String(sc.last_error));
+    return bits.join(" \u00b7 ");
+  }
+
+  /* The verbs of a running scene, in one strip. They are built once per
+     place they appear and only repainted afterwards, so the poll and the
+     countdown never take a button out from under a thumb. */
+  function buildSceneBar(id) {
+    const bar = el("div", "scenebar");
+    bar.hidden = true;
+    const ref = { panel: id, bar: bar };
+    const verb = (label, body, human) => {
+      const b = el("button", "link", label);
+      b.type = "button";
+      b.addEventListener("click", () => sceneCommand(id, body, human));
+      bar.appendChild(b);
+      return b;
+    };
+    /* Only one of pause and resume is ever the available move, so only one
+       of them is ever on screen. */
+    ref.pause = verb("pause", { pause: true }, "the scene is paused");
+    ref.resume = verb("resume", { resume: true }, "the scene is running again");
+    ref.next = verb("next", { next: true }, "skipped to the next show");
+    ref.stop = verb("stop", { stop: true }, "the scene stopped");
+    return ref;
+  }
+
+  function paintSceneBar(ref) {
+    if (!ref) return;
+    const sc = (state.status[ref.panel] || {}).scene;
+    /* No scene is the usual state of a panel, and a row of dead verbs would
+       be four things to read that mean nothing. */
+    ref.bar.hidden = !sc;
+    if (!sc) return;
+    const playing = sc.playing !== false;
+    ref.pause.hidden = !playing;
+    ref.resume.hidden = playing;
+  }
+
+  /* Both places that carry the scheduler's line — under every panel and at
+     the top of the Scenes tab — are painted from the same status: on each
+     poll for the facts, once a second for the countdown. A status with no
+     scene in it empties the line, which is how a slideshow cancelled by a
+     manual show stops being claimed here. */
+  function paintScenes() {
+    state.views.forEach((v, id) => {
+      const sc = (state.status[id] || {}).scene;
+      v.scene.textContent = sc ? sceneText(sc, id) : "";
+      v.scene.className = sc && sc.last_error ? "scene bad" : "scene";
+      paintSceneBar(v.sbar);
+    });
+    const now = state.sceneNow;
+    if (!now) return;
+    const sc = (state.status[now.panel] || {}).scene;
+    now.line.textContent = sc ? sceneText(sc, now.panel)
+      : "No scene is running on the " + panelLabel(now.panel) + ".";
+    now.line.className = sc && sc.last_error ? "note bad" : "note";
+    paintSceneBar(now.bar);
+  }
+
+  /* Every scene verb is the same POST on the panel: start one, pause it,
+     skip a show, stop it. The answer carries the runner's own status, so
+     the page paints the result instead of guessing until the next poll. */
+  async function sceneCommand(id, body, human) {
+    const r = await api("/p/" + encodeURIComponent(id) + "/scene", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }, LIST_TIMEOUT_MS);
+    if (!r) {
+      said(id, "no reply from the server; nothing changed", true);
+      return;
+    }
+    if (r.status === 404) {
+      state.scenesMissing = true;
+      said(id, "this server is older than scenes", true);
+      renderLibrary();
+      return;
+    }
+    if (!r.ok) {
+      said(id, r.body.error || ("HTTP " + r.status), true);
+      return;
+    }
+    if (state.status[id]) state.status[id].scene = r.body.scene || null;
+    said(id, human);
+    /* The show that just started changes the picture too, and that arrives
+       in the next status rather than in this answer. */
+    setTimeout(refreshStatus, 800);
+  }
+
+  /* Two taps, as everywhere else on this page. */
+  async function deleteScene(id, name) {
+    const armKey = "scene:" + name;
+    if (state.armed !== armKey || Date.now() - state.armedAt > ARM_MS) {
+      state.armed = armKey;
+      state.armedAt = Date.now();
+      renderLibrary();
+      said(id, "delete scene " + name + "? tap delete again", true);
+      return;
+    }
+    state.armed = "";
+    const r = await api("/scenes/" + encodeURIComponent(name),
+      { method: "DELETE" }, LIST_TIMEOUT_MS);
+    if (!r) said(id, "no reply from the server; " + name + " not deleted", true);
+    else if (!r.ok) said(id, r.body.error || ("HTTP " + r.status), true);
+    else said(id, "deleted scene " + name);
+    await loadScenes();
+    renderLibrary();
+  }
+
+  function renderScenes(pane, id) {
+    /* What the scheduler is doing comes first: this tab is read far more
+       often than it is edited. */
+    const run = el("div", "group");
+    run.appendChild(el("h2", null, "running now"));
+    const line = el("p", "note", "");
+    const bar = buildSceneBar(id);
+    run.append(line, bar.bar);
+    pane.appendChild(run);
+    state.sceneNow = { panel: id, line: line, bar: bar };
+    paintScenes();
+
+    const saved = el("div", "group");
+    saved.appendChild(el("h2", null, "saved scenes"));
+    if (state.scenesMissing) {
+      /* One muted line, not a broken tab: /scenes answered 404, which is
+         this server saying it predates the slideshow. The builder below
+         still works, and the save says the same thing when it fails. */
+      saved.appendChild(el("p", "note", "This server has no scenes \u2014 it is "
+        + "older than the slideshow, so saving one will not stick."));
+    } else if (state.scenesError) {
+      /* The list could not be read at all; saying "no scenes yet" here
+         would be the page inventing an empty library. */
+      saved.appendChild(el("p", "note",
+        "The scene list could not be read: " + state.scenesError));
+    } else {
+      const names = Object.keys(state.scenes).sort();
+      if (!names.length) {
+        saved.appendChild(el("p", "note", "No scenes yet \u2014 build one below."));
+      } else {
+        names.forEach((name) => saved.appendChild(sceneRow(id, name)));
+      }
+    }
+    pane.appendChild(saved);
+    renderDraft(pane, id);
+  }
+
+  function sceneRow(id, name) {
+    const scene = state.scenes[name] || {};
+    const steps = Array.isArray(scene.steps) ? scene.steps : [];
+    const row = el("div", "srow");
+    row.appendChild(el("div", "nm", name));
+    const bits = [steps.length + (steps.length === 1 ? " show" : " shows"),
+      clock(totalSeconds(steps))];
+    if (scene.loop) bits.push("loops");
+    if (scene.shuffle) bits.push("shuffled");
+    /* When it was last written, in the same words the library uses for
+       everything else that was edited. */
+    if (scene.saved_at) bits.push("saved " + ago(scene.saved_at));
+    row.appendChild(el("div", "meta", bits.join(" \u00b7 ")));
+    const verb = (label, fn) => {
+      const b = el("button", "link", label);
+      b.type = "button";
+      b.addEventListener("click", fn);
+      row.appendChild(b);
+    };
+    verb("play", () => sceneCommand(id, { scene: name }, name + " is playing"));
+    verb("edit", () => editScene(name));
+    verb(state.armed === "scene:" + name ? "delete again to confirm" : "delete",
+      () => deleteScene(id, name));
+    return row;
+  }
+
+  /* Editing works on a copy: nothing moves until it is saved, and the list
+     stays whatever the server last said it was. */
+  function editScene(name) {
+    const scene = state.scenes[name] || {};
+    state.draft = {
+      name: name,
+      steps: (scene.steps || []).map((st) => ({
+        kind: st.kind,
+        name: st.name,
+        knobs: st.knobs ? Object.assign({}, st.knobs) : null,
+        seconds: Number(st.seconds) || DEFAULT_STEP_S,
+      })),
+      /* An absent loop is the scheduler's own default of looping; an absent
+         shuffle is in order. */
+      loop: scene.loop !== false,
+      shuffle: !!scene.shuffle,
+      said: "", bad: false,
+    };
+    state.pick = false;
+    renderLibrary();
+  }
+
+  function renderDraft(pane, id) {
+    const d = state.draft;
+    const sec = el("div", "group");
+    if (!d) {
+      sec.appendChild(el("h2", null, "build a scene"));
+      const start = el("button", "link", "start a new scene");
+      start.type = "button";
+      start.addEventListener("click", () => {
+        state.draft = { name: "", steps: [], loop: true, shuffle: false,
+          said: "", bad: false };
+        /* A new scene needs a show before it needs anything else, so the
+           picker is already open. */
+        state.pick = true;
+        renderLibrary();
+      });
+      sec.appendChild(start);
+      pane.appendChild(sec);
+      return;
+    }
+    sec.appendChild(el("h2", null, d.name ? "editing " + d.name : "a new scene"));
+
+    const nameRow = el("div", "textrow");
+    const field = el("input");
+    field.type = "text";
+    field.maxLength = 48;
+    field.value = d.name;
+    field.placeholder = "name";
+    field.autocomplete = "off";
+    field.spellcheck = false;
+    field.setAttribute("aria-label", "scene name");
+    field.addEventListener("input", () => { d.name = field.value; });
+    field.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); saveScene(id); }
+    });
+    nameRow.appendChild(field);
+    sec.appendChild(nameRow);
+
+    const total = el("p", "note", "");
+    const paintTotal = () => {
+      total.textContent = d.steps.length
+        ? d.steps.length + (d.steps.length === 1 ? " show \u00b7 " : " shows \u00b7 ")
+          + clock(totalSeconds(d.steps)) + (d.loop ? ", then round again" : "")
+        : "No shows in this scene yet \u2014 add one below.";
+    };
+    d.steps.forEach((st, i) => sec.appendChild(stepRow(id, st, i, paintTotal)));
+    paintTotal();
+    sec.appendChild(total);
+
+    const toggles = el("div", "toggles");
+    const flag = (key, label, help) => {
+      const lab = el("label");
+      const box = el("input");
+      box.type = "checkbox";
+      box.checked = !!d[key];
+      box.addEventListener("change", () => { d[key] = box.checked; paintTotal(); });
+      lab.append(box, document.createTextNode(label));
+      lab.title = help;
+      toggles.appendChild(lab);
+    };
+    flag("loop", "loop", "start over once the last show is done");
+    flag("shuffle", "shuffle", "take the shows in a different order each time round");
+    sec.appendChild(toggles);
+
+    const foot = el("div", "under");
+    const save = el("button", "btn", "save");
+    save.type = "button";
+    save.addEventListener("click", () => saveScene(id));
+    const add = el("button", "link", state.pick ? "done adding" : "add a show");
+    add.type = "button";
+    add.addEventListener("click", () => { state.pick = !state.pick; renderLibrary(); });
+    const cancel = el("button", "link", "cancel");
+    cancel.type = "button";
+    cancel.addEventListener("click", () => {
+      state.draft = null;
+      state.pick = false;
+      renderLibrary();
+    });
+    foot.append(save, add, cancel);
+    sec.appendChild(foot);
+    /* The save's own answer, kept on the draft so a status poll repainting
+       the tab does not lose the server's sentence about a bad step. */
+    sec.appendChild(el("p", d.bad ? "note bad" : "note", d.said || ""));
+    pane.appendChild(sec);
+
+    if (state.pick) renderPicker(pane, id);
+  }
+
+  function stepRow(id, st, i, paintTotal) {
+    const d = state.draft;
+    const row = el("div", "srow");
+    row.appendChild(el("div", "at", String(i + 1)));
+    row.appendChild(el("div", "nm", showTitle(st, id)));
+    row.appendChild(el("div", "meta",
+      [showWords(st), knobWords(st)].filter(Boolean).join(" \u00b7 ")));
+    const secs = el("input", "secs");
+    secs.type = "number";
+    secs.min = String(stepMin(st));
+    secs.max = String(MAX_STEP_S);
+    secs.step = "1";
+    secs.value = String(st.seconds);
+    secs.setAttribute("aria-label", "seconds of " + showTitle(st, id));
+    secs.title = "at least " + clock(stepMin(st));
+    /* Typed into, never re-rendered under the caret: only the running total
+       follows a keystroke. */
+    secs.addEventListener("input", () => {
+      const n = Number(secs.value);
+      if (isFinite(n) && n > 0) { st.seconds = n; paintTotal(); }
+    });
+    row.append(secs, el("span", "meta", "s"));
+    /* Buttons and not drag: this is driven with a thumb from a couch, where
+       two taps beat a long press that fights the page's own scrolling. */
+    const move = (label, to) => {
+      const b = el("button", "link", label);
+      b.type = "button";
+      b.disabled = to < 0 || to >= d.steps.length;
+      b.addEventListener("click", () => {
+        const moved = d.steps.splice(i, 1)[0];
+        d.steps.splice(to, 0, moved);
+        renderLibrary();
+      });
+      row.appendChild(b);
+    };
+    move("up", i - 1);
+    move("down", i + 1);
+    const kill = el("button", "link", "remove");
+    kill.type = "button";
+    kill.addEventListener("click", () => { d.steps.splice(i, 1); renderLibrary(); });
+    row.appendChild(kill);
+    return row;
+  }
+
+  /* The picker is what this panel can actually show — GET /p/<panel>/shows,
+     the same list the tabs above are built from — grouped the way those
+     tabs group it. Nothing can enter a scene that the panel could not be
+     asked to show directly. */
+  function renderPicker(pane, id) {
+    const shows = showsOf(id);
+    const ar = panelAr(id);
+    /* `text` wants words and a scene step has nowhere to type them; `stop`
+       is a command rather than a show, and the server's own loop is not one
+       of the kinds a scene takes. */
+    const groups = [
+      ["effects", shows.filter((s) => s.kind === "fx")],
+      ["GIFs", shows.filter((s) => s.kind === "catalog")],
+      ["on the board", shows.filter((s) => s.kind === "gif" || s.kind === "black")],
+      ["patterns", shows.filter((s) => s.kind === "pattern" && s.name !== "text")],
+      ["live", shows.filter((s) => s.kind === "live"
+        || (s.kind === "stream" && s.name !== "stop" && s.name !== "text"))],
+    ];
+    groups.forEach(([title, entries]) => {
+      if (!entries.length) return;
+      const sec = el("div", "group");
+      sec.appendChild(el("h2", null, title));
+      const g = grid(sec);
+      entries.forEach((s) => {
+        const square = s.kind === "fx"
+          || (s.kind === "stream" && isFxStream(s.name));
+        g.appendChild(tile({
+          src: presetThumb(s, id),
+          note: s.kind === "black" ? "black" : "no preview",
+          ar: square ? "1" : ar,
+          title: showTitle(s, id),
+          meta: s.doc || PATTERN_WORDS[s.name] || showWords(s),
+          /* "showing" is about the panel, and this list is about what the
+             scene will do later. */
+          current: false,
+          onShow: () => addStep(id, s),
+        }));
+      });
+      pane.appendChild(sec);
+    });
+    if (shows.some((s) => s.name === "text")) {
+      pane.appendChild(el("p", "note", "The text pattern is not offered here: "
+        + "a scene step has nowhere to type the words."));
+    }
+  }
+
+  function addStep(id, spec) {
+    const d = state.draft;
+    if (!d) return;
+    const cap = Number(state.sceneLimits.max_steps) || SCENE_LIMITS.max_steps;
+    if (d.steps.length >= cap) {
+      draftSaid(d, "a scene holds at most " + cap + " shows", true);
+      return;
+    }
+    /* The server advertises how many baked shows a scene may hold, and the
+       number it refuses on is the same one, so this never disagrees with
+       it. A server that does not say leaves the question to its own 400. */
+    if (isBake(spec) && bakeCount(d.steps) >= bakeQuota()) {
+      draftSaid(d, bakeRule(), true);
+      return;
+    }
+    /* The defaults of the thing itself, not a copy of whatever it is tuned
+       to right now: a scene that silently froze today's knobs would drift
+       from the show it names. A kind that bakes starts at the shortest
+       dwell the server will hold it for, which is minutes. */
+    d.steps.push({ kind: spec.kind, name: spec.name, knobs: null,
+      seconds: Math.max(DEFAULT_STEP_S, stepMin(spec)) });
+    d.said = showTitle(spec, id) + " added as step " + d.steps.length;
+    d.bad = false;
+    renderLibrary();
+  }
+
+  async function saveScene(id) {
+    const d = state.draft;
+    if (!d) return;
+    const name = String(d.name || "").trim();
+    if (!SCENE_NAME_RE.test(name)) {
+      draftSaid(d, "1-48 characters: letters, digits, space, . _ -", true);
+      return;
+    }
+    if (!d.steps.length) {
+      draftSaid(d, "a scene with no shows has nothing to run", true);
+      return;
+    }
+    /* The server's own rule, applied here so a dwell it would refuse never
+       costs a round trip — and named the way its 400 names it, by the step
+       that is wrong. */
+    const bad = d.steps.findIndex((st) => {
+      const n = Number(st.seconds);
+      return !isFinite(n) || n < stepMin(st) || n > MAX_STEP_S;
+    });
+    if (bad !== -1) {
+      const st = d.steps[bad];
+      draftSaid(d, "step " + (bad + 1) + " (" + showWords(st) + ") is held for "
+        + "at least " + clock(stepMin(st)) + " and at most " + clock(MAX_STEP_S),
+        true);
+      return;
+    }
+    if (bakeCount(d.steps) > bakeQuota()) {
+      draftSaid(d, bakeRule(), true);
+      return;
+    }
+    d.name = name;
+    draftSaid(d, "saving " + name + " \u2026", false);
+    const body = {
+      steps: d.steps.map((st) => {
+        const step = { kind: st.kind, name: st.name, seconds: Number(st.seconds) };
+        /* Only a step that really carries a tuning sends one: an empty knobs
+           object would claim its defaults had been chosen. */
+        if (st.knobs && Object.keys(st.knobs).length) step.knobs = st.knobs;
+        return step;
+      }),
+      loop: !!d.loop,
+      shuffle: !!d.shuffle,
+    };
+    const r = await api("/scenes/" + encodeURIComponent(name), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }, LIST_TIMEOUT_MS);
+    if (state.draft !== d) return;   // abandoned mid-flight; nothing to paint
+    if (!r) {
+      draftSaid(d, "no reply from the server; " + name + " was not saved", true);
+      return;
+    }
+    if (r.status === 404) {
+      /* A PUT creates, so a 404 here is the route missing rather than the
+         scene: this server predates the slideshow. */
+      state.scenesMissing = true;
+      draftSaid(d, "this server has no /scenes \u2014 it is older than the "
+        + "slideshow, so this scene cannot be saved to it", true);
+      return;
+    }
+    if (!r.ok) {
+      /* A 400 names the step that will not run, and that sentence is the
+         only useful thing to show. */
+      draftSaid(d, r.body.error || ("HTTP " + r.status), true);
+      return;
+    }
+    state.draft = null;
+    state.pick = false;
+    said(id, "saved scene " + name);
+    await loadScenes();
+    renderLibrary();
+  }
+
+  function draftSaid(d, text, bad) {
+    d.said = text;
+    d.bad = !!bad;
     renderLibrary();
   }
 
@@ -2327,7 +3095,7 @@
     }
     state.tab = state.tabs[state.target] || state.tab;
     buildPanels();
-    await Promise.all([loadCatalog(), loadFx()]);
+    await Promise.all([loadCatalog(), loadFx(), loadScenes()]);
     await Promise.all(state.registry.map((p) => loadShows(p.id)));
     await refreshStatus();
     renderLibrary();
