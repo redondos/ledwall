@@ -1943,10 +1943,12 @@ class Scenes:
 
 
 def validate_scene(body, fx_catalog: dict, catalog: Catalog,
-                   scripts: "LiveLibrary", panel: Panel) -> dict:
+                   scripts: "LiveLibrary", panel: Panel, ctl_ok: bool = True) -> dict:
     """Shape-check a scene against one panel. Every step is validated as a show
     spec for that panel, so an effect the M4 cannot run is refused here rather
-    than skipped at 3am."""
+    than skipped at 3am. `ctl_ok` is False for a board that holds a stream but
+    reports no slots, which can take neither a control line nor a frame — on
+    that panel a scene can only be baked steps, and one of those per scene."""
     if not isinstance(body, dict) or not isinstance(body.get("steps"), list):
         raise ApiError(400, 'body wants {"steps": [{"kind","name","seconds"}, …], '
                             '"loop": true, "shuffle": false}')
@@ -1968,6 +1970,10 @@ def validate_scene(body, fx_catalog: dict, catalog: Catalog,
         if spec["kind"] in STREAMED_KINDS and panel.stream_host is None:
             raise ApiError(400, f"step {i + 1}: {panel.id} has no frame port, so it "
                                 f"cannot show {spec['kind']} {spec['name']!r}")
+        if spec["kind"] in CTL_KINDS and not ctl_ok:
+            raise ApiError(400, f"step {i + 1}: {panel.id} has no control channel, so "
+                                f"it cannot be told to show {spec['kind']} "
+                                f"{spec['name']!r} — it takes pattern and catalog only")
         floor = BAKE_MIN_SECONDS if spec["kind"] in BAKE_KINDS else STEP_MIN_SECONDS
         if not floor <= float(seconds) <= STEP_MAX_SECONDS:
             extra = (" — a bake writes 100-700 KB to the board's flash every time "
@@ -2310,6 +2316,10 @@ def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
 
 SHOW_KINDS = ("black", "server", "gif", "fx", "pattern", "catalog", "stream", "live")
 STREAMED_KINDS = ("stream", "live")  # kinds the Streamer serves (frames over :5001)
+# Kinds that are nothing but a line down the held /stream for the board to act
+# on. Only a board that reports X-Slots has that handler: the M4's firmware
+# knows PING/NEW/BYE and logs the rest as `srv: stream? …`.
+CTL_KINDS = ("black", "gif", "fx")
 
 
 def shows_for(store: Store, fx_catalog: dict, catalog: Catalog,
@@ -2557,6 +2567,16 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
             return bool(store.fetched and store.fetched["etag"] == snap.etag)
     else:
         reported = {(s["kind"], s["name"]) for s in store.slots or ()}
+        if kind in CTL_KINDS and store.slots is None and store.streams:
+            # A board that holds a /stream but has never sent X-Slots is the
+            # M4: its firmware's line handler knows PING, NEW and BYE and logs
+            # anything else as `srv: stream? …`. Queueing a CTL line it will
+            # drop looked like success (202, "no landing evidence") until the
+            # dwell ran out, which is worse than a refusal.
+            raise ApiError(400, f"{store.panel.id} reports no slots, so it has no "
+                                f"control channel: its firmware takes only NEW/BYE and "
+                                f"ignores `{kind}`. It can show pattern, catalog and "
+                                f"server — GET /p/{store.panel.id}/shows lists them")
         if kind in ("gif", "fx") and store.slots is not None and (kind, name) not in reported:
             raise ApiError(400, f"{store.panel.id} reports no {kind} named {name!r}; "
                                 f"GET /p/{store.panel.id}/shows lists what it has")
@@ -3382,7 +3402,8 @@ class Handler(BaseHTTPRequestHandler):
         elif "scene" in body or "steps" in body:
             name = str(body.get("scene") or "")
             raw = self.scenes.get(name) if name else body
-            scene = validate_scene(raw, self.fx, self.catalog, self.scripts, store.panel)
+            scene = validate_scene(raw, self.fx, self.catalog, self.scripts,
+                                   store.panel, ctl_ok=store.slots is not None)
             runner.start(name, scene)
         else:
             raise ApiError(400, 'nothing to do: send {"scene": NAME}, {"steps": [...]}, '

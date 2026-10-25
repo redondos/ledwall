@@ -1154,9 +1154,16 @@
     /* Live frames need a frame-port address the server can reach; the M4
        has none, so the tab is not there at all rather than failing on tap. */
     if (panelOf(id).stream) tabs.push(["live", "Live"]);
-    /* Scenes are the server's and every panel can run one, so this tab is
-       always offered; an older server says so inside it. */
-    tabs.push(["presets", "Presets"], ["scenes", "Scenes"]);
+    /* A scene needs at least two things this panel can hold for a while, and
+       a baked step is rationed to one per scene because every lap rewrites
+       100-700 KB of flash. A board with no control channel and no frame port
+       (the M4) can therefore only ever run a one-bake scene, which is not a
+       slideshow — so the tab is not offered at all. */
+    tabs.push(["presets", "Presets"]);
+    if (shows.some((s) => s.kind === "fx" || s.kind === "gif" || s.kind === "black"
+                          || s.kind === "live" || s.kind === "stream")) {
+      tabs.push(["scenes", "Scenes"]);
+    }
     return tabs;
   }
 
@@ -1193,6 +1200,15 @@
     /* The running-now block is rebuilt with the pane, so the countdown must
        not keep writing into the nodes that just went away. */
     state.sceneNow = null;
+    /* Four tabs instead of six is not a loading state. Say why once, at the
+       top, rather than leaving someone hunting for Effects on a board that
+       cannot run one. */
+    if (tabs.length < 5) {
+      pane.appendChild(el("p", "note",
+        panelOf(id).label + " plays baked GIFs from its own flash: it has no "
+        + "frame port for live frames and no control channel for effects, so it "
+        + "takes GIFs and patterns only."));
+    }
     if (state.tab === "effects") renderEffects(pane, id);
     else if (state.tab === "gifs") renderGifs(pane, id);
     else if (state.tab === "patterns") renderPatterns(pane, id);
@@ -1752,12 +1768,12 @@
     const names = Object.keys(presets).filter((n) => {
       const spec = presets[n] || {};
       /* A preset pinned to the other panel is a 400 here, so it is not
-         offered; nor is one naming an effect this board does not carry. */
+         offered; nor is one naming anything this panel cannot be asked for —
+         an effect it does not carry, or a live script it has no frame port
+         for. `server` is the only kind every panel always takes. */
       if (spec.panel && spec.panel !== id) return false;
-      if (spec.kind === "fx" || spec.kind === "gif") {
-        return showsOf(id).some((s) => s.kind === spec.kind && s.name === spec.name);
-      }
-      return true;
+      if (spec.kind === "server") return true;
+      return showsOf(id).some((s) => s.kind === spec.kind && s.name === spec.name);
     });
     if (!names.length) {
       pane.appendChild(el("p", "note",

@@ -2110,6 +2110,25 @@ kubectl -n visuals logs deploy/led-visualsgen --since=60s | grep probe=mac
   ```
   and Ctrl-D to soft-reload. The console then prints which slot it opened.
   (Index 1 means the first gif when no `/server.gif` is cached.)
+- **Turn a panel dark.** On the S3: `POST /p/s3/show {"kind": "black"}` — one
+  CTL line, one `nvm` byte, and only when the slot actually changes. **On the
+  M4 there is no network way**, because its line handler knows `PING`, `NEW`
+  and `BYE` and logs everything else as `srv: stream? …`; the server refuses a
+  control kind for a board that reports no slots (400, "no control channel")
+  rather than queueing a line into the void. Three options, cheapest first:
+  the **DOWN button** walks the carousel to slot 0, which is black and costs
+  one `nvm` byte; the REPL `nvm[2] = 0` recipe above does the same over USB;
+  or publish a black loop, which is the only remote one and costs a single
+  flash sector, not a bake:
+  ```sh
+  python3 -c 'from PIL import Image; import sys
+  im = Image.new("P", (64, 32), 0); im.putpalette([0,0,0]*256)
+  im.save(sys.stdout.buffer, "GIF", save_all=True, duration=1000, loop=0)' > black.gif
+  curl -X PUT --data-binary @black.gif -H 'Content-Type: image/gif' \
+       http://192.0.2.159:8080/p/m4/current.gif          # 141 bytes
+  ```
+  141 bytes against the 100-700 KB a pattern or catalog bake writes. It does
+  take over the served loop, so the next bake replaces it.
 - **Point a board at the cluster**: add `MATRIX_LED_SERVER =
   "http://192.0.2.159:8080"` to `/Volumes/CIRCUITPY/settings.toml` — the
   bare origin, identical on both boards, because each firmware appends its own

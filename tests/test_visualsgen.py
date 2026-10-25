@@ -141,7 +141,11 @@ class FakeBoard:
     def __init__(self, server, panel="s3", etag=None, slots=SLOTS, knobs=None):
         self.sock = socket.create_connection(("127.0.0.1", server.port), timeout=10)
         req = (f"GET /p/{panel}/stream HTTP/1.1\r\nHost: x\r\n"
-               f"X-Flash-Free: 2000000\r\nX-Slots: {slots}\r\n")
+               f"X-Flash-Free: 2000000\r\n")
+        # slots=None is the M4: it holds the stream and never reports slots,
+        # which is also how the server knows it has no control channel.
+        if slots is not None:
+            req += f"X-Slots: {slots}\r\n"
         if knobs is not None:  # the S3 sends it always, empty after a reboot
             req += f"X-Knobs: {knobs}\r\n"
         if etag:
@@ -1385,6 +1389,37 @@ def test_a_scene_refuses_what_would_wear_the_flash(server, frame_port):
     status, _, body = jcall(server, "POST", "/p/m4/scene", {"scene": "s3-only"})
     assert status == 400 and "no frame port" in body["error"]
     assert jcall(server, "DELETE", "/scenes/s3-only")[0] == 200
+
+
+def test_a_board_that_reports_no_slots_refuses_control_lines(server):
+    """The M4 holds a /stream but its firmware knows only PING/NEW/BYE, so a
+    CTL line is dropped on the floor. Queueing one used to answer 202 and look
+    like success until the dwell expired; it is a 400 now."""
+    # With a stale cache the server sends NEW and closes the stream at once,
+    # so the board has to arrive already holding the current etag to stay up.
+    etag = jcall(server, "GET", "/p/m4/status")[2]["etag"]
+    board = FakeBoard(server, panel="m4", slots=None, etag=etag)
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] >= 1)
+        for spec in ({"kind": "black"},
+                     {"kind": "fx", "name": "aurora"},
+                     {"kind": "gif", "name": "0-particles"}):
+            status, _, body = jcall(server, "POST", "/p/m4/show", {**spec, "wait": 0})
+            assert status == 400, (spec, body)
+            assert "no control channel" in body["error"]
+        # a scene made of those steps is refused where it would be started,
+        # not skipped step by step at 3am
+        jcall(server, "PUT", "/scenes/ctl-only",
+              {"steps": [{"kind": "fx", "name": "aurora", "seconds": 600},
+                         {"kind": "black", "name": "black", "seconds": 600}]})
+        status, _, body = jcall(server, "POST", "/p/m4/scene", {"scene": "ctl-only"})
+        assert status == 400 and "no control channel" in body["error"]
+        assert jcall(server, "DELETE", "/scenes/ctl-only")[0] == 200
+        # what it can take still works: a catalog piece is a download, not a line
+        assert jcall(server, "POST", "/p/m4/show",
+                     {"kind": "catalog", "name": "rain-window", "wait": 0})[0] in (200, 202)
+    finally:
+        board.close()
 
 
 def test_a_scene_outlives_the_process_that_started_it(server, frame_port):
