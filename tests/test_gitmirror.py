@@ -51,6 +51,7 @@ class FakeGitHub(ThreadingHTTPServer):
         self.refs: dict[str, str] = {}
         self.pulls: list[dict] = []
         self.log: list[tuple[str, str]] = []
+        self.headers: list[dict] = []   # one entry per request, for proxy-auth checks
         self.ref_updates: list[tuple[str, str, bool]] = []
         self.pr_forbidden = False
         self.blow_up = False
@@ -114,6 +115,7 @@ class Handler(BaseHTTPRequestHandler):
         """Log the request and return (path, query, body) once it is authorised
         and aimed at our repository."""
         self.server.log.append((self.command, self.path))
+        self.server.headers.append(dict(self.headers))
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             self._send(401, {"message": "Bad credentials"})
             return None
@@ -433,6 +435,24 @@ def test_a_bad_token_is_401(github):
         mirror.sync({"fx/aurora.py": b"a\n"}, "add aurora")
     assert exc.value.status == 401
     assert "Bad credentials" in exc.value.message
+
+
+def test_proxy_credentials_are_sent_even_with_an_empty_password(github, monkeypatch):
+    """urllib only builds `Proxy-Authorization` `if user and password`, and the
+    OneCLI gateway takes its agent token as the user with an empty password. A
+    client that stays quiet gets blind-tunnelled: no credential injection, and
+    the placeholder token reaches GitHub, which answers 401. So the header is
+    built here and attached to every request, which is enough — urllib lifts it
+    into the CONNECT's tunnel headers."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://aoc_token:@onecli.onecli.svc.cluster.local:10255")
+    mirror = GitMirror(REPO, TOKEN, branch=BRANCH, base=BASE, timeout=5.0, api_url=github.url)
+    mirror.sync({"fx/aurora.py": b"a\n"}, "add aurora")
+    sent = {h.get("Proxy-Authorization") for h in github.headers}
+    assert sent == {"Basic " + base64.b64encode(b"aoc_token:").decode()}
+
+    monkeypatch.delenv("HTTPS_PROXY")
+    plain = GitMirror(REPO, TOKEN, branch=BRANCH, base=BASE, timeout=5.0, api_url=github.url)
+    assert plain._proxy_auth is None
 
 
 def test_an_unreachable_api_has_no_status():

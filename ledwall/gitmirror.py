@@ -42,6 +42,7 @@ doing the reviewing. Paths are refused before any network call happens.
 import base64
 import hashlib
 import json
+import os
 import socket
 import urllib.error
 import urllib.parse
@@ -71,6 +72,30 @@ class GitMirrorError(Exception):
         self.status = status
         self.message = message
 
+def proxy_basic_auth() -> str | None:
+    """`Proxy-Authorization` for the proxy in the environment, or None.
+
+    urllib builds this itself — but only `if user and password`
+    (`urllib/request.py`, ProxyHandler.proxy_open), and the OneCLI gateway
+    takes its agent token as the *user* with an **empty password**
+    (`http://aoc_…:@onecli…:10255`). So urllib sends no credentials, the
+    gateway sees an anonymous CONNECT, blind-tunnels it rather than
+    intercepting, and the placeholder token travels to GitHub, which answers
+    `401 Bad credentials` — exactly the failure mode
+    `docs/services/onecli.md` describes for a client that does not send proxy
+    credentials up front. requests and httpx do send them, which is why hermes
+    never hit this. Adding the header to the request is enough: urllib moves
+    it into the CONNECT's tunnel headers.
+    """
+    url = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+    if not url:
+        return None
+    parsed = urllib.parse.urlsplit(url)
+    if not parsed.username:
+        return None
+    raw = f"{urllib.parse.unquote(parsed.username)}:{urllib.parse.unquote(parsed.password or '')}"
+    return "Basic " + base64.b64encode(raw.encode()).decode("ascii")
+
 
 class GitMirror:
     """One branch of one repository, used as an inbox for authored files.
@@ -97,6 +122,7 @@ class GitMirror:
         self.prefixes = tuple(prefixes)
         self._api = api_url.rstrip("/")
         self._auth = f"Bearer {token}"
+        self._proxy_auth = proxy_basic_auth()
 
     @property
     def owner(self) -> str:
@@ -284,6 +310,8 @@ class GitMirror:
         req.add_header("Accept", "application/vnd.github+json")
         req.add_header("X-GitHub-Api-Version", "2022-11-28")
         req.add_header("User-Agent", "ledwall-gitmirror")
+        if self._proxy_auth:
+            req.add_header("Proxy-Authorization", self._proxy_auth)
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
