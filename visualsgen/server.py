@@ -1872,6 +1872,12 @@ STEP_MIN_SECONDS = 5.0
 STEP_MAX_SECONDS = 86400.0
 SCENE_MAX_STEPS = 64
 SCENE_MAX_BAKES = 1
+# How long a step that would not land is left before moving on. Short enough
+# that a dead script does not hold the wall, long enough that a board which is
+# merely reconnecting does not make the runner machine-gun through every step:
+# the first real scene hit exactly that, skipping fx in 1 s because the panel
+# had not finished reattaching after a rollout.
+SCENE_ERROR_HOLD_S = 5.0
 
 
 class Scenes:
@@ -2026,6 +2032,7 @@ class SceneRunner:
                             "seconds": current["seconds"]} if current else None,
                 "next_at": st["next_at"],
                 "last_error": st["last_error"],
+                "last_error_at": st["last_error_at"],
             }
 
     def _persist(self):
@@ -2066,7 +2073,8 @@ class SceneRunner:
             self._state = {
                 "name": name, "scene": scene, "order": order,
                 "at": max(0, min(at, len(order) - 1)),
-                "playing": playing, "next_at": None, "last_error": None,
+                "playing": playing, "next_at": None,
+                "last_error": None, "last_error_at": None,
                 "shown": False,        # the current step has not been put up yet
                 "due": 0.0,            # monotonic deadline for leaving it
             }
@@ -2184,9 +2192,14 @@ class SceneRunner:
                 st = self._state
                 if st is None or (st["at"], st["order"][st["at"]]) != generation:
                     continue                        # cancelled or skipped meanwhile
-                st["last_error"] = error
+                # Kept until the scene is restarted, not cleared by the next
+                # step that works: an intermittent failure that erases itself
+                # on the following success is a failure nobody can see.
+                if error:
+                    st["last_error"] = error
+                    st["last_error_at"] = _now_iso()
                 # A step that could not be shown is not worth its dwell.
-                hold = dwell if not error else 1.0
+                hold = dwell if not error else SCENE_ERROR_HOLD_S
                 st["due"] = time.monotonic() + hold
                 st["next_at"] = _in_s(hold)
                 self._persist()

@@ -1337,7 +1337,18 @@ def test_a_scene_runs_in_order_and_can_be_steered(server, frame_port):
     assert jcall(server, "GET", "/p/s3/status")[2]["scene"] is None
     assert jcall(server, "POST", "/p/s3/scene", {"next": True})[0] == 409
 
+    # a step that cannot land is skipped, and the failure stays visible: the
+    # board is gone now, so every step fails from here
     board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+    jcall(server, "POST", "/p/s3/scene", {"scene": "evening"})
+    assert wait_for(lambda: (jcall(server, "GET", "/p/s3/status")[2]["scene"] or {})
+                    .get("last_error"))
+    sc = jcall(server, "GET", "/p/s3/status")[2]["scene"]
+    assert "no /stream" in sc["last_error"] and sc["last_error_at"]
+    assert sc["playing"] is True            # it limps on rather than halting
+    jcall(server, "POST", "/p/s3/scene", {"stop": True})
+
     assert jcall(server, "DELETE", "/scenes/evening")[0] == 200
     assert jcall(server, "GET", "/scenes")[2]["scenes"] == {}
 

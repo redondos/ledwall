@@ -1125,9 +1125,13 @@ Four behaviours, each a decision rather than a default:
   in televisions. Cancelling leaves whatever is on the panel exactly where it
   is: stopping a scene is not a command to the board.
 - **A step that will not land does not stop the show.** The error goes to
-  `scene.last_error`, the step gets one second instead of its dwell, and the
-  next one runs. A slideshow that halts on one dead script is worse than one
-  that limps.
+  `scene.last_error` (with `last_error_at`, and it is **not** cleared by the
+  next step that works — a failure that erases itself on the following success
+  is a failure nobody can see), the step gets `SCENE_ERROR_HOLD_S` (5 s)
+  instead of its dwell, and the next one runs. A slideshow that halts on one
+  dead script is worse than one that limps. The 5 s is not arbitrary: at 1 s
+  the first real scene machine-gunned through every step while the board was
+  merely reconnecting after a rollout.
 - **It survives a restart.** The scene and position persist to
   `$DATA_DIR/<panel>/scene.json`, so a pod rollout resumes the wall instead of
   dropping it to whatever is on flash (measured: step 2 before a restart, back
