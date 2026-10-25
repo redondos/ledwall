@@ -90,6 +90,13 @@ STREAM_SILENCE_S = 60.0  # liveness: the server pings every 25 s, so two
 HTTP_TIMEOUT_S = 3.0  # per-socket timeout. adafruit_requests retries once on
 #   top of this, so the worst case is ~2x: a failed poll was measured freezing
 #   the panel for 10.9 s at the old 5 s setting.
+BULK_TIMEOUT_S = 15.0  # per-socket timeout for a body, not a poll. The 3 s
+#   above buys a smooth panel when the server is unreachable; applied to a
+#   100 KB download it ends iter_content early on one stall, with no exception
+#   and a short file. Measured 2026-10-25: a 93784-byte slot stopped at 91064
+#   after 26 s, three attempts running, on a mesh the same board streams over.
+#   A bulk transfer has already frozen the panel for its duration — tolerating
+#   a long stall costs seconds there and saves the whole install.
 WIFI_TIMEOUT_S = 12.0
 MAX_GIF_BYTES = 700 * 1024  # device flash budget; the server caps at the same
 USB_SETTLE_S = 8.0  # how long the boot association below waits for USB
@@ -694,7 +701,7 @@ def slot_pull(name, release=None):
     bad = False
     try:
         resp = srv_session.get(url, headers={"Accept": "image/gif"},
-                               timeout=HTTP_TIMEOUT_S)
+                               timeout=BULK_TIMEOUT_S)
         if resp.status_code != 200:
             slot_fail("slot %s http %d" % (name, resp.status_code))
             resp.close()
@@ -780,7 +787,14 @@ def slot_drain(release=None):
     while slot_queue:
         verb, name = slot_queue.pop(0)
         if verb == "pull":
-            changed = slot_pull(name, release) or changed
+            ok = slot_pull(name, release)
+            if not ok and slot_error and "not installed" in slot_error:
+                # A short read is worth exactly one more go: the file is
+                # stored on the server, the carousel is already interrupted,
+                # and the alternative is a human noticing a 202 an hour later.
+                print("srv: slot %s short; one retry" % name)
+                ok = slot_pull(name, release)
+            changed = ok or changed
         else:
             changed = slot_drop(name, release) or changed
     return changed
@@ -915,7 +929,7 @@ def fw_check():
         if fw_etag:
             headers["If-None-Match"] = fw_etag
         resp = srv_session.get(SERVER_BASE.rstrip("/") + FW_ROOT + "/code.py",
-                               headers=headers, timeout=HTTP_TIMEOUT_S)
+                               headers=headers, timeout=BULK_TIMEOUT_S)
         if resp.status_code == 304:
             resp.close()
             fw_error = None  # current: whatever went wrong before is history
