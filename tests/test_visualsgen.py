@@ -6,6 +6,7 @@ GET /p/<panel>/stream with If-None-Match and X-Slots, then reading line
 events (PING / NEW <etag> / CTL <words> / BYE). These pin the protocol both
 sides depend on; the 0.4.0 smoke scripts lived in a shell history before.
 """
+import ast
 import importlib.util
 import io
 import json
@@ -1935,3 +1936,28 @@ def test_stripping_keeps_every_statement_it_cannot_prove_unnecessary():
     exec(compile(out, "<t>", "exec"), ns)
     assert ns["real"](1) == ("# not a comment", 1)
     assert ns["only_doc"]() is None
+
+
+def test_the_stripped_firmware_is_the_same_program():
+    """Serving a board different bytes than the repo holds is only defensible
+    if the difference cannot change behaviour. Every board firmware's syntax
+    tree must survive the strip intact, docstrings aside -- that is what rules
+    out tokenize.untokenize reflowing something load-bearing."""
+    def tree(src):
+        parsed = ast.parse(src)
+        for node in ast.walk(parsed):
+            body = getattr(node, "body", None)
+            if (isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                                  ast.AsyncFunctionDef))
+                    and body and len(body) > 1
+                    and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                node.body = body[1:]
+        return ast.dump(parsed)
+
+    firmwares = sorted((ROOT / "boards").glob("*/*.py"))
+    assert len(firmwares) >= 3, "boards/ should hold the panels' code.py and boot.py"
+    for path in firmwares:
+        source = path.read_text()
+        assert tree(source) == tree(strip_source(source)), path
