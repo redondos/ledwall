@@ -39,13 +39,44 @@ _ULAB_NAMES = {
 }
 
 
+# What `ulab.numpy` actually exposes on CircuitPython 10.3, from
+# docs.circuitpython.org/en/latest/shared-bindings/ulab/numpy/. The shim used
+# to forward *every* attribute to numpy, which meant an effect could use
+# something ulab has never had, pass every check here, and then raise
+# AttributeError on the board — `np.abs` is the trap (ulab has `carray.abs`
+# for complex arrays and nothing else), and a pushed effect that dies on the
+# board is dropped from the carousel where nobody sees why. The simulator
+# refuses those names instead.
+ULAB_API = frozenset("""
+    acos acosh arange arctan2 argmax argmin argsort around array asin asinh
+    atan atanh bool ceil clip concatenate cos cosh cross degrees diag diff dot
+    empty equal erf erfc exp expm1 eye flip float floor full gamma
+    get_printoptions int16 int8 interp isfinite isinf lgamma linspace log
+    log10 log2 logspace max maximum mean median meshgrid min minimum ndarray
+    ndinfo nonzero not_equal ones radians roll set_printoptions sin sinc sinh
+    sort sqrt std sum take tan tanh trace trapz uint16 uint8 vectorize where
+    zeros
+""".split())
+
+
+def _ulab_getattr(name: str):
+    if name.startswith("__"):
+        raise AttributeError(name)
+    if name not in ULAB_API:
+        raise AttributeError(
+            f"ulab.numpy has no {name!r} — this is the board's numpy subset, not "
+            f"numpy (fx/README.md). An effect using it would import here and "
+            f"raise on the panel.")
+    return getattr(numpy, name)
+
+
 def install() -> None:
     """Register `ulab` and `ulab.numpy` in sys.modules (idempotent)."""
     if "ulab" in sys.modules:
         return
     ul_np = types.ModuleType("ulab.numpy")
     ul_np.__dict__.update(_ULAB_NAMES)
-    ul_np.__getattr__ = lambda name: getattr(numpy, name)  # type: ignore[attr-defined]
+    ul_np.__getattr__ = _ulab_getattr  # type: ignore[attr-defined]
     ulab = types.ModuleType("ulab")
     ulab.numpy = ul_np  # type: ignore[attr-defined]
     sys.modules["ulab"] = ulab

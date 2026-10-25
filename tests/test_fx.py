@@ -75,6 +75,19 @@ def test_seeded_runs_are_reproducible():
         assert all(np.array_equal(p, q) for p, q in zip(x, y)), name
 
 
+def test_the_shim_refuses_what_ulab_does_not_have():
+    """The simulator exists to catch things before the panel does, so it must
+    not be more generous than ulab: `np.abs` is numpy's, not the board's, and
+    an effect using it imports fine here and raises on the board — where a
+    failed effect is quietly dropped from the carousel."""
+    fxsim.install()
+    from ulab import numpy as unp
+    assert callable(unp.sin) and unp.float is np.float32
+    for missing in ("abs", "hypot", "outer", "random", "newaxis", "pi"):
+        with pytest.raises(AttributeError, match="ulab.numpy has no"):
+            getattr(unp, missing)
+
+
 # ---- knobs (fx/README.md "Knobs") -------------------------------------------
 
 def _valid_frames(s, n=8):

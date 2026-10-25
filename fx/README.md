@@ -27,6 +27,14 @@ the simulator cannot see what ulab would do. The board is the only honest test
 of that, and it contains its own failure: `run_fx` drops an effect that raises
 and unloads the module, like an undecodable gif.
 
+The simulator is **exactly** ulab's surface, not numpy's (0.8.5): anything
+`ulab.numpy` does not have raises `AttributeError` here rather than quietly
+working. The trap that earned this is `np.abs` — ulab has no top-level `abs`
+(only `carray.abs`, for complex arrays), so an effect using it imports, passes
+every check, and then dies on the panel, where a failed effect is silently
+dropped from the carousel. Also absent and worth knowing: `hypot`, `outer`,
+`newaxis`, `pi`, `random`, and fancy indexing. `arctan2`, not `atan2`.
+
 ## The contract `code.py` drives
 
 ```python

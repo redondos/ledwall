@@ -1150,6 +1150,30 @@ what was tried, *inside the file*, where it cannot drift from the code or get
 lost. The existing effects already read this way (`aurora.py`'s notes end with
 why v1 came out black).
 
+**Pushing an effect onto the board** (0.8.4). A live script dies with its
+stream; an effect lives on the board's flash and keeps playing with this
+server deleted. `PUT /fx/<name>.py` closes the gap that left on-board effects
+undeliverable from outside the repo: it validates the module under the
+simulator — the fx contract plus the rules `tests/test_fx.py` pins (import,
+`SIZE` dividing 64, `palette`/`start`, `KNOBS` shape, frame shape and dtype,
+mean luminance 1..85, peak ≥ 64, ≥ 90 % of frames moving, a true-black palette
+entry, every knob rendering at both ends of its slider) — and then writes it to
+the board over CircuitPython's **web workflow**, reads it back byte for byte,
+and only then records it on the PVC. The board needs nothing: `build_slots()`
+re-scans `/fx` on every carousel lap, so the effect becomes a slot within
+seconds. `422` names the broken rule; `502` means the board refused (USB has
+the disk, most likely) and nothing was recorded.
+
+What the gate *cannot* check is the allocation budget, because numpy allocates
+a temporary for every operation and so the simulator cannot see what ulab would
+do. The board is the only honest test, and it contains its own failure:
+`run_fx` drops an effect that raises and unloads the module, like an
+undecodable gif. The board's password is per panel
+(`WEB_PASSWORD_<ID>`, the `led-board-web` Secret, created out of band and
+**never in git**); without it this one endpoint answers `503` and everything
+else is unaffected — an effect push is the only thing in this system that
+writes to hardware, so it fails closed.
+
 Limits to know: S3 only (the M4 has no frame port); the pod needs its
 Multus leg onto the boards' WiFi (homelab `values/microk8s.yaml`,
 `STREAM_HOST_S3`); the board takes ~8 fps on today's WiFi path (§0b in

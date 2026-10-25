@@ -362,7 +362,7 @@ class State:
 
     def frame(self):
         self.t = (self.t + 1) % (2 * self.size)
-        near = np.abs(self.d - self.t) < WIDTH
+        near = (self.d - self.t) ** 2 < WIDTH * WIDTH
         return np.array(near * 200, dtype=np.uint8)
 
 def start(size):
@@ -428,8 +428,7 @@ def test_an_effect_that_breaks_a_rule_never_reaches_the_board(server):
 
     # a slider whose bottom end divides by zero: the board range-checks the
     # uint8 conversion, so this has to fail here, not on the panel
-    bad_knob = GOOD_FX.replace(b"np.abs(self.d - self.t) < WIDTH",
-                               b"np.abs(self.d - self.t) < 12 / (WIDTH - 2)")
+    bad_knob = GOOD_FX.replace(b"< WIDTH * WIDTH", b"< 12 / (WIDTH - 2)")
     status, _, body = call(server, "PUT", "/fx/badknob.py", bad_knob,
                            {"Content-Type": "text/x-python"})
     assert status == 422 and b"WIDTH=2" in body and b"slider" in body
