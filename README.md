@@ -2139,24 +2139,27 @@ kubectl -n visuals logs deploy/led-visualsgen --since=60s | grep probe=mac
   reach a healthy state three boots running is rolled back by `boot.py`.
   **Rebuilding the image is therefore how the M4 gets new firmware**; the
   cable is the recovery path, not the delivery path.
-- **Heap fragmentation, not just heap size** (0.16.2–0.16.4): stripping is
+- **Heap fragmentation, not just heap size** (0.16.1–0.16.5): stripping is
   not enough on its own. With 11 slots on the flash, the board had 92,672 B
-  free after WiFi and the first `/stream` connect, but no 24,024 B in one
-  piece, so the first `gifio.OnDiskGif` after every boot failed and the panel
-  parked on black. `code.py` now takes a 32 KB `bytearray` (`_decoder_hold`)
-  right after `import gc`, before anything else allocates, and `open_gif`
-  releases it just before the first open. That covers both of an open's
-  allocations, the 24,024 B decoder and the 4,096 B bitmap; the first try at
-  24 KB fed only the decoder (0.16.2). Later opens can still find the heap
-  in pieces: a switch was measured failing the decoder's 4,096 B bitmap with
-  67,744 B free. So an out-of-heap open after the first one saves the choice
-  to `nvm` and `supervisor.reload()`s: a fresh heap, with the block reserved
-  again, comes back up on that choice, about 2 s dark. Only a failed *first*
-  open parks on black, because a reload would land there again. The board
-  reports its last failed open on every `/stream` connect as
+  free after WiFi and the first `/stream` connect, but no 24,024 B decoder
+  block in one piece, so the first `gifio.OnDiskGif` after every boot failed
+  and the panel parked on black. **The first gif now opens before the
+  network comes up**, on the heap as it stands after import, and the ~11 s
+  WiFi association runs on the first service tick with frame one held on the
+  panel. Reserving the block at import instead failed both ways: 24 KB fed
+  only the decoder and left its 4,096 B bitmap to luck (0.16.2–0.16.3), and
+  32 KB was more than the heap had in one piece straight after compiling
+  `code.py`, so 0.16.4 died at import and left the board at the REPL. Later
+  opens can still find the heap in pieces (a switch failed the 4,096 B bitmap
+  with 67,744 B free), so an out-of-heap open after the first one saves the
+  choice to `nvm` and `supervisor.reload()`s back onto it. Only a failed
+  *first* open parks on black, because a reload would land there again. The
+  board reports its last failed open on every `/stream` connect as
   `X-Gif-Error: <file> <exception> free <bytes>` (0.16.1), and the server
   shows it as `status.gif_error`. A black panel with that set means out of
-  heap, not "turned off". See
+  heap, not "turned off". **Never add a module-level allocation to this file
+  without a `try`: there is no recovery from a `MemoryError` at import except
+  three power cycles.** See
   `docs/operations/incident-2026-10-26-m4-black-heap-fragmentation.md`.
 - **Serve firmware for a self-update**: `GET /firmware/<panel>/code.py` returns
   the `boards/` copy baked into the image, stripped as above, with an `ETag`,

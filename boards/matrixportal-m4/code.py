@@ -31,15 +31,6 @@
 # scans with bytes.find() at C speed and costs at most one frame.
 
 import gc
-# Room for the gif decoder, taken before anything else can fragment the heap
-# and handed back by the first open_gif. Measured 2026-10-26 with 11 slots:
-# after WiFi and the first /stream connect the board had 92672 B free and no
-# 24024 B in one piece, so the very first open failed and the panel parked on
-# black from boot - X-Gif-Error said so on the next reconnect. An open makes
-# two allocations, the 24024 B decoder and then the 4096 B bitmap; a 24 KB
-# hold fed the first and left the second to luck (failed with 67744 B free),
-# so the hold covers both. Later opens reload when the heap is in pieces.
-_decoder_hold = bytearray(32 * 1024)
 import os
 import storage
 import supervisor
@@ -1453,7 +1444,7 @@ fps_late = 0.0  # worst overrun of a frame's scheduled gap this window
 fps_prev_t = 0.0  # when the previous frame was blitted (0 = none yet)
 fps_prev_delay = 0.0  # the gap that frame asked for
 gif_oom = False  # last open_gif failed for want of heap, not a bad file
-gif_opened = False  # a gif has opened since boot: _decoder_hold is spent
+gif_opened = False  # a gif has opened since boot, on the boot-fresh heap
 
 def open_gif(path):
     """Start decoding `path` onto the panel. Returns the gif, or None.
@@ -1464,7 +1455,7 @@ def open_gif(path):
     frame 0.
     """
     global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, gif_oom, gif_error
-    global _decoder_hold, gif_opened
+    global gif_opened
     fps_t = time.monotonic()
     fps_shown = 0
     fps_worst = fps_late = 0.0
@@ -1473,7 +1464,6 @@ def open_gif(path):
     # "allocating 24024 bytes"). Collect first: by the time a slot changes
     # the heap is sawtoothed down to single-digit KB by the stats line, and
     # this is the largest allocation the firmware ever asks for.
-    _decoder_hold = None  # the hole reserved at import (top of file)
     gc.collect()
     gif_oom = False
     try:
@@ -1709,23 +1699,23 @@ def gif_mode():
             continue
         if step is None:  # only a failed open lands here
             if gif_oom and gif_opened:
-                # The reserved block went to the first gif of this boot and
-                # the heap is in pieces now: measured 2026-10-26, a switch
-                # found 67744 B free and no 4096 B in one piece. A reload is
-                # a fresh heap with the block reserved again, so save the
-                # choice and come back up on it: ~2 s dark instead of black
-                # until someone reboots the board.
+                # The first gif of this boot opened on a fresh heap; this one
+                # finds it in pieces: measured 2026-10-26, a switch found
+                # 67744 B free and no 4096 B in one piece. A reload is a
+                # fresh heap again, and the first open comes before the
+                # network, so save the choice and come back up on it: a few
+                # seconds of reconnect instead of black until a reboot.
                 remember(selected)
                 print("gif: no room to decode %s; reloading onto it" % path)
                 stream_close("out of heap; reloading")
                 supervisor.reload()
             if gif_oom:
-                # Out of heap on the first open of a boot, with the block
-                # still reserved: a reload would land here again. Park dark
-                # and stop trying. The black slot needs no decoder and keeps
-                # buttons, CDC and the stream alive, so a bake or a ctl can
-                # still wake the panel — and whatever the server has cached
-                # stays cached.
+                # Out of heap on the first open of a boot, on the freshest
+                # heap this board ever has: a reload would land here again.
+                # Park dark and stop trying. The black slot needs no decoder
+                # and keeps buttons, CDC and the stream alive, so a bake or a
+                # ctl can still wake the panel — and whatever the server has
+                # cached stays cached.
                 print("gif: no room to decode %s; parking on black" % path)
                 selected = 0
                 continue
@@ -1748,29 +1738,26 @@ def gif_mode():
 
 print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES))
 
-# Bring the network up before any animation starts. Measured 2026-08-17 on
-# the panel: esp.connect_AP blocks ~11 s and a first HTTP exchange ~350 ms,
-# against single-digit ms for every stream probe after it. Spent here the
-# panel is still dark and it reads as boot; spent mid-animation it was a
-# ~15 s freeze — the "pause after loading". stream_service both associates
-# and opens the held stream; a stale cache gets its NEW in the connect burst,
-# so the fetch+install also lands before the first frame. The short drain
-# window catches a NEW that arrives a segment later; on USB the first call
-# prints "server off" and the loop never runs.
-# The comment above assumed usb_connected was readable here; it is not.
-# It stays False until the host configures the device, and stream_service
-# at ~1.5 s read that as "wall power" on every boot and remounted /,
-# write-protecting CIRCUITPY to an attached Mac for the session. Wait for
-# the flag (attached: flips in ~2 s, then one "server off" line) or the
-# settle window (wall power: spent dark, before association).
+# The first gif opens BEFORE the network comes up, while the heap is still in
+# one piece. Measured 2026-10-26 with 11 slots: after WiFi and the first
+# /stream connect the board had 92672 B free and no 24024 B decoder block in
+# one piece, so a first open after the network failed and the panel parked
+# on black from boot (X-Gif-Error said so). Reserving the block at import
+# instead did not hold: 24 KB fed only the decoder and left its 4096 B bitmap
+# to luck, and 32 KB was more than the heap had in one piece straight after
+# compiling this file — MemoryError at import, the REPL, a dark board. So the
+# decoder takes its blocks first, and the ~11 s esp.connect_AP happens on
+# the first service tick with frame one on the panel (the 2026-08-17 "pause
+# after loading", now a still picture instead of a dark panel). Later opens
+# that find the heap in pieces reload onto their slot (gif_mode).
+# usb_connected is not readable until the host has configured the device: it
+# stays False and stream_service at ~1.5 s read that as "wall power" on every
+# boot and remounted /, write-protecting CIRCUITPY to an attached Mac for the
+# session. Wait for the flag (attached: flips in ~2 s, then one "server off"
+# line) or the settle window (wall power: spent dark) before the first tick.
 while not supervisor.runtime.usb_connected \
         and time.monotonic() < USB_SETTLE_S:
     time.sleep(0.05)
-stream_service()
-_boot_drain = time.monotonic() + 0.6
-while srv_sock is not None and not srv_jump and time.monotonic() < _boot_drain:
-    time.sleep(0.05)
-    stream_service()
 
 while True:
     gif_mode()  # returns only when stream bytes arrive (never, with no CDC)
