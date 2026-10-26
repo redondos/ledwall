@@ -1803,7 +1803,7 @@ both` request bakes twice in sequence, ~0.2 s each.
 
 ### Who writes to it, and from where
 
-Three writers share one server, and they are not layered — each talks to the
+Four writers share one server, and they are not layered — each talks to the
 same API directly. Nothing proxies anything else, so a failure in one never
 takes the others down:
 
@@ -1812,6 +1812,7 @@ takes the others down:
 | **led-picker** | `hermes` ns, its own Deployment + ingress at `led.example.com` / `led.example.home` | `$VISUALS_API` (cluster DNS) | **`m4` only** — every GIF in its 16-entry catalog has a 64×32 logical screen, and `s3` answers those with `422` |
 | **hermes `led-display` skill** | inside the hermes agent | `$VISUALS_API` | either panel, `targets` resolved from the user's words |
 | **the built-in web UI** | served by this server at `/` | same origin, `visuals.example.com` / `visuals.example.home` | either panel, per-panel previews and uploads |
+| **Home Assistant `ledwall` package** | ns `home-assistant` (homelab `docs/services/home-assistant-ledwall.md`) | cluster DNS `led-visualsgen.visuals.svc.cluster.local:8080` | both panels as Apple Home TVs: power = `black` / last preset, inputs = presets each panel can play without a flash write; only `POST /p/<id>/show`, `GET /status`, `GET /presets` |
 
 And the boards read at `http://192.0.2.159:8080/p/<geometry>/…` — the pinned
 VIP, never a hostname. They cannot answer a Cloudflare Access SSO challenge,
