@@ -1661,6 +1661,7 @@ class Store:
         self.meta = data_dir / "current.json"
         self.scratch = data_dir / "bake.scratch.gif"
         self.device_file = data_dir / "device.json"
+        self.power_file = data_dir / "power.json"
         # Shared across panels: one CPU-heavy render at a time.
         self._bake_lock = bake_lock
         self._device_lock = threading.Lock()
@@ -1693,6 +1694,11 @@ class Store:
         self.firmware: dict | None = None
         # Why the board's last pull or drop did not take, in its own words.
         self.slot_error: dict | None = None
+        # What `power on` should put back: the show (or scene) that was on
+        # the panel when something turned it black. Written to power.json so
+        # a restart does not forget what "on" meant — off is the one state
+        # the panel itself cannot tell you anything about.
+        self.power_resume: dict | None = None
         # The replaceable carousel files this panel carries, as opposed to
         # `slots` above, which is what the board says it is actually holding.
         self.gifs = GifSlots(panel, data_dir)
@@ -1711,6 +1717,15 @@ class Store:
                     self.device = dev
                     log(f"[store:{self.panel.id}] adopted device report: {dev}")
             except ValueError:
+                pass
+        if self.power_file.exists():
+            try:
+                saved = json.loads(self.power_file.read_text())
+                if isinstance(saved.get("resume"), dict):
+                    self.power_resume = saved["resume"]
+                    log(f"[store:{self.panel.id}] adopted power resume: "
+                        f"{self.power_resume}")
+            except (ValueError, AttributeError):
                 pass
         if not self.gif.exists():
             log(f"[store:{self.panel.id}] {self.gif} absent; 404 until first bake")
@@ -1764,12 +1779,34 @@ class Store:
         out["current"] = self.current()
         out["now"] = self.now()
         out["stream"] = self.streamer.status()
+        out["power"] = self.power_status()
         # The slideshow, when one is running on this panel. Set by main() once
         # the runner exists, because the runner needs a way to show things and
         # that is assembled after the libraries are loaded.
         runner = getattr(self, "scene_runner", None)
         out["scene"] = runner.status() if runner else None
         return out
+
+    def power_status(self) -> dict:
+        """Is the panel on, and what does "on" mean for it right now.
+
+        `on` is null rather than false when nothing is known (never baked,
+        never reported): a panel the server cannot see is not a panel it can
+        claim is off. `resume` is the last thing we took away from it, and
+        survives a restart."""
+        now = self.now()
+        return {"on": None if now is None else now["kind"] != "black",
+                "resume": self.power_resume}
+
+    def save_power(self, resume: dict):
+        """Remember what to come back to. Written only once black landed, so
+        a refused off does not rewrite the memory of the last real one."""
+        self.power_resume = resume
+        try:
+            _write_atomic(self.power_file, json.dumps(
+                {"resume": resume, "at": _now_iso()}, indent=2).encode() + b"\n")
+        except OSError as exc:   # the panel is off either way; say so and go on
+            log(f"[power:{self.panel.id}] cannot persist {self.power_file}: {exc}")
 
     def firmware_status(self) -> dict:
         """What code.py the panel is running against what this image carries.
@@ -2695,6 +2732,24 @@ def examples_for(store: Store, shows: list[dict], scenes: dict, presets: dict,
                 "the dark slot — still listening, still remembers where it was")
              if first("black") else None])
 
+    section("Turn the panel off, and back on to what it was",
+            "Also free, and the difference from the black slot above is the "
+            "memory: off writes down what it replaced, on puts that back. "
+            "Every client shares that one answer to \u201con\u201d.",
+            [ex(f"turn the {label} off",
+                f"POST /p/{pid}/power", {"on": False},
+                "the dark slot, plus the show (or scene) it replaced, kept "
+                "across restarts") if first("black") else None,
+             ex(f"turn the {label} back on",
+                f"POST /p/{pid}/power", {"on": True},
+                "answers `already: true` and sends nothing when it is on; "
+                "falls back to the server's loop when nothing is remembered")
+             if first("black") else None,
+             ex(f"is the {label} on?", f"GET /p/{pid}/status", None,
+                "`power.on` is null when the server has never heard from it; "
+                "`power.resume` is what on would put back")
+             if first("black") else None])
+
     tune = knob_of(fx)
     section("Tune what is running",
             "Also free. Knob names and ranges come from the effect itself; "
@@ -3127,6 +3182,40 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
     return (200 if ok else 202), result
 
 
+def resume_target(store: Store) -> dict | None:
+    """What "on" should put back for this panel, read off what is on it now.
+
+    A running slideshow is the answer when there is one: restarting the scene
+    is what a person means by "back on", not freezing its current step. Then
+    the show itself, in the shape POST /show takes, so turning the panel back
+    on is the same request anyone else would have made. None when the panel
+    is already black or the server knows nothing — neither is worth
+    remembering, and neither may overwrite the memory of a real one.
+    """
+    now = store.now()
+    if now is None or now["kind"] == "black":
+        return None
+    runner = getattr(store, "scene_runner", None)
+    scene = runner.status() if runner else None
+    # An unsaved scene (POST /scene {"steps": …}) has no name to start again
+    # by, so it falls through to whichever of its steps is up.
+    if scene and scene.get("name"):
+        return {"scene": scene["name"]}
+    kind, name = now["kind"], now["name"]
+    # now() reports the board's slot or the served loop, never the bake that
+    # produced one: a pattern shows up as `server`. If that ever changes, a
+    # resume would hand validate_show_spec a spec with no knobs and silently
+    # rebake flash, so it is asserted rather than assumed.
+    assert kind not in BAKE_KINDS, f"now() reported a {kind}"
+    if kind == "fx":
+        return {"kind": kind, "name": name, "knobs": dict(now["values"])}
+    if kind in STREAMED_KINDS:
+        # The streamer's knobs are the coerced ones it was started with,
+        # fps and cap included, which is exactly what /show takes back.
+        return {"kind": kind, "name": name, "knobs": dict(now["knobs"])}
+    return {"kind": kind, "name": name, "knobs": {}}
+
+
 def etag_matches(header: str | None, etag: str) -> bool:
     """RFC 9110 If-None-Match: `*`, or any (weak-prefixed) tag in the list."""
     if not header:
@@ -3380,6 +3469,7 @@ class Handler(BaseHTTPRequestHandler):
                         "knob": self._post_knob,
                         "scene": self._post_scene,
                         "show": self._post_show,
+                        "power": self._post_power,
                         "gifs": self._post_gifs,
                         "reboot": self._post_reboot,
                         "firmware": self._post_firmware})
@@ -3824,6 +3914,15 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"panel": store.panel.id, "shows": shows_for(store, self.fx, self.catalog, self.scripts),
                          "presets": self.presets.list()})
 
+    def _show_wait(self, body: dict) -> float:
+        """The `wait` every show-shaped verb takes, on the same terms: a show,
+        a preset, and either half of power all wait for the same evidence."""
+        wait = body.get("wait", SHOW_WAIT_DEFAULT_S)
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)) \
+                or not 0 <= wait <= SHOW_WAIT_MAX_S:
+            raise ApiError(400, f"wait must be a number of seconds, 0..{SHOW_WAIT_MAX_S:g}")
+        return float(wait)
+
     def _post_show(self, store: Store):
         """One verb for "put this on the panel": {"kind","name","knobs","wait"}
         or {"preset": NAME, "wait"}. See run_show for what 200 vs 202 mean."""
@@ -3833,10 +3932,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "body is not JSON") from exc
         if not isinstance(body, dict):
             raise ApiError(400, 'body wants {"kind": ..., "name": ...} or {"preset": ...}')
-        wait = body.get("wait", SHOW_WAIT_DEFAULT_S)
-        if isinstance(wait, bool) or not isinstance(wait, (int, float)) \
-                or not 0 <= wait <= SHOW_WAIT_MAX_S:
-            raise ApiError(400, f"wait must be a number of seconds, 0..{SHOW_WAIT_MAX_S:g}")
+        wait = self._show_wait(body)
         if "preset" in body:
             spec = self.presets.get(str(body["preset"]))
             if spec.get("panel") not in (None, store.panel.id):
@@ -3845,14 +3941,115 @@ class Handler(BaseHTTPRequestHandler):
             spec = validate_show_spec(spec, self.fx, self.catalog, self.scripts)  # re-check
         else:
             spec = validate_show_spec(body, self.fx, self.catalog, self.scripts)
+        # HomeKit and this page's own "off" tile turn a panel off with a plain
+        # black show rather than with POST /power, so what black replaces is
+        # remembered here as well: both roads into the dark share one "on".
+        # Read before the cancel below, while the scene is still running.
+        target = resume_target(store) if spec["kind"] == "black" else None
         # A manual choice wins: a slideshow that takes the panel back forty
         # seconds later is the behaviour everyone hates in televisions.
         runner = self.bakery.runners.get(store.panel.id)
         if runner is not None:
             runner.cancel("a manual show")
-        status, result = run_show(store, spec, float(wait), self.catalog, self.scripts)
+        status, result = run_show(store, spec, wait, self.catalog, self.scripts)
+        if target is not None and status in (200, 202):
+            store.save_power(target)
         if "preset" in body:
             result["preset"] = body["preset"]
+        self._json(status, result)
+
+    def _post_power(self, store: Store):
+        """Off and back on: {"on": true|false, "wait": secs}.
+
+        Off is the black slot — the same request, the same evidence, the same
+        refusal when the board holds no stream — with one addition: the server
+        writes down what it took away. On puts that back, so every client
+        (this page, HomeKit, an agent) means the same thing by "on" and none
+        of them has to carry the memory itself. A panel that is already on
+        says so and sends nothing; a panel with nothing remembered comes back
+        to the server's loop rather than to a guess."""
+        try:
+            body = json.loads(self._read_body(MAX_JSON_BYTES))
+        except ValueError as exc:
+            raise ApiError(400, "body is not JSON") from exc
+        if not isinstance(body, dict) or not isinstance(body.get("on"), bool):
+            raise ApiError(400, 'body wants {"on": true} or {"on": false}')
+        wait = self._show_wait(body)
+        if body["on"]:
+            self._power_on(store, wait)
+        else:
+            self._power_off(store, wait)
+
+    def _power_off(self, store: Store, wait: float):
+        target = resume_target(store)
+        spec = validate_show_spec({"kind": "black"}, self.fx, self.catalog,
+                                  self.scripts)
+        runner = self.bakery.runners.get(store.panel.id)
+        if runner is not None:
+            runner.cancel("the panel was turned off")
+        status, result = run_show(store, spec, wait, self.catalog, self.scripts)
+        # Only a black that landed (or at least went out) replaces the memory:
+        # a refused off must leave the last real one alone, and a panel that
+        # was already black has nothing worth remembering.
+        if target is not None and status in (200, 202):
+            store.save_power(target)
+        result["power"] = store.power_status()
+        self._json(status, result)
+
+    def _power_on(self, store: Store, wait: float):
+        now = store.now()
+        if now is not None and now["kind"] != "black":
+            # Already on. Turning it "on" again would restart whatever is
+            # running, which is the opposite of what the word promises.
+            self._json(200, {"panel": store.panel.id, "landed": True,
+                             "already": True, "power": store.power_status()})
+            return
+        target = store.power_resume
+        fallback = None
+        if target is None:
+            fallback = "nothing was saved for this panel"
+        elif "scene" in target:
+            name = str(target["scene"])
+            try:
+                scene = validate_scene(self.scenes.get(name), self.fx,
+                                       self.catalog, self.scripts, store.panel,
+                                       ctl_ok=store.slots is not None)
+            except ApiError as exc:
+                if exc.status not in (400, 404):
+                    raise
+                fallback = f"scene {name!r} cannot run now: {exc.message}"
+            else:
+                self.bakery.runners[store.panel.id].start(name, scene)
+                self._json(200, {"panel": store.panel.id, "landed": True,
+                                 "resumed": {"scene": name}, "fallback": None,
+                                 "scene": self.bakery.runners[store.panel.id].status(),
+                                 "power": store.power_status()})
+                return
+        else:
+            try:
+                spec = validate_show_spec(target, self.fx, self.catalog, self.scripts)
+                status, result = run_show(store, spec, wait, self.catalog,
+                                          self.scripts)
+            except ApiError as exc:
+                # A 400 is the board or the library saying the saved thing is
+                # no longer there (an effect dropped from flash, a script
+                # deleted). That is a reason to come back to something, not a
+                # reason to stay dark. Anything else — no stream held, a
+                # script that threw — is the caller's to see.
+                if exc.status != 400:
+                    raise
+                fallback = f"{target['kind']} {target['name']!r} cannot run "\
+                           f"now: {exc.message}"
+            else:
+                result.update({"resumed": target, "fallback": None,
+                               "power": store.power_status()})
+                self._json(status, result)
+                return
+        spec = validate_show_spec({"kind": "server"}, self.fx, self.catalog,
+                                  self.scripts)
+        status, result = run_show(store, spec, wait, self.catalog, self.scripts)
+        result.update({"resumed": spec, "fallback": fallback,
+                       "power": store.power_status()})
         self._json(status, result)
 
     def _slot_view(self, store: Store) -> dict:

@@ -2128,3 +2128,166 @@ def test_the_preview_shows_an_installed_slot_the_catalog_never_heard_of(server):
         assert st == 404 and "no copy to show" in payload["error"]
     finally:
         board.close()
+
+
+# ---- power: off remembers what it replaced, on puts it back -----------------
+
+# The same five slots as SLOTS, with the mark moved: what the board reports as
+# current is the only thing the server can read "what is on" from.
+FX_SLOTS = "black:0:black server:1:server gif:2:rain *fx:7:aurora fx:8:gray_scott"
+GIF_SLOTS = "black:0:black server:1:server *gif:2:rain fx:7:aurora fx:8:gray_scott"
+
+
+def s3_board(server, slots=SLOTS, knobs=None):
+    board = FakeBoard(server, etag=current_etag(server), slots=slots, knobs=knobs)
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] >= 1)
+    return board
+
+
+def drop(board, server, panel="s3"):
+    board.close()
+    assert wait_for(lambda: jcall(server, "GET", f"/p/{panel}/status")[2]["streams"] == 0)
+
+
+def power(server, panel, on):
+    return jcall(server, "POST", f"/p/{panel}/power", {"on": on, "wait": 0})
+
+
+def power_of(server, panel="s3"):
+    return jcall(server, "GET", f"/p/{panel}/status")[2]["power"]
+
+
+def test_power_off_remembers_the_effect_and_on_puts_it_back_with_its_knobs(server):
+    """Off is the black slot plus a memory; on is that memory sent again as
+    the show anyone else would have asked for, knob values included."""
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+    # Off is a show like any other: with no board holding /stream there is
+    # nothing to relay it to, and nothing is remembered.
+    assert power(server, "s3", False)[0] == 409
+
+    board = s3_board(server, slots=FX_SLOTS, knobs="aurora.PEAK=205")
+    try:
+        status, _, body = power(server, "s3", False)
+        assert status == 202, body          # queued; this board never re-reports
+        assert body["kind"] == "black" and body["queued"] == ["black"]
+        assert ctl_line(board) == "CTL black"
+        assert body["power"]["resume"] == {"kind": "fx", "name": "aurora",
+                                           "knobs": {"PEAK": 205}}
+    finally:
+        drop(board, server)
+
+    # A board that reports black is the panel actually off.
+    board = s3_board(server, slots=SLOTS, knobs="aurora.PEAK=205")
+    try:
+        assert power_of(server) == {"on": False,
+                                    "resume": {"kind": "fx", "name": "aurora",
+                                               "knobs": {"PEAK": 205}}}
+        status, _, body = power(server, "s3", True)
+        assert status == 202, body
+        assert body["resumed"] == {"kind": "fx", "name": "aurora",
+                                   "knobs": {"PEAK": 205}}
+        assert body["fallback"] is None
+        assert body["queued"] == ["set aurora PEAK 205", "fx aurora"]
+        assert [ctl_line(board) for _ in range(2)] == ["CTL set aurora PEAK 205",
+                                                       "CTL fx aurora"]
+    finally:
+        drop(board, server)
+
+
+def test_power_on_a_panel_that_is_already_on_sends_nothing(server):
+    """"On" means the panel is on, not "restart whatever is running" — the
+    word promises the opposite of a flicker."""
+    board = s3_board(server, slots=FX_SLOTS)
+    try:
+        status, _, body = power(server, "s3", True)
+        assert status == 200 and body["already"] is True and body["landed"] is True
+        assert body["power"]["on"] is True
+        assert "queued" not in body
+        # Nothing was relayed: the next thing down the held stream is a
+        # keep-alive, not a control line.
+        assert board.line(timeout=3) == "PING"
+    finally:
+        drop(board, server)
+
+
+def test_power_on_with_nothing_remembered_falls_back_to_the_server_loop(server):
+    """A panel nobody ever turned off through this verb still has to come
+    back on: the server's own loop is the one thing it always has."""
+    store = server.bakery.stores["m4"]
+    # The fixture's server is module-scoped; this is the state of a panel
+    # whose power.json has never been written.
+    store.power_resume = None
+    store.power_file.unlink(missing_ok=True)
+    board = m4_board(server, "rain")
+    try:
+        assert power_of(server, "m4") == {"on": False, "resume": None}
+        status, _, body = power(server, "m4", True)
+        assert status == 202, body
+        assert body["resumed"]["kind"] == "server"
+        assert "nothing was saved" in body["fallback"]
+        assert ctl_line(board) == "CTL server"
+    finally:
+        drop(board, server, "m4")
+
+
+def test_a_plain_black_show_remembers_too(server):
+    """HomeKit and this page's own "off" tile send a black show, not a power
+    request. Both roads into the dark have to leave the same way back."""
+    board = s3_board(server, slots=GIF_SLOTS)
+    try:
+        status, _, body = jcall(server, "POST", "/p/s3/show",
+                                {"kind": "black", "wait": 0})
+        assert status == 202, body
+        assert ctl_line(board) == "CTL black"
+        assert power_of(server)["resume"] == {"kind": "gif", "name": "rain",
+                                              "knobs": {}}
+    finally:
+        drop(board, server)
+
+
+def test_power_off_during_a_scene_remembers_the_scene_and_on_restarts_it(server):
+    """A slideshow is what was on the panel, so it is what comes back — from
+    its first step, because that is what "on" means for a scene."""
+    assert jcall(server, "PUT", "/scenes/nightly",
+                 {"steps": [{"kind": "fx", "name": "aurora", "seconds": 600}]})[0] == 200
+    board = s3_board(server, slots=FX_SLOTS)
+    try:
+        assert jcall(server, "POST", "/p/s3/scene", {"scene": "nightly"})[0] == 200
+        status, _, body = power(server, "s3", False)
+        assert status == 202, body
+        assert body["power"]["resume"] == {"scene": "nightly"}
+        # Off stops the slideshow rather than leaving it to light the panel
+        # again forty seconds later.
+        assert jcall(server, "GET", "/p/s3/status")[2]["scene"] is None
+    finally:
+        drop(board, server)
+
+    board = s3_board(server, slots=SLOTS)
+    try:
+        status, _, body = power(server, "s3", True)
+        assert status == 200, body
+        assert body["resumed"] == {"scene": "nightly"} and body["fallback"] is None
+        assert body["scene"]["name"] == "nightly" and body["scene"]["step"] == 1
+        jcall(server, "POST", "/p/s3/scene", {"stop": True})
+    finally:
+        drop(board, server)
+    assert jcall(server, "DELETE", "/scenes/nightly")[0] == 200
+
+
+def test_what_on_means_outlives_the_process(server):
+    """Off is the one state the panel itself can tell you nothing about, so
+    the memory has to survive a rollout — it lives beside the panel's other
+    sidecars and is adopted on load."""
+    board = s3_board(server, slots=GIF_SLOTS)
+    try:
+        assert power(server, "s3", False)[0] == 202
+        assert ctl_line(board) == "CTL black"
+    finally:
+        drop(board, server)
+    store = server.bakery.stores["s3"]
+    assert store.power_resume == {"kind": "gif", "name": "rain", "knobs": {}}
+
+    fresh = server.mod.Store(store.panel, store.dir, threading.Lock())
+    fresh.load()
+    assert fresh.power_resume == store.power_resume
+    assert fresh.power_status()["resume"] == store.power_resume
