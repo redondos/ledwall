@@ -268,6 +268,9 @@ slot_error = None  # why the last pull or drop did not take, sent on connect.
 #   Same bargain as fw_error below: a slot install that fails prints to a
 #   console nobody is attached to, and from the server a refused pull and a
 #   lost one look identical. Cleared by the next one that works.
+gif_error = None  # why the last gif would not open, with the free heap then:
+#   an out-of-heap open parks the panel on black without touching nvm, which
+#   from the server is indistinguishable from someone turning it off.
 fw_error = None  # why the last self-update did not install, sent on connect.
 #   Reading this before it exists is a NameError, and stream_connect reads it
 #   on EVERY connect: missing here (0.11.3-0.12.0) it took the M4 off the
@@ -1091,6 +1094,8 @@ def stream_connect():
         if slot_error:
             # And why the last pull or drop did not take, on the same terms.
             req += "X-Slot-Error: %s\r\n" % slot_error
+        if gif_error:
+            req += "X-Gif-Error: %s\r\n" % gif_error
         if srv_etag and srv_gif_present():
             req += "If-None-Match: %s\r\n" % srv_etag
         sk.send(bytes(req + "\r\n", "utf-8"))
@@ -1239,13 +1244,15 @@ def stream_service(release=None):
         # reports the new set: that report is the server's only evidence the
         # install landed, and the carousel picks the file up on its own lap.
         if slot_queue and may_install:
-            # What the carousel is on right now, by name. The selection is
-            # persisted as an INDEX into build_slots(), which is sorted, so a
-            # file added or dropped ahead of the current one shifts it and the
-            # reload comes back on someone else's gif - or past the end, onto
-            # the server loop. Observed 2026-10-26 after dropping five files.
+            # What the owner chose, by name. The choice is persisted as an
+            # INDEX into build_slots(), which is sorted, so a file added or
+            # dropped ahead of it shifts it and the reload comes back on
+            # someone else's gif - or past the end, onto the server loop
+            # (2026-10-26, five drops). Read nvm, not `selected`: a panel
+            # parked on black for want of heap has selected = 0 in memory only.
             here = build_slots()
-            keep = here[selected] if 0 <= selected < len(here) else None
+            pos = nvm[NVM_SLOT] if nvm is not None else selected
+            keep = here[pos] if 0 <= pos < len(here) else None
             slot_dirty = slot_drain(release) or slot_dirty
             if slot_dirty and keep is not None:
                 after = build_slots()
@@ -1446,7 +1453,7 @@ def open_gif(path):
     position, so resuming is free and the animation never jumps back to
     frame 0.
     """
-    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, gif_oom
+    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, gif_oom, gif_error
     fps_t = time.monotonic()
     fps_shown = 0
     fps_worst = fps_late = 0.0
@@ -1469,7 +1476,13 @@ def open_gif(path):
         # room is waited out.
         gif_oom = isinstance(err, MemoryError)
         print("gif: cannot play %s (%s)" % (path, err))
+        try:  # a few bytes, but this is the heap that just said no
+            gif_error = ("%s %r free %d" % (path.rsplit("/", 1)[-1], err,
+                                            gc.mem_free()))[:96]
+        except MemoryError:
+            gif_error = "oom"
         return None
+    gif_error = None
     print("gif: playing %s (%dx%d, %d frames)"
           % (path, gif.width, gif.height, gif.frame_count))
     group = displayio.Group()

@@ -1698,6 +1698,10 @@ class Store:
         self.firmware: dict | None = None
         # Why the board's last pull or drop did not take, in its own words.
         self.slot_error: dict | None = None
+        # Why the board's last gif would not open (X-Gif-Error): the one
+        # failure that turns a panel black on its own, and that was only ever
+        # printed to a serial console nobody is attached to.
+        self.gif_error: dict | None = None
         # What `power on` should put back: the show (or scene) that was on
         # the panel when something turned it black. Written to power.json so
         # a restart does not forget what "on" meant — off is the one state
@@ -1779,6 +1783,7 @@ class Store:
         out["streams"] = self.streams
         out["knobs"] = self.knobs
         out["fetched"] = self.fetched
+        out["gif_error"] = self.gif_error
         out["firmware"] = self.firmware_status()
         out["current"] = self.current()
         out["now"] = self.now()
@@ -1942,6 +1947,17 @@ class Store:
         why = error.strip()[:120]
         with self.change:
             self.slot_error = {"error": why, "at": _now_iso()} if why else None
+
+    def note_gif_error(self, error: str):
+        """The board's X-Gif-Error: the file, the exception and its free heap
+        the last time a gif would not open, or empty once one opens.
+
+        A board out of heap parks on black without touching its saved
+        selection, so from here it looks like someone turned it off. This is
+        the difference, in the board's words."""
+        why = error.strip()[:120]
+        with self.change:
+            self.gif_error = {"error": why, "at": _now_iso()} if why else None
 
     def current(self) -> dict | None:
         """The slot the board says it is on, or None without a report."""
@@ -3583,6 +3599,7 @@ class Handler(BaseHTTPRequestHandler):
             # what it holds is also saying whether the last change to it took.
             # Absent header with a report present = nothing wrong.
             store.note_slot_error(self.headers.get("X-Slot-Error") or "")
+            store.note_gif_error(self.headers.get("X-Gif-Error") or "")
         client_etag = self.headers.get("If-None-Match")
         self.send_response(200)
         self.send_header("Content-Type", "text/x-led-stream")

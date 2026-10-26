@@ -143,7 +143,7 @@ class FakeBoard:
     """Holds /p/<panel>/stream like the S3 firmware and reads line events."""
 
     def __init__(self, server, panel="s3", etag=None, slots=SLOTS, knobs=None,
-                 firmware=None, fw_error=None, slot_error=None):
+                 firmware=None, fw_error=None, slot_error=None, gif_error=None):
         self.sock = socket.create_connection(("127.0.0.1", server.port), timeout=10)
         req = (f"GET /p/{panel}/stream HTTP/1.1\r\nHost: x\r\n"
                f"X-Flash-Free: 2000000\r\n")
@@ -157,6 +157,8 @@ class FakeBoard:
             req += f"X-Firmware-Error: {fw_error}\r\n"
         if slot_error is not None:  # why its last pull or drop did not take
             req += f"X-Slot-Error: {slot_error}\r\n"
+        if gif_error is not None:  # why its last gif would not open
+            req += f"X-Gif-Error: {gif_error}\r\n"
         if firmware is not None:  # the ETag of the code.py it self-installed
             req += f"X-Firmware: {firmware}\r\n"
         if etag:
@@ -2067,6 +2069,31 @@ def test_the_stripped_firmware_is_the_same_program():
     for path in firmwares:
         source = path.read_text()
         assert tree(source) == tree(strip_source(source)), path
+
+
+def test_a_board_parked_on_black_says_why(server):
+    """Out of heap, the M4 parks on black without touching its saved choice:
+    from the server that is a panel someone turned off. X-Gif-Error is the
+    board's own account, and the next connect without it clears it, so a
+    panel that recovered never keeps a stale reason. Found 2026-10-26, when
+    every self-update check left the wall dark and nothing said why."""
+    etag = call(server, "GET", "/p/m4/current.gif")[1].get("ETag")
+    why = "caustics.gif MemoryError() free 21344"
+    board = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots("rain"),
+                      gif_error=why)
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["gif_error"])
+        said = jcall(server, "GET", "/p/m4/status")[2]["gif_error"]
+        assert said["error"] == why and said["at"]
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+    board = FakeBoard(server, panel="m4", etag=etag, slots=m4_slots("rain"))
+    try:
+        assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["gif_error"] is None)
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
 
 
 def test_a_board_says_why_a_slot_install_did_not_take(server):
