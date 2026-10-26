@@ -1644,14 +1644,20 @@ def test_slots_are_refused_past_the_count_and_past_the_flash_budget(server):
         for name in fillers:
             slots.drop(name)
 
-    # Now the bytes. Tell the panel it has exactly 1000 spare bytes beyond
-    # what it is already holding, and watch the arithmetic come back.
+    # Now the bytes. The budget is the board's own report: free space, less
+    # the margin and the cap kept in reserve for a full-size served loop,
+    # plus the slots it says it is already holding. A manifest row the board
+    # has not pulled yet is not on that flash, so it is charged against the
+    # room — add it to the figure reported to get exactly 1000 bytes free.
     try:
         asset = call(server, "GET", "/catalog/rain-window.gif?panel=m4")[2]
-        served = len(call(server, "GET", "/p/m4/current.gif")[2])
-        used = jcall(server, "GET", "/p/m4/gifs")[2]["used_bytes"]
+        view = jcall(server, "GET", "/p/m4/gifs")[2]
+        used = view["used_bytes"]
+        pending = sum(s["bytes"] for s in view["slots"] if not s["on_board"])
         call(server, "GET", "/p/m4/gifs/rain.gif",
-             headers={"X-Flash-Free": str(srv.FLASH_MARGIN + served + used + 1000)})
+             headers={"X-Flash-Free": str(srv.FLASH_MARGIN
+                                          + srv.PANEL_INDEX["m4"].cap
+                                          + pending + 1000)})
         assert jcall(server, "GET", "/p/m4/gifs")[2]["free_bytes"] == 1000
         status, _, body = jcall(server, "POST", "/p/m4/gifs",
                                 {"name": "overflow", "catalog": "rain-window",
@@ -1692,6 +1698,104 @@ def test_deleting_a_slot_queues_drop_and_takes_the_file_with_it(server):
         assert "rain" not in slot_rows(server)
         assert jcall(server, "DELETE", "/p/m4/gifs/rain")[0] == 404
         assert jcall(server, "GET", "/p/m4/gifs/rain.gif")[0] == 404
+    finally:
+        out["second"].close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_the_slot_budget_follows_the_boards_flash_report(server):
+    """The budget is the board's free-space report, not the static cap: a
+    file the server never put there eats room it can never get back, and a
+    manifest row only counts as flash the server owns once the board says it
+    is holding it."""
+    srv = server.mod
+    jcall(server, "PUT", "/catalog/slot-dot.gif", _tiny_gif((64, 32)),
+          {"Content-Type": "image/gif"})
+    reserve = srv.FLASH_MARGIN + srv.PANEL_INDEX["m4"].cap
+    board = m4_board(server, "0-particles")  # a leftover from a USB copy
+    try:
+        status, _, body = jcall(server, "POST", "/p/m4/gifs",
+                                {"name": "budget-probe", "catalog": "slot-dot",
+                                 "wait": 0})
+        assert status == 202, body
+        probe = slot_rows(server)["budget-probe"]["bytes"]
+        board.close()
+        time.sleep(0.3)
+        # Now the board says it holds the probe as well as the stray file.
+        board = m4_board(server, "0-particles", "budget-probe")
+        view = jcall(server, "GET", "/p/m4/gifs")[2]
+        pending = sum(s["bytes"] for s in view["slots"] if not s["on_board"])
+
+        def report(free):
+            call(server, "GET", "/p/m4/gifs/budget-probe.gif",
+                 headers={"X-Flash-Free": str(free)})
+            return jcall(server, "GET", "/p/m4/gifs")[2]
+
+        view = report(reserve + pending + 300)
+        assert view["free_bytes"] == 300
+        # The stray file is named rather than hidden, and it is not part of
+        # the budget: dropping it from the report changes nothing.
+        assert view["unmanaged"] == [{"name": "0-particles", "index": 2,
+                                      "current": False}]
+        board.close()
+        time.sleep(0.3)
+        board = m4_board(server, "budget-probe")
+        assert report(reserve + pending + 300)["free_bytes"] == 300
+        assert jcall(server, "GET", "/p/m4/gifs")[2]["unmanaged"] == []
+        # A manifest row the board stops reporting is pending again, and its
+        # bytes come straight back out of the budget.
+        board.close()
+        time.sleep(0.3)
+        board = m4_board(server)
+        assert report(reserve + pending + 300)["free_bytes"] == 300 - probe
+        # 300 bytes of room against a 700 KB static cap: the piece the old
+        # budget would have taken is refused, with the board's own figure.
+        asset = call(server, "GET", "/catalog/rain-window.gif?panel=m4")[2]
+        assert 300 < len(asset) < srv.PANEL_INDEX["m4"].cap
+        status, _, body = jcall(server, "POST", "/p/m4/gifs",
+                                {"name": "too-big", "catalog": "rain-window",
+                                 "wait": 0})
+        assert status == 413, body
+        assert "reported free" in body["error"]
+        assert "too-big" not in slot_rows(server)
+    finally:
+        server.bakery.stores["m4"].gifs.drop("budget-probe")
+        server.bakery.stores["m4"].note_device(2000000)
+        board.close()
+        jcall(server, "DELETE", "/catalog/slot-dot")
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_a_file_the_server_never_put_there_can_still_be_dropped(server):
+    """The flash is the server's to account for, so the files on it that it
+    did not install are deletable too — the same relay, no manifest row to
+    forget, and `managed: false` so the caller can tell the two apart."""
+    before = slot_rows(server)
+    board = m4_board(server, "0-particles")
+    out = {}
+
+    def board_acts():
+        while True:
+            line = ctl_line(board)
+            if line.startswith("CTL drop"):
+                out["line"] = line
+                break
+        board.close()
+        time.sleep(0.3)
+        out["second"] = m4_board(server)
+
+    t = threading.Thread(target=board_acts)
+    t.start()
+    status, _, body = jcall(server, "DELETE", "/p/m4/gifs/0-particles?wait=10")
+    t.join()
+    try:
+        assert status == 200, body
+        assert out["line"] == "CTL drop 0-particles"
+        assert body["landed"] is True and body["managed"] is False
+        assert "bytes" not in body
+        assert slot_rows(server) == before
+        status, _, body = jcall(server, "DELETE", "/p/m4/gifs/never-existed")
+        assert status == 404, body
     finally:
         out["second"].close()
     assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)

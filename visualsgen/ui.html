@@ -1675,10 +1675,16 @@
     }
 
     const slots = data.slots || [];
+    /* Files the board holds that this server did not put there (an older USB
+       copy, say). Absent on an older server, which is why it is defaulted. */
+    const unmanaged = data.unmanaged || [];
     const max = Number(data.max_files) || 0;
     pane.appendChild(el("p", "note",
-      slots.length + (max ? " of " + max + " files" : (slots.length === 1
-        ? " file" : " files")) + " \u00b7 " + fmtKb(data.used_bytes)
+      slots.length + (max ? " of " + max + " server slots" : (slots.length === 1
+        ? " server slot" : " server slots"))
+      + (unmanaged.length ? " + " + unmanaged.length + " other file"
+        + (unmanaged.length === 1 ? "" : "s") : "")
+      + " \u00b7 " + fmtKb(data.used_bytes)
       + " used \u00b7 " + fmtKb(data.free_bytes)
       + " free \u00b7 slot 0 is black and is not a file"));
 
@@ -1727,6 +1733,36 @@
     } else {
       pane.appendChild(el("p", "note",
         "The server holds no slot file for this board yet."));
+    }
+
+    /* Everything else on that flash. The server has no manifest row for it,
+       so there is no stored ETag to key a preview by: the catalog is the
+       only place a picture can come from, and if the name does not resolve
+       the tile stays blank. Deleting one is the same two taps and the same
+       request — the server relays `drop` and leaves its manifest alone. */
+    if (unmanaged.length) {
+      const ar2 = panelAr(id);
+      const g2 = grid(pane);
+      unmanaged.forEach((u) => {
+        const cid = catalogIdFor(u.name);
+        const under = el("div", "under");
+        const kill = el("button", "link",
+          state.armed === "slot:" + u.name ? "delete again to confirm" : "delete");
+        kill.type = "button";
+        kill.disabled = !!state.slotBusy[id];
+        kill.addEventListener("click", () => deleteSlot(id, u.name));
+        under.appendChild(kill);
+        g2.appendChild(tile({
+          src: cid ? catalogUrl(cid, id) : "",
+          note: "flash",
+          ar: ar2,
+          title: u.name,
+          meta: "on the board, not put there by the server",
+          current: !!u.current,
+          under: under,
+          onShow: () => postShow(id, { kind: "gif", name: u.name }, u.name),
+        }));
+      });
     }
 
     pane.appendChild(buildSlotInstall(id, data));
