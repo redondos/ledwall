@@ -1,8 +1,11 @@
 #!/bin/sh
-# Copy the matching playlist onto either MatrixPortal's flash.
+# Copy the matching playlist onto the MatrixPortal S3's flash.
 #
-#   scripts/sync-gifs.sh            # the numbered playlist: M4 <- catalog/gifs/, S3 <- catalog/gifs-s3/
+#   scripts/sync-gifs.sh            # the numbered playlist: S3 <- catalog/gifs-s3/
 #   scripts/sync-gifs.sh catalog/gifs/fire.gif …  # sync an explicit set
+#
+# The M4 is refused: led-visualsgen owns that board's /gifs now and keeps a
+# manifest of what it put there, which a USB copy would silently invalidate.
 #
 # The device plays /gifs/*.gif in alphabetical order and switches with the
 # side buttons (UP = next, DOWN = previous). Copying files does not disturb
@@ -22,7 +25,13 @@ VOL=${CIRCUITPY:-/Volumes/CIRCUITPY}
 }
 BOOT_OUT=$(cat "$VOL/boot_out.txt")
 case "$BOOT_OUT" in
-    *"Board ID:matrixportal_m4"*) DEFAULT_GIFS='catalog/gifs/[0-9]-*.gif' ;;
+    *"Board ID:matrixportal_m4"*)
+        echo "error: the server owns the M4's /gifs; it keeps a manifest of" >&2
+        echo "       what is on that flash and a USB copy would invalidate it." >&2
+        echo "       Use the web UI's Slots tab, or POST /p/m4/gifs and" >&2
+        echo "       DELETE /p/m4/gifs/<name>." >&2
+        exit 1
+        ;;
     *"Board ID:adafruit_matrixportal_s3"*) DEFAULT_GIFS='catalog/gifs-s3/[0-9]-*.gif' ;;
     *)
         echo "error: $VOL is not a supported MatrixPortal; refusing to replace files" >&2

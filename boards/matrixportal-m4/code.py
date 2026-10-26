@@ -69,7 +69,8 @@ SERVER_BASE = os.getenv("MATRIX_LED_SERVER")
 # changes WIDTH/HEIGHT can then never leave the board fetching the other
 # display's loop. The server resolves "64x32" as an alias of its `m4` id.
 SERVER_ROOT = "/p/%dx%d" % (WIDTH, HEIGHT)
-SERVER_GIF = "/server.gif"  # deliberately outside /gifs: sync-gifs.sh owns that
+SERVER_GIF = "/server.gif"  # deliberately outside /gifs, which the server
+#   owns through pull/drop (sync-gifs.sh refuses this board)
 SERVER_TMP = "/server.gif.tmp"
 ETAG_PATH = "/server.etag"
 # Server push: the panel holds GET /stream open and the server writes one
@@ -1238,7 +1239,21 @@ def stream_service(release=None):
         # reports the new set: that report is the server's only evidence the
         # install landed, and the carousel picks the file up on its own lap.
         if slot_queue and may_install:
+            # What the carousel is on right now, by name. The selection is
+            # persisted as an INDEX into build_slots(), which is sorted, so a
+            # file added or dropped ahead of the current one shifts it and the
+            # reload comes back on someone else's gif - or past the end, onto
+            # the server loop. Observed 2026-10-26 after dropping five files.
+            here = build_slots()
+            keep = here[selected] if 0 <= selected < len(here) else None
             slot_dirty = slot_drain(release) or slot_dirty
+            if slot_dirty and keep is not None:
+                after = build_slots()
+                if keep in after:
+                    remember(after.index(keep))
+                # If `keep` was the file just dropped there is nothing to
+                # point at: leave the index as it is and let the carousel's
+                # own wrap deal with it, as it did before.
         if not slot_queue:
             stream_close("slots changed" if slot_dirty else "slot command")
             srv_next = time.monotonic()
