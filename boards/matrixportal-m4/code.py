@@ -31,6 +31,20 @@
 # scans with bytes.find() at C speed and costs at most one frame.
 
 import gc
+# Room for the first gif, taken before anything else can fragment the heap.
+# Measured 2026-10-26 (11 slots): every later point of a boot was already in
+# pieces - 92672 B free after WiFi and 101344 B free before it, with no
+# 24024 B decoder block either way - while a hold taken here fit at 24 and at
+# 32 KB. An open makes two allocations, the 24024 B decoder and its 4096 B
+# bitmap, so 28 KB covers both. Released by the first open_gif, or by the
+# first network tick if the board boots onto black. Guarded: a MemoryError at
+# module level ends the program at the REPL, and only power cycles reach
+# boot.py's rollback from there.
+try:
+    _decoder_hold = bytearray(28 * 1024)
+except MemoryError:
+    _decoder_hold = None
+heap_used = False  # a gif opened or the network came up: the hold is spent
 import os
 import storage
 import supervisor
@@ -1157,7 +1171,12 @@ def stream_service(release=None):
     `release` is forwarded to srv_fetch: see there for why it matters.
     """
     global srv_next, srv_fails, srv_got_new, srv_got_bye, srv_last_rx, fw_next
-    global slot_dirty, reset_mode
+    global slot_dirty, reset_mode, _decoder_hold, heap_used
+    if _decoder_hold is not None:
+        # Booted onto black: no gif took the reserved block, and the network
+        # must not come up short of it. From here a failed open reloads.
+        _decoder_hold = None
+        heap_used = True
     srv_next = time.monotonic() + STREAM_CHECK_S  # rescheduled again below on
     #   failure paths; this covers the early returns
     if srv_state < 0 or srv_url is None:
@@ -1444,7 +1463,6 @@ fps_late = 0.0  # worst overrun of a frame's scheduled gap this window
 fps_prev_t = 0.0  # when the previous frame was blitted (0 = none yet)
 fps_prev_delay = 0.0  # the gap that frame asked for
 gif_oom = False  # last open_gif failed for want of heap, not a bad file
-gif_opened = False  # a gif has opened since boot, on the boot-fresh heap
 
 def open_gif(path):
     """Start decoding `path` onto the panel. Returns the gif, or None.
@@ -1455,7 +1473,7 @@ def open_gif(path):
     frame 0.
     """
     global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, gif_oom, gif_error
-    global gif_opened
+    global _decoder_hold, heap_used
     fps_t = time.monotonic()
     fps_shown = 0
     fps_worst = fps_late = 0.0
@@ -1464,6 +1482,7 @@ def open_gif(path):
     # "allocating 24024 bytes"). Collect first: by the time a slot changes
     # the heap is sawtoothed down to single-digit KB by the stats line, and
     # this is the largest allocation the firmware ever asks for.
+    _decoder_hold = None  # the block reserved at the top of this file
     gc.collect()
     gif_oom = False
     try:
@@ -1485,7 +1504,7 @@ def open_gif(path):
             gif_error = "oom"
         return None
     gif_error = None
-    gif_opened = True
+    heap_used = True
     print("gif: playing %s (%dx%d, %d frames)"
           % (path, gif.width, gif.height, gif.frame_count))
     group = displayio.Group()
@@ -1698,13 +1717,13 @@ def gif_mode():
             failed = 0
             continue
         if step is None:  # only a failed open lands here
-            if gif_oom and gif_opened:
-                # The first gif of this boot opened on a fresh heap; this one
-                # finds it in pieces: measured 2026-10-26, a switch found
-                # 67744 B free and no 4096 B in one piece. A reload is a
-                # fresh heap again, and the first open comes before the
-                # network, so save the choice and come back up on it: a few
-                # seconds of reconnect instead of black until a reboot.
+            if gif_oom and heap_used:
+                # This boot's reserved block is spent and the heap is in
+                # pieces: measured 2026-10-26, a switch found 67744 B free
+                # and no 4096 B in one piece. A reload reserves the block
+                # again and opens the saved choice before the network, so
+                # save it and come back up on it: seconds instead of black
+                # until a reboot.
                 remember(selected)
                 print("gif: no room to decode %s; reloading onto it" % path)
                 stream_close("out of heap; reloading")
@@ -1738,18 +1757,14 @@ def gif_mode():
 
 print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES))
 
-# The first gif opens BEFORE the network comes up, while the heap is still in
-# one piece. Measured 2026-10-26 with 11 slots: after WiFi and the first
-# /stream connect the board had 92672 B free and no 24024 B decoder block in
-# one piece, so a first open after the network failed and the panel parked
-# on black from boot (X-Gif-Error said so). Reserving the block at import
-# instead did not hold: 24 KB fed only the decoder and left its 4096 B bitmap
-# to luck, and 32 KB was more than the heap had in one piece straight after
-# compiling this file — MemoryError at import, the REPL, a dark board. So the
-# decoder takes its blocks first, and the ~11 s esp.connect_AP happens on
-# the first service tick with frame one on the panel (the 2026-08-17 "pause
-# after loading", now a still picture instead of a dark panel). Later opens
-# that find the heap in pieces reload onto their slot (gif_mode).
+# The first gif opens BEFORE the network comes up, into the block reserved at
+# the top of this file (_decoder_hold), so WiFi never comes up short of it.
+# Measured 2026-10-26 with 11 slots: without the reserve, a first open failed
+# both after the network (92672 B free) and before it (101344 B free) for
+# want of one 24024 B block. The ~11 s esp.connect_AP then happens on the
+# first service tick with frame one on the panel (the 2026-08-17 "pause after
+# loading", now a still picture instead of a dark panel). Later opens that
+# find the heap in pieces reload onto their slot (gif_mode).
 # usb_connected is not readable until the host has configured the device: it
 # stays False and stream_service at ~1.5 s read that as "wall power" on every
 # boot and remounted /, write-protecting CIRCUITPY to an attached Mac for the
