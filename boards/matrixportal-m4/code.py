@@ -31,6 +31,13 @@
 # scans with bytes.find() at C speed and costs at most one frame.
 
 import gc
+# The gif decoder's 24 KB, taken before anything else can fragment the heap
+# and handed back by the first open_gif. Measured 2026-10-26 with 11 slots:
+# after WiFi and the first /stream connect the board had 92672 B free and no
+# 24024 B in one piece, so the very first open failed and the panel parked on
+# black from boot - X-Gif-Error said so on the next reconnect. Later opens
+# reuse the block the previous gif's deinit frees.
+_decoder_hold = bytearray(24 * 1024)
 import os
 import storage
 import supervisor
@@ -1454,6 +1461,7 @@ def open_gif(path):
     frame 0.
     """
     global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, gif_oom, gif_error
+    global _decoder_hold
     fps_t = time.monotonic()
     fps_shown = 0
     fps_worst = fps_late = 0.0
@@ -1462,6 +1470,7 @@ def open_gif(path):
     # "allocating 24024 bytes"). Collect first: by the time a slot changes
     # the heap is sawtoothed down to single-digit KB by the stats line, and
     # this is the largest allocation the firmware ever asks for.
+    _decoder_hold = None  # the hole reserved at import (top of file)
     gc.collect()
     gif_oom = False
     try:
