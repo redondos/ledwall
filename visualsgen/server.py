@@ -4019,8 +4019,19 @@ class Handler(BaseHTTPRequestHandler):
                     raise
                 fallback = f"scene {name!r} cannot run now: {exc.message}"
             else:
+                # Same refusal as every other road onto the panel: a scene
+                # started with no board on the line would only pile errors
+                # into scene.last_error while the page claimed it was on.
+                with store.change:
+                    if store.streams == 0:
+                        raise ApiError(409, f"{store.panel.id} holds no /stream right now "
+                                            f"(off, on USB, or reconnecting); nothing to "
+                                            f"relay the scene to")
                 self.bakery.runners[store.panel.id].start(name, scene)
-                self._json(200, {"panel": store.panel.id, "landed": True,
+                # Started, not proven: the runner's first step lands on its
+                # own thread, and its evidence (or last_error) is in
+                # status.scene — so no `landed` claim here.
+                self._json(200, {"panel": store.panel.id, "started": True,
                                  "resumed": {"scene": name}, "fallback": None,
                                  "scene": self.bakery.runners[store.panel.id].status(),
                                  "power": store.power_status()})
