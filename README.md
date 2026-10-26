@@ -2139,6 +2139,23 @@ kubectl -n visuals logs deploy/led-visualsgen --since=60s | grep probe=mac
   reach a healthy state three boots running is rolled back by `boot.py`.
   **Rebuilding the image is therefore how the M4 gets new firmware**; the
   cable is the recovery path, not the delivery path.
+- **Heap fragmentation, not just heap size** (0.16.2–0.16.3): stripping is
+  not enough on its own. With 11 slots on the flash, the board had 92,672 B
+  free after WiFi and the first `/stream` connect, but no 24,024 B in one
+  piece, so the first `gifio.OnDiskGif` after every boot failed and the panel
+  parked on black. `code.py` now takes a 24 KB `bytearray` (`_decoder_hold`)
+  right after `import gc`, before anything else allocates, and `open_gif`
+  releases it just before the first open. Later opens can still find the heap
+  in pieces: a switch was measured failing the decoder's 4,096 B bitmap with
+  67,744 B free. So an out-of-heap open after the first one saves the choice
+  to `nvm` and `supervisor.reload()`s: a fresh heap, with the block reserved
+  again, comes back up on that choice, about 2 s dark. Only a failed *first*
+  open parks on black, because a reload would land there again. The board
+  reports its last failed open on every `/stream` connect as
+  `X-Gif-Error: <file> <exception> free <bytes>` (0.16.1), and the server
+  shows it as `status.gif_error`. A black panel with that set means out of
+  heap, not "turned off". See
+  `docs/operations/incident-2026-10-26-m4-black-heap-fragmentation.md`.
 - **Serve firmware for a self-update**: `GET /firmware/<panel>/code.py` returns
   the `boards/` copy baked into the image, stripped as above, with an `ETag`,
   `X-Firmware-Adler32` and `X-Firmware-Bytes` over **the bytes it sends** (the

@@ -1451,6 +1451,7 @@ fps_late = 0.0  # worst overrun of a frame's scheduled gap this window
 fps_prev_t = 0.0  # when the previous frame was blitted (0 = none yet)
 fps_prev_delay = 0.0  # the gap that frame asked for
 gif_oom = False  # last open_gif failed for want of heap, not a bad file
+gif_opened = False  # a gif has opened since boot: _decoder_hold is spent
 
 def open_gif(path):
     """Start decoding `path` onto the panel. Returns the gif, or None.
@@ -1461,7 +1462,7 @@ def open_gif(path):
     frame 0.
     """
     global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, gif_oom, gif_error
-    global _decoder_hold
+    global _decoder_hold, gif_opened
     fps_t = time.monotonic()
     fps_shown = 0
     fps_worst = fps_late = 0.0
@@ -1492,6 +1493,7 @@ def open_gif(path):
             gif_error = "oom"
         return None
     gif_error = None
+    gif_opened = True
     print("gif: playing %s (%dx%d, %d frames)"
           % (path, gif.width, gif.height, gif.frame_count))
     group = displayio.Group()
@@ -1704,11 +1706,24 @@ def gif_mode():
             failed = 0
             continue
         if step is None:  # only a failed open lands here
+            if gif_oom and gif_opened:
+                # The reserved block went to the first gif of this boot and
+                # the heap is in pieces now: measured 2026-10-26, a switch
+                # found 67744 B free and no 4096 B in one piece. A reload is
+                # a fresh heap with the block reserved again, so save the
+                # choice and come back up on it: ~2 s dark instead of black
+                # until someone reboots the board.
+                remember(selected)
+                print("gif: no room to decode %s; reloading onto it" % path)
+                stream_close("out of heap; reloading")
+                supervisor.reload()
             if gif_oom:
-                # Out of heap, not a bad file: park dark and stop trying. The
-                # black slot needs no decoder and keeps buttons, CDC and the
-                # stream alive, so a bake or a ctl can still wake the panel —
-                # and whatever the server has cached stays cached.
+                # Out of heap on the first open of a boot, with the block
+                # still reserved: a reload would land here again. Park dark
+                # and stop trying. The black slot needs no decoder and keeps
+                # buttons, CDC and the stream alive, so a bake or a ctl can
+                # still wake the panel — and whatever the server has cached
+                # stays cached.
                 print("gif: no room to decode %s; parking on black" % path)
                 selected = 0
                 continue
