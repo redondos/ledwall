@@ -2139,13 +2139,15 @@ kubectl -n visuals logs deploy/led-visualsgen --since=60s | grep probe=mac
   reach a healthy state three boots running is rolled back by `boot.py`.
   **Rebuilding the image is therefore how the M4 gets new firmware**; the
   cable is the recovery path, not the delivery path.
-- **Heap fragmentation, not just heap size** (0.16.2–0.16.3): stripping is
+- **Heap fragmentation, not just heap size** (0.16.2–0.16.4): stripping is
   not enough on its own. With 11 slots on the flash, the board had 92,672 B
   free after WiFi and the first `/stream` connect, but no 24,024 B in one
   piece, so the first `gifio.OnDiskGif` after every boot failed and the panel
-  parked on black. `code.py` now takes a 24 KB `bytearray` (`_decoder_hold`)
+  parked on black. `code.py` now takes a 32 KB `bytearray` (`_decoder_hold`)
   right after `import gc`, before anything else allocates, and `open_gif`
-  releases it just before the first open. Later opens can still find the heap
+  releases it just before the first open. That covers both of an open's
+  allocations, the 24,024 B decoder and the 4,096 B bitmap; the first try at
+  24 KB fed only the decoder (0.16.2). Later opens can still find the heap
   in pieces: a switch was measured failing the decoder's 4,096 B bitmap with
   67,744 B free. So an out-of-heap open after the first one saves the choice
   to `nvm` and `supervisor.reload()`s: a fresh heap, with the block reserved

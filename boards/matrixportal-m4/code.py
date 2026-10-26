@@ -31,13 +31,15 @@
 # scans with bytes.find() at C speed and costs at most one frame.
 
 import gc
-# The gif decoder's 24 KB, taken before anything else can fragment the heap
+# Room for the gif decoder, taken before anything else can fragment the heap
 # and handed back by the first open_gif. Measured 2026-10-26 with 11 slots:
 # after WiFi and the first /stream connect the board had 92672 B free and no
 # 24024 B in one piece, so the very first open failed and the panel parked on
-# black from boot - X-Gif-Error said so on the next reconnect. Later opens
-# reuse the block the previous gif's deinit frees.
-_decoder_hold = bytearray(24 * 1024)
+# black from boot - X-Gif-Error said so on the next reconnect. An open makes
+# two allocations, the 24024 B decoder and then the 4096 B bitmap; a 24 KB
+# hold fed the first and left the second to luck (failed with 67744 B free),
+# so the hold covers both. Later opens reload when the heap is in pieces.
+_decoder_hold = bytearray(32 * 1024)
 import os
 import storage
 import supervisor
