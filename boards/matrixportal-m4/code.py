@@ -31,20 +31,6 @@
 # scans with bytes.find() at C speed and costs at most one frame.
 
 import gc
-# Room for the first gif, taken before anything else can fragment the heap.
-# Measured 2026-10-26 (11 slots): every later point of a boot was already in
-# pieces - 92672 B free after WiFi and 101344 B free before it, with no
-# 24024 B decoder block either way - while a hold taken here fit at 24 and at
-# 32 KB. An open makes two allocations, the 24024 B decoder and its 4096 B
-# bitmap, so 28 KB covers both. Released by the first open_gif, or by the
-# first network tick if the board boots onto black. Guarded: a MemoryError at
-# module level ends the program at the REPL, and only power cycles reach
-# boot.py's rollback from there.
-try:
-    _decoder_hold = bytearray(28 * 1024)
-except MemoryError:
-    _decoder_hold = None
-heap_used = False  # a gif opened or the network came up: the hold is spent
 import os
 import storage
 import supervisor
@@ -83,8 +69,7 @@ SERVER_BASE = os.getenv("MATRIX_LED_SERVER")
 # changes WIDTH/HEIGHT can then never leave the board fetching the other
 # display's loop. The server resolves "64x32" as an alias of its `m4` id.
 SERVER_ROOT = "/p/%dx%d" % (WIDTH, HEIGHT)
-SERVER_GIF = "/server.gif"  # deliberately outside /gifs, which the server
-#   owns through pull/drop (sync-gifs.sh refuses this board)
+SERVER_GIF = "/server.gif"  # deliberately outside /gifs: sync-gifs.sh owns that
 SERVER_TMP = "/server.gif.tmp"
 ETAG_PATH = "/server.etag"
 # Server push: the panel holds GET /stream open and the server writes one
@@ -282,9 +267,6 @@ slot_error = None  # why the last pull or drop did not take, sent on connect.
 #   Same bargain as fw_error below: a slot install that fails prints to a
 #   console nobody is attached to, and from the server a refused pull and a
 #   lost one look identical. Cleared by the next one that works.
-gif_error = None  # why the last gif would not open, with the free heap then:
-#   an out-of-heap open parks the panel on black without touching nvm, which
-#   from the server is indistinguishable from someone turning it off.
 fw_error = None  # why the last self-update did not install, sent on connect.
 #   Reading this before it exists is a NameError, and stream_connect reads it
 #   on EVERY connect: missing here (0.11.3-0.12.0) it took the M4 off the
@@ -1108,8 +1090,6 @@ def stream_connect():
         if slot_error:
             # And why the last pull or drop did not take, on the same terms.
             req += "X-Slot-Error: %s\r\n" % slot_error
-        if gif_error:
-            req += "X-Gif-Error: %s\r\n" % gif_error
         if srv_etag and srv_gif_present():
             req += "If-None-Match: %s\r\n" % srv_etag
         sk.send(bytes(req + "\r\n", "utf-8"))
@@ -1171,12 +1151,7 @@ def stream_service(release=None):
     `release` is forwarded to srv_fetch: see there for why it matters.
     """
     global srv_next, srv_fails, srv_got_new, srv_got_bye, srv_last_rx, fw_next
-    global slot_dirty, reset_mode, _decoder_hold, heap_used
-    if _decoder_hold is not None:
-        # Booted onto black: no gif took the reserved block, and the network
-        # must not come up short of it. From here a failed open reloads.
-        _decoder_hold = None
-        heap_used = True
+    global slot_dirty, reset_mode
     srv_next = time.monotonic() + STREAM_CHECK_S  # rescheduled again below on
     #   failure paths; this covers the early returns
     if srv_state < 0 or srv_url is None:
@@ -1263,23 +1238,7 @@ def stream_service(release=None):
         # reports the new set: that report is the server's only evidence the
         # install landed, and the carousel picks the file up on its own lap.
         if slot_queue and may_install:
-            # What the owner chose, by name. The choice is persisted as an
-            # INDEX into build_slots(), which is sorted, so a file added or
-            # dropped ahead of it shifts it and the reload comes back on
-            # someone else's gif - or past the end, onto the server loop
-            # (2026-10-26, five drops). Read nvm, not `selected`: a panel
-            # parked on black for want of heap has selected = 0 in memory only.
-            here = build_slots()
-            pos = nvm[NVM_SLOT] if nvm is not None else selected
-            keep = here[pos] if 0 <= pos < len(here) else None
             slot_dirty = slot_drain(release) or slot_dirty
-            if slot_dirty and keep is not None:
-                after = build_slots()
-                if keep in after:
-                    remember(after.index(keep))
-                # If `keep` was the file just dropped there is nothing to
-                # point at: leave the index as it is and let the carousel's
-                # own wrap deal with it, as it did before.
         if not slot_queue:
             stream_close("slots changed" if slot_dirty else "slot command")
             srv_next = time.monotonic()
@@ -1472,8 +1431,7 @@ def open_gif(path):
     position, so resuming is free and the animation never jumps back to
     frame 0.
     """
-    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, gif_oom, gif_error
-    global _decoder_hold, heap_used
+    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, gif_oom
     fps_t = time.monotonic()
     fps_shown = 0
     fps_worst = fps_late = 0.0
@@ -1482,7 +1440,6 @@ def open_gif(path):
     # "allocating 24024 bytes"). Collect first: by the time a slot changes
     # the heap is sawtoothed down to single-digit KB by the stats line, and
     # this is the largest allocation the firmware ever asks for.
-    _decoder_hold = None  # the block reserved at the top of this file
     gc.collect()
     gif_oom = False
     try:
@@ -1497,14 +1454,7 @@ def open_gif(path):
         # room is waited out.
         gif_oom = isinstance(err, MemoryError)
         print("gif: cannot play %s (%s)" % (path, err))
-        try:  # a few bytes, but this is the heap that just said no
-            gif_error = ("%s %r free %d" % (path.rsplit("/", 1)[-1], err,
-                                            gc.mem_free()))[:96]
-        except MemoryError:
-            gif_error = "oom"
         return None
-    gif_error = None
-    heap_used = True
     print("gif: playing %s (%dx%d, %d frames)"
           % (path, gif.width, gif.height, gif.frame_count))
     group = displayio.Group()
@@ -1717,24 +1667,11 @@ def gif_mode():
             failed = 0
             continue
         if step is None:  # only a failed open lands here
-            if gif_oom and heap_used:
-                # This boot's reserved block is spent and the heap is in
-                # pieces: measured 2026-10-26, a switch found 67744 B free
-                # and no 4096 B in one piece. A reload reserves the block
-                # again and opens the saved choice before the network, so
-                # save it and come back up on it: seconds instead of black
-                # until a reboot.
-                remember(selected)
-                print("gif: no room to decode %s; reloading onto it" % path)
-                stream_close("out of heap; reloading")
-                supervisor.reload()
             if gif_oom:
-                # Out of heap on the first open of a boot, on the freshest
-                # heap this board ever has: a reload would land here again.
-                # Park dark and stop trying. The black slot needs no decoder
-                # and keeps buttons, CDC and the stream alive, so a bake or a
-                # ctl can still wake the panel — and whatever the server has
-                # cached stays cached.
+                # Out of heap, not a bad file: park dark and stop trying. The
+                # black slot needs no decoder and keeps buttons, CDC and the
+                # stream alive, so a bake or a ctl can still wake the panel —
+                # and whatever the server has cached stays cached.
                 print("gif: no room to decode %s; parking on black" % path)
                 selected = 0
                 continue
@@ -1757,22 +1694,29 @@ def gif_mode():
 
 print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES))
 
-# The first gif opens BEFORE the network comes up, into the block reserved at
-# the top of this file (_decoder_hold), so WiFi never comes up short of it.
-# Measured 2026-10-26 with 11 slots: without the reserve, a first open failed
-# both after the network (92672 B free) and before it (101344 B free) for
-# want of one 24024 B block. The ~11 s esp.connect_AP then happens on the
-# first service tick with frame one on the panel (the 2026-08-17 "pause after
-# loading", now a still picture instead of a dark panel). Later opens that
-# find the heap in pieces reload onto their slot (gif_mode).
-# usb_connected is not readable until the host has configured the device: it
-# stays False and stream_service at ~1.5 s read that as "wall power" on every
-# boot and remounted /, write-protecting CIRCUITPY to an attached Mac for the
-# session. Wait for the flag (attached: flips in ~2 s, then one "server off"
-# line) or the settle window (wall power: spent dark) before the first tick.
+# Bring the network up before any animation starts. Measured 2026-08-17 on
+# the panel: esp.connect_AP blocks ~11 s and a first HTTP exchange ~350 ms,
+# against single-digit ms for every stream probe after it. Spent here the
+# panel is still dark and it reads as boot; spent mid-animation it was a
+# ~15 s freeze — the "pause after loading". stream_service both associates
+# and opens the held stream; a stale cache gets its NEW in the connect burst,
+# so the fetch+install also lands before the first frame. The short drain
+# window catches a NEW that arrives a segment later; on USB the first call
+# prints "server off" and the loop never runs.
+# The comment above assumed usb_connected was readable here; it is not.
+# It stays False until the host configures the device, and stream_service
+# at ~1.5 s read that as "wall power" on every boot and remounted /,
+# write-protecting CIRCUITPY to an attached Mac for the session. Wait for
+# the flag (attached: flips in ~2 s, then one "server off" line) or the
+# settle window (wall power: spent dark, before association).
 while not supervisor.runtime.usb_connected \
         and time.monotonic() < USB_SETTLE_S:
     time.sleep(0.05)
+stream_service()
+_boot_drain = time.monotonic() + 0.6
+while srv_sock is not None and not srv_jump and time.monotonic() < _boot_drain:
+    time.sleep(0.05)
+    stream_service()
 
 while True:
     gif_mode()  # returns only when stream bytes arrive (never, with no CDC)

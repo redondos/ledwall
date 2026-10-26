@@ -886,10 +886,12 @@ Then, with no Mac attached (or attached but not streaming), **UP** = next and
 - The position is stored in `microcontroller.nvm[2]`, so it survives
   unplugging — black included: a board you turned "off" comes back off.
   (`nvm[0]` belongs to the weather display, `nvm[1]` to the retired
-  pre-carousel firmware.) It is an *index* into the sorted carousel, so the
-  M4 re-points it by name when a server `pull`/`drop` adds or removes a file
-  ahead of the current one; without that, dropping files that sort earlier
-  left the panel on someone else's gif.
+  pre-carousel firmware.) It is an *index* into the sorted carousel, so a
+  server `pull`/`drop` that adds or removes a file sorting ahead of the
+  current one leaves the panel on someone else's gif (2026-10-26). A by-name
+  fix shipped in 0.16.0–0.16.6 went back out with the rest of that firmware
+  (see "Heap fragmentation" below). Until it returns, re-`show` the gif after
+  such a change.
 - Buttons do nothing while the bridge is streaming — the host owns the picture
   then. The remembered position returns 3 s after the stream stops.
 - `scripts/sync-gifs.sh catalog/gifs-s3/0-particles.gif …` syncs a subset to the
@@ -2139,27 +2141,18 @@ kubectl -n visuals logs deploy/led-visualsgen --since=60s | grep probe=mac
   reach a healthy state three boots running is rolled back by `boot.py`.
   **Rebuilding the image is therefore how the M4 gets new firmware**; the
   cable is the recovery path, not the delivery path.
-- **Heap fragmentation, not just heap size** (0.16.1–0.16.6): stripping is
-  not enough on its own. With 11 slots on the flash, no point of a boot after
-  the top of `code.py` had the gif decoder's 24,024 B in one piece: 92,672 B
-  free after WiFi, 101,344 B free before it, and the first `gifio.OnDiskGif`
-  failed either way, parking the panel on black. So `code.py` takes a 28 KB
-  `bytearray` (`_decoder_hold`) right after `import gc`, inside a `try`, and
-  the **first gif opens into it before the network comes up**. An open makes
-  two allocations, the 24,024 B decoder and its 4,096 B bitmap; a 24 KB hold
-  covered only the first (0.16.2–0.16.3). If the board boots onto black, the
-  first network tick releases the hold instead, so WiFi never comes up short
-  of it. The ~11 s WiFi association runs on that first tick, with frame one
-  held on the panel. Later opens can still find the heap in pieces (a switch
-  failed the 4,096 B bitmap with 67,744 B free), so an out-of-heap open once
-  the hold is spent saves the choice to `nvm` and `supervisor.reload()`s back
-  onto it. Only a failed open with the hold still fresh parks on black,
-  because a reload would land there again. The board reports its last failed
-  open on every `/stream` connect as `X-Gif-Error: <file> <exception> free
-  <bytes>` (0.16.1), and the server shows it as `status.gif_error`. A black
-  panel with that set means out of heap, not "turned off". **Never add a
-  module-level allocation to this file without a `try`: a `MemoryError` at
-  import leaves the board at the REPL, and only power cycles reach `boot.py`'s
+- **Heap layout, not just heap size** (2026-10-26): stripping is not enough on
+  its own. Every 0.16.x M4 build (0.16.0–0.16.6, 35.5–36.3 KB stripped) failed
+  the first `gifio.OnDiskGif` after boot on this board: `MemoryError …
+  allocating 24024 bytes` with 90–101 KB free, so the panel parked on black.
+  Neither moving the first open ahead of the network nor reserving a block at
+  the top of the file fixed it reliably. **0.16.7 serves 0.15.0's `code.py`
+  again** (35,289 B stripped), the last build seen playing on the wall. A
+  firmware change to the M4 is now gated on measuring it on the board first
+  (TODO item 17). The server reads `X-Gif-Error` (`status.gif_error`) if a
+  board sends it, and 0.15.0's firmware does not. **Never add a module-level
+  allocation to the M4's `code.py` without a `try`: a `MemoryError` at import
+  leaves the board at the REPL, and only power cycles reach `boot.py`'s
   rollback from there.** See
   `docs/operations/incident-2026-10-26-m4-black-heap-fragmentation.md`.
 - **Serve firmware for a self-update**: `GET /firmware/<panel>/code.py` returns
