@@ -154,8 +154,12 @@ class Panel:
 # nothing downstream hardcodes two panels (the UI iterates /panels, and the
 # stores are built from this list).
 #
-# The M4's 700KB cap is its small FAT filesystem. The S3 has 8MB of flash and
-# its own store, so full-resolution 64x64 loops get 3MB.
+# The M4's 700KB number is no longer a filesystem size: it is the largest
+# single loop that panel will ever be asked to hold, and the slot budget
+# keeps that many bytes in reserve so a full-size served loop always fits
+# beside the carousel. How much room the carousel actually has comes from
+# the board itself (X-Flash-Free), not from this number. The S3 has 8MB of
+# flash and its own store, so full-resolution 64x64 loops get 3MB.
 #
 # On the aliases: `big` is the M4 and `small` is the S3, from the user
 # verbatim, and it is about the physical panels — the S3's is a 160x160mm
@@ -1628,8 +1632,8 @@ class GifSlots:
                     413,
                     f"{name}.gif is {len(data)} bytes and {self.panel.id}'s other "
                     f"slots are {others}: {others + len(data)} together, over the "
-                    f"{budget} bytes left for slots ({bound} minus the served "
-                    f"loop). Delete a slot, or bake with fewer colors, a lower "
+                    f"{budget} bytes left for slots ({bound}). "
+                    f"Delete a slot, or bake with fewer colors, a lower "
                     f"fps, or fewer seconds.")
             self.dir.mkdir(parents=True, exist_ok=True)
             _write_atomic(self.file(name), data)
@@ -2049,13 +2053,42 @@ class Store:
     def slot_budget(self) -> tuple[int, str]:
         """How many bytes all the carousel files may add up to, and why.
 
-        The board holds the slots *and* the served /server.gif on one flash
-        at the same time, so the served loop is spent capacity: what is left
-        for slots is cap() minus whatever is published right now.
+        Once the board has reported its flash (X-Flash-Free = free space plus
+        the current /server.gif, which it deletes first when a replacement
+        would not fit beside it), that report is the budget's only source of
+        truth. Room for *new* files is the reported free space minus the FAT
+        slop margin minus this panel's cap, which is kept in reserve so a
+        full-size served loop always still fits; on top of that come the
+        bytes of the manifest rows the board says it is already holding,
+        since those are flash the server already owns and may overwrite.
+
+        Two consequences, both wanted: a manifest row the board has not
+        pulled yet is charged against the room (it is not on the flash, so
+        the board's figure does not account for it), and any file on the
+        flash the server did not put there shrinks the room automatically,
+        because the board reports it as space that is gone.
+
+        With no device report at all there is nothing to measure, so the old
+        static answer stands: the panel's cap minus the served loop.
         """
+        device = self.device
+        if device and isinstance(device.get("flash_free"), int):
+            free = device["flash_free"]
+            room = free - FLASH_MARGIN - self.panel.cap
+            on_board = {s["name"] for s in (self.slots or ())
+                        if s["kind"] == "gif"}
+            held = sum(row["bytes"] for name, row in self.gifs.list().items()
+                       if name in on_board)
+            return max(0, room) + held, (
+                "%d bytes %s reported free %s, less %d of FAT slop and the "
+                "%d reserved so a full-size served loop always fits, plus "
+                "the %d its own slots already hold on the flash"
+                % (free, self.panel.id, device.get("last_seen", "?"),
+                   FLASH_MARGIN, self.panel.cap, held)
+            )
         cap, bound = self.cap()
         served = len(self.snapshot.data) if self.snapshot else 0
-        return max(0, cap - served), bound
+        return max(0, cap - served), f"{bound} minus the served loop"
 
     def bake(self, params: dict) -> Snapshot:
         """Render one loop at this panel's geometry and publish it."""
@@ -4066,12 +4099,16 @@ class Handler(BaseHTTPRequestHandler):
     def _slot_view(self, store: Store) -> dict:
         """What this panel's carousel is meant to be holding, and what the
         board says it actually holds. A slot it has not pulled yet is
-        `on_board: false` — pending, rather than invented. Shared with the
-        examples, which quote the real budget rather than describing one."""
+        `on_board: false` — pending, rather than invented. A file the board
+        holds that this server never put there is `unmanaged`: it is eating
+        the flash the budget is computed from, so it is named rather than
+        hidden, and DELETE can drop it. Shared with the examples, which quote
+        the real budget rather than describing one."""
         rows = store.gifs.list()
         used = sum(row["bytes"] for row in rows.values())
         budget, _ = store.slot_budget()
-        on_board = {s["name"] for s in (store.slots or ()) if s["kind"] == "gif"}
+        board = [s for s in (store.slots or ()) if s["kind"] == "gif"]
+        on_board = {s["name"] for s in board}
         payload = {
             "panel": store.panel.id,
             "max_files": SLOT_MAX_FILES,
@@ -4079,6 +4116,9 @@ class Handler(BaseHTTPRequestHandler):
             "used_bytes": used,
             "slots": [{"name": name, **row, "on_board": name in on_board}
                       for name, row in rows.items()],
+            "unmanaged": [{"name": s["name"], "index": s["index"],
+                           "current": s["current"]}
+                          for s in board if s["name"] not in rows],
         }
         if store.slot_error:
             # The board's own last word on a pull or a drop. Here as well as in
@@ -4336,7 +4376,19 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(405, "gif slots take GET and DELETE")
         self._needs_slots(store)
         name = leaf
-        self._slot_row(store, name)
+        # A name the manifest does not know may still be on the flash: a file
+        # a USB copy left behind, or one this server has since forgotten. It
+        # is the owner's to delete too — the drop is relayed exactly the same
+        # way, there is just no manifest row to forget afterwards.
+        managed = store.gifs.get(name) is not None
+        if not managed:
+            board = {s["name"] for s in (store.slots or ())
+                     if s["kind"] == "gif"}
+            if name not in board:
+                raise ApiError(404, f"{store.panel.id} has no gif slot {name!r}, "
+                                    f"and its last report holds no unmanaged "
+                                    f"file by that name; "
+                                    f"GET /p/{store.panel.id}/gifs lists both")
         raw = self._query().get("wait")
         try:
             wait = SLOT_WAIT_DEFAULT_S if raw is None else float(raw)
@@ -4344,17 +4396,20 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "wait must be a number of seconds") from exc
         if not 0 <= wait <= SLOT_WAIT_MAX_S:
             raise ApiError(400, f"wait must be 0..{SLOT_WAIT_MAX_S:g} seconds")
-        result = {"panel": store.panel.id, "name": name, "deleted": True}
+        result = {"panel": store.panel.id, "name": name, "deleted": True,
+                  "managed": managed}
         result.update(self._relay_slot(store, f"drop {name}",
                                        lambda names: name not in names, wait))
-        # The server forgets it either way: it is the record of what it has
-        # offered, and a board that missed the line drops the file on the
-        # next one rather than holding a slot nothing can replace.
-        result["bytes"] = store.gifs.drop(name)["bytes"]
+        if managed:
+            # The server forgets it either way: it is the record of what it has
+            # offered, and a board that missed the line drops the file on the
+            # next one rather than holding a slot nothing can replace.
+            result["bytes"] = store.gifs.drop(name)["bytes"]
         if not result["landed"]:
             result["note"] = (f"no X-Slots report without {name} within {wait:g} s; "
-                              f"it is gone from the server either way — poll "
-                              f"GET /p/{store.panel.id}/gifs (on_board)")
+                              + (f"it is gone from the server either way — poll "
+                                 if managed else f"poll ")
+                              + f"GET /p/{store.panel.id}/gifs (on_board)")
         self._json(200 if result["landed"] else 202, result)
 
     def _slot_row(self, store: Store, name: str) -> dict:
