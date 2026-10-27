@@ -80,7 +80,6 @@ import re
 import shutil
 import signal
 import socket
-import sys
 import threading
 import time
 import traceback
@@ -1298,7 +1297,11 @@ class Mirror:
                         self._due, action = None, self.sync
                         break
                     if self._check_due is not None and now >= self._check_due:
-                        action = self.check
+                        # A write whose sync failed left its marker: retry it
+                        # here (a genuine write, so safe after a reset), unless
+                        # a debounce for a newer one is already running.
+                        action = self.sync if self.pending.exists() and self._due is None \
+                            else self.check
                         break
                     due = [d for d in (self._due, self._check_due) if d is not None]
                     self._cv.wait(max(0.0, min(due) - now) if due else None)
@@ -1309,6 +1312,18 @@ class Mirror:
                 log(f"[mirror] {action.__name__} failed: {exc}")
                 if action == self.sync:       # a failed look is not a failed mirror
                     self.last = {"state": "error", "error": str(exc), "at": _now_iso()}
+
+    def _pending_stamp(self) -> int | None:
+        try:
+            return self.pending.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _clear_pending(self, stamp: int | None):
+        """Drop the marker only if no write touched it since the sync began:
+        that write is in no commit yet and must still survive a restart."""
+        if self._pending_stamp() == stamp:
+            self.pending.unlink(missing_ok=True)
 
     def check(self):
         """Refresh the review state without writing anything to GitHub."""
@@ -1354,14 +1369,15 @@ class Mirror:
     def sync(self) -> dict:
         if self.client is None:
             raise ApiError(503, "mirroring is off: this server has no GIT_MIRROR_TOKEN")
+        stamp = self._pending_stamp()
         files = self.collect()
         if not files:
-            self.pending.unlink(missing_ok=True)
+            self._clear_pending(stamp)
             self.last = {"state": "clean", "changed": [], "at": _now_iso()}
             return self.last
         head, body = self._message(files)
         result = self.client.sync(files, head, body)
-        self.pending.unlink(missing_ok=True)
+        self._clear_pending(stamp)
         self.review = {"at": _now_iso(), "branch": result.get("branch"),
                        "pr": result.get("pr"), "tree": result.pop("tree", {}),
                        "base": result.pop("base", {})}
@@ -2057,10 +2073,15 @@ class Store:
             for name, p in list(self.pending_pulls.items()):
                 if self.slots_seq <= p["seq"]:
                     continue
-                if name in why:
+                if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", why):
                     del self.pending_pulls[name]
                 elif name in names:
                     installed.append(self.pending_pulls.pop(name))
+                elif self.slots_seq - p["seq"] > 3:
+                    # A batch where another pull succeeded reloads the board
+                    # and wipes this one's error: three reports without it
+                    # is a pull that did not take.
+                    del self.pending_pulls[name]
         for p in installed:
             if self.on_installed:
                 self.on_installed(self, p["source"], p["bytes"])
@@ -2471,6 +2492,9 @@ INFO_KINDS = INFO_WRITABLE + ("pattern",)
 INFO_DECLARED = {"agent": 48, "model": 120, "asked_on": 120, "asked_at": 40,
                  "session": 120, "prompt": 8000, "notes": 8000}
 INFO_MAX_BYTES = 64 * 1024
+# On SIGTERM, how long requests already in flight get before the history is
+# flushed and the process exits (well inside the pod's 30 s grace).
+SHUTDOWN_DRAIN_S = 5.0
 # The namespaces allowed to write here, by the name the owner calls them.
 CALLER_NAMES = {"hermes": "ohmniscient", "agent-b": "Resident B",
                 "agent-reader": "reader-agent", "home-assistant": "Home Assistant"}
@@ -2569,14 +2593,23 @@ class Provenance:
 
     `made`/`declared` are saved on the write. `shown`/`flash` change on their
     own clock (a scene can switch every 5 s), so they mark the file dirty and
-    `flush` — every FLUSH_S from `start` — writes it at most that often."""
+    `flush` — every FLUSH_S from `start` — writes it at most that often.
+
+    No file I/O happens under `_lock`: a board's /stream connect can settle a
+    slot install (flashed) and must not wait out an NFS write. A snapshot is
+    serialised under the lock with a generation number, then written under
+    `_io_lock`, and a snapshot older than one already written is dropped, so
+    a slow flush can never put back a file a later save replaced."""
 
     FLUSH_S = 30.0
 
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._dirty = False
+        self._gen = 0
+        self._written = 0
         self.items: dict[str, dict] = {}
 
     def start(self):
@@ -2591,8 +2624,9 @@ class Provenance:
 
     def flush(self):
         with self._lock:
-            if self._dirty:
-                self._save()
+            snap = self._snapshot() if self._dirty else None
+        if snap:
+            self._write(*snap)
 
     def load(self):
         if not self.path.exists():
@@ -2606,11 +2640,24 @@ class Provenance:
             self.items = {k: v for k, v in data.items() if isinstance(v, dict)}
             log(f"[info] provenance for {len(self.items)} things")
 
-    def _save(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        _write_atomic(self.path, json.dumps(self.items, indent=2, sort_keys=True)
-                      .encode() + b"\n")
+    def _snapshot(self) -> tuple[int, bytes]:
+        """Under _lock: the file's next contents, numbered."""
+        self._gen += 1
         self._dirty = False
+        return self._gen, json.dumps(self.items, indent=2, sort_keys=True).encode() + b"\n"
+
+    def _write(self, gen: int, data: bytes):
+        with self._io_lock:
+            if gen <= self._written:
+                return
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                _write_atomic(self.path, data)
+            except OSError:
+                with self._lock:        # not on disk: the next flush tries again
+                    self._dirty = True
+                raise
+            self._written = gen
 
     def on_panel(self, panel: str, visual: tuple[str, str] | None, how: str | None):
         """What `panel` shows now, as ShowTracker read it. Closes whatever
@@ -2659,7 +2706,8 @@ class Provenance:
             made["updated"] = now
             made["updated_by"] = caller
             made["writes"] = made.get("writes", 0) + 1
-            self._save()
+            snap = self._snapshot()
+        self._write(*snap)
 
     def declare(self, kind: str, ident: str, fields: dict, caller: dict) -> dict:
         if not isinstance(fields, dict) or not fields:
@@ -2699,13 +2747,16 @@ class Provenance:
                 said = {}
             if not rec:
                 self.items.pop(f"{kind}/{ident}", None)
-            self._save()
-            return copy.deepcopy(said)
+            snap = self._snapshot()
+            said = copy.deepcopy(said)
+        self._write(*snap)
+        return said
 
     def forget(self, kind: str, ident: str):
         with self._lock:
-            if self.items.pop(f"{kind}/{ident}", None) is not None:
-                self._save()
+            snap = self._snapshot() if self.items.pop(f"{kind}/{ident}", None) is not None else None
+        if snap:
+            self._write(*snap)
 
 
 
@@ -2778,6 +2829,10 @@ class ShowTracker:
     # A board drops and retakes its stream on every control line and on its
     # own reconnects; only an absence longer than this means it went dark.
     OFFLINE_GRACE_S = 60.0
+    # How long after this process starts an absent panel counts as "not back
+    # yet" rather than dark. Bounded, so a board unplugged while the server
+    # was down does not read "on now" forever.
+    BOOT_GRACE_S = 300.0
 
     def __init__(self, stores: dict, catalog: Catalog, provenance: Provenance, exists):
         self.stores = stores
@@ -2790,13 +2845,15 @@ class ShowTracker:
         # board whose retry backoff grew while the pod was down can take
         # minutes to come back, and must find what it was showing still open.
         self._seen: set[str] = set()
+        self._born = time.monotonic()
 
     def tick(self):
         for pid, store in self.stores.items():
             try:
                 visual, how = visual_on(store, self.catalog)
                 if how == "offline":
-                    if pid not in self._seen:
+                    if pid not in self._seen and \
+                            time.monotonic() - self._born < self.BOOT_GRACE_S:
                         continue
                     since = self._gone.setdefault(pid, time.monotonic())
                     if time.monotonic() - since < self.OFFLINE_GRACE_S:
@@ -5696,9 +5753,15 @@ def main():
                                                     len(info["knobs"])))
     # SIGTERM (every rollout) as a clean exit, so the history's last 30 s of
     # shown/flash changes are flushed rather than dropped with the process.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # The server is stopped from a thread (shutdown() blocks until the loop
+    # exits, so the main thread cannot call it), and requests already in
+    # flight — an fx push, a bake, a slot relay — get SHUTDOWN_DRAIN_S to
+    # finish inside the pod's 30 s grace. Held streams are cut, as before.
+    signal.signal(signal.SIGTERM,
+                  lambda *_: threading.Thread(target=httpd.shutdown, daemon=True).start())
     try:
         httpd.serve_forever()
+        time.sleep(SHUTDOWN_DRAIN_S)
     except KeyboardInterrupt:
         pass
     finally:

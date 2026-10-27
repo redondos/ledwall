@@ -1299,6 +1299,18 @@ def test_flash_writes_count_the_boards_downloads_and_installs_nothing_else(serve
         store.note_slot_error("pull flashtest: no room")
         assert _info(server, "catalog", "flash-test")["flash"]["writes"] == 2
         assert "flashtest" not in store.pending_pulls
+        # a refusal names one slot by whole name: `fire-2` failing is not `fire`
+        store.expect_pull("fire", row)
+        store.expect_pull("fire-2", row)
+        store.note_slots("black:0:black *gif:2:fire")
+        store.note_slot_error("slot fire-2 needs 120000 bytes")
+        assert _info(server, "catalog", "flash-test")["flash"]["writes"] == 3
+        # a pull whose error the board lost (a reload wipes it) expires
+        store.expect_pull("lost", row)
+        for _ in range(4):
+            store.note_slots("black:0:black *gif:2:fire")
+            store.note_slot_error("")
+        assert "lost" not in store.pending_pulls
     finally:
         store.slots = saved
         store.pending_pulls.clear()
@@ -1356,6 +1368,18 @@ def test_review_status_compares_each_file_with_the_branch_and_main(server, tmp_p
     assert m.pending.exists()
     m.sync()
     assert not m.pending.exists()
+    # a write that lands while a sync is in flight keeps its marker: that
+    # sync read the files before it, so only the next one carries it
+    m.schedule()
+
+    def write_during_sync(files, head, body, _orig=Client.sync):
+        time.sleep(0.01)
+        m.pending.touch()
+        return _orig(client, files, head, body)
+
+    client.sync = write_during_sync
+    m.sync()
+    assert m.pending.exists()
     # and /info carries it: seeds say so, a user piece asks the mirror (off here)
     assert _info(server, "fx", "aurora")["review"] == {"state": "seed"}
 
