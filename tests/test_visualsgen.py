@@ -2263,7 +2263,8 @@ def test_an_effect_bakes_into_a_slot_fitted_to_the_panel(server):
             # PEAK 201 snaps to the knob's step of 5; no WARMUP_S on aurora
             assert body["source"] == {"kind": "fx", "name": "aurora",
                                       "knobs": {"PEAK": 200}, "fit": fit,
-                                      "warmup_s": mod.SLOT_WARMUP_DEFAULT_S}
+                                      "warmup_s": mod.SLOT_WARMUP_DEFAULT_S,
+                                      "seconds": 2.0, "fps": 5, "colors": 32}
             assert slot_rows(server)[name]["source"] == body["source"]
             raw = call(server, "GET", f"/p/m4/gifs/{name}.gif")[2]
             im = Image.open(io.BytesIO(raw))

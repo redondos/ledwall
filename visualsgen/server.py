@@ -476,7 +476,17 @@ def bake_slot_gif(kind: str, ref: str, panel: Panel, scripts: "LiveLibrary",
                 except Exception as exc:
                     raise ApiError(422, f"fx {ref} raised while starting: {exc}",
                                    detail=traceback.format_exc()) from exc
-                render = lambda t: fit_frame(src.frame(t), panel.geo, fit)  # noqa: E731
+
+                def render(t):
+                    try:
+                        px = src.frame(t)
+                    except Exception as exc:
+                        # The effect's own frame() raised: its fault, like a
+                        # refused push. Anything after this (quantising,
+                        # writing the scratch file) is the server's, a 500.
+                        raise ApiError(422, f"fx {ref} raised while rendering: {exc}",
+                                       detail=traceback.format_exc()) from exc
+                    return fit_frame(px, panel.geo, fit)
             else:
                 render, _ = gen.make_test_renderer(ref, knobs.get("text", ""),
                                                    knobs.get("bg", "plasma"),
@@ -486,12 +496,6 @@ def bake_slot_gif(kind: str, ref: str, panel: Panel, scripts: "LiveLibrary",
                                     crossfade=SLOT_CROSSFADE_S, colors=colors)
             except live.ScriptError as exc:
                 raise ApiError(422, f"{ref}: {exc}", detail=exc.detail) from exc
-            except Exception as exc:
-                if kind != "fx":
-                    raise
-                # The effect's own frame() raised: its fault, like a refused push.
-                raise ApiError(422, f"fx {ref} raised while rendering: {exc}",
-                               detail=traceback.format_exc()) from exc
             return path.read_bytes()
         finally:
             if src is not None:
@@ -5075,7 +5079,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     own = self.fx[ref].get("warmup_s")
                     warmup = SLOT_WARMUP_DEFAULT_S if own is None else own
-                source.update(knobs=knobs, fit=fit, warmup_s=warmup)
+                source.update(knobs=knobs, fit=fit, warmup_s=warmup,
+                              seconds=seconds, fps=fps, colors=colors)
             data = bake_slot_gif(kind, ref, store.panel, self.scripts,
                                  self.bakery.bake_lock, self.bakery.dir, seconds,
                                  fps, colors, knobs, fit=fit, warmup=warmup)
