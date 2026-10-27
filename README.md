@@ -1754,6 +1754,10 @@ when enumeration has settled (`flash_writable()`).
 
 ## Server (led-visualsgen)
 
+How a visual travels from generation (hermes, the web UI, the API) through
+the library, the boards' flash and presets to an Apple Home input:
+[docs/visual-lifecycle.md](docs/visual-lifecycle.md).
+
 `visualsgen/server.py` is the cluster half of [server mode](#server-mode-k8s): a
 stdlib HTTP service that bakes GIF loops on demand for **both** panels and
 hands each board its own. It **imports** the bridge rather than reimplementing

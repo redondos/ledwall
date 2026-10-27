@@ -1,0 +1,146 @@
+# How a visual is made, stored, shown, and reaches Apple Home
+
+The path from "hermes, make a visual" (or the web UI, or a `curl`) to a
+picture on a panel and an input on its Apple Home TV. Each part is
+documented in detail elsewhere; this page is how they fit together.
+
+- Server API: [README → Server (led-visualsgen)](../README.md#server-led-visualsgen)
+- Flash rules: [README → Untethered mode](../README.md#untethered-mode-gif-on-flash)
+- Home Assistant side (sensors, TVs, HomeKit rebuilds): homelab
+  `docs/services/home-assistant-ledwall.md`
+- Hermes' rules: homelab `argocd/hermes/hermes-agent/skills/led-display/SKILL.md`
+
+```mermaid
+sequenceDiagram
+  actor Owner
+  participant H as hermes (led-display skill)
+  participant V as led-visualsgen
+  participant B as Board (M4 / S3)
+  participant HA as Home Assistant
+  participant AH as Apple Home
+  Owner->>H: "make a new visual for the big screen"
+  H->>V: render + PUT /catalog/ID (.gif for both sizes, metadata, .py)
+  H->>V: POST /p/m4/gifs {name, catalog}  (M4: install as a slot)
+  V->>B: "pull name" on the held /stream
+  B->>V: download, reboot, X-Slots report lists it
+  H->>V: PUT /presets/Name {kind: gif, name, panel: m4}
+  H-->>Owner: "input on LED M4 in Apple Home in ~5 min"
+  HA->>V: GET /presets (every 5 min), GET /status (every 30 s)
+  HA->>AH: TV accessory rebuilt, config number bumped
+  Owner->>AH: picks the input
+  AH->>HA: select_source
+  HA->>V: re-check preset, POST /p/m4/show {preset}
+  V->>B: "gif name", board proves it, 200 OK
+```
+
+## 1. Where a visual lives
+
+| Kind | Made by | Stored | Panels |
+|---|---|---|---|
+| `fx` (on-board effect) | `PUT /fx/<name>.py` | the S3's own flash, as a carousel slot | S3 |
+| `live` (script) | `PUT /live/<id>.py` | the server; rendered and streamed to the frame port | S3 (the M4 has no frame port) |
+| catalog piece | `PUT /catalog/<id>.gif` + `PUT /catalog/<id>` + `PUT /catalog/<id>.py` | the server's library, one asset per panel | both; showing one is a bake (one flash write) |
+| M4 slot (`gif`) | `POST /p/m4/gifs` from a catalog piece or a bake | the M4's flash. The server owns it: the budget is the board's own free space, max 12 files | M4 |
+| preset | `PUT /presets/<Name>` | the server; a named show spec, optionally pinned to a panel | the panel it's pinned to, or both |
+
+Hermes, the web UI (knob sheet, Slots tab) and the API all write the same
+stores.
+
+**Every catalog piece has an asset for both panels.** The 64×32 master is
+row-doubled for the S3 by the server. When doubling would distort it, hermes
+also uploads a 64×64 version. Hermes puts a piece only on the panel it was
+asked for, and says the other size is in the library. It never shows,
+installs or saves a preset for the other panel on its own: the owner's
+choice, 2026-10-26.
+
+## 2. Showing a library piece
+
+`POST /p/<panel>/show {"kind":"catalog","name":ID}` publishes the panel's
+asset as that panel's served loop. The board downloads it (one flash write)
+and plays it from its **server slot**. A board on an effect, a gif or black
+would download the file and keep playing what it was on, so the server also
+queues `server`. It does this unless the board's last report already says
+`server`, and the line waits for the board's next hold if it holds none
+right now: the S3 on a live script, a reconnect, or a server restart before
+its first report.
+
+The show **lands** only on the board's own evidence: the download of the new
+etag, plus a fresh report on `server` from any board that reports slots.
+
+This is since 0.16.8/0.16.9. Before, on 2026-10-26, the S3 downloaded
+`dino-night-run`, stayed on the `cyclic` effect, and `/show` answered
+`200 landed`.
+
+Measured on the S3 after the fix: from `aurora`, `queued: ["server"]`,
+`landed` in 11.2 s.
+
+## 3. Which presets become Apple Home inputs
+
+Each panel is an Apple Home TV (`LED S3`, `LED M4`): the tile is
+`/p/<panel>/power`, the inputs are presets. A preset is an input of a panel
+when it is pinned there (or unpinned) **and** switching to it costs no flash
+write:
+
+- `server`;
+- an `fx` or `gif` the board lists in its own slot report;
+- on the S3, a `stream` or `live`.
+
+Bakes (`pattern`, `catalog`) and `black` never are. So:
+
+- **A new S3 effect or live script** → hermes saves a pinned preset → input of
+  `LED S3`.
+- **A new piece for the M4** → hermes installs it as a slot, then saves a
+  `gif` preset → input of `LED M4`.
+- **A catalog piece shown on the S3** → not an input: the S3 has no slot
+  install yet (TODO 14). Hermes says so and can offer to write the idea as an
+  effect.
+
+## 4. How an input list reaches Apple Home
+
+HA polls `/presets` every 5 min and `/status` every 30 s. When a panel's
+input list changes, HA's HomeKit rebuilds that TV by itself. When the change
+lands while the panel shows **No Response** (no held stream, e.g. the M4
+rebooting mid-install), HA skips the rebuild; a homelab automation catches
+that 2 min after the panel returns.
+
+A rebuild keeps the pairing, room, Home-view position and input names set in
+the Home app. Renaming a preset makes a new input, though, so a Home-app name
+on the old one does not carry over.
+
+## 5. Tapping an input
+
+HA re-reads the preset from `/presets`. If it has since become a bake, moved
+to the other panel or been deleted, HA stops with an error and nothing reaches
+the board. Otherwise HA sends `POST /p/<panel>/show {"preset": …}`, and the
+server answers `200` once the board reports the change.
+
+## Limits
+
+- **M4 full**: 12 files, or not enough `free_bytes`. Hermes then shows the
+  piece as a catalog bake (not an input) and asks what to drop. It never
+  drops a slot on its own.
+- **Slot names**: an install under an existing name replaces that slot
+  silently. Hermes checks `GET /p/m4/gifs` first.
+- **M4 firmware 0.15.0** keeps the slot *number* across a slot change, so
+  adding or dropping a file that sorts before the current one moves the
+  panel. Keep-by-name returns only after on-board heap measurement (TODO 17).
+
+## When a new visual doesn't show up
+
+Work down the chain; the first step that's wrong is the cause.
+
+```bash
+S=http://127.0.0.1:18080   # kubectl port-forward -n visuals svc/led-visualsgen 18080:8080
+curl -s $S/catalog/<id> | jq '{assets}'                     # both "m4" and "s3"?
+curl -s $S/presets | jq '.presets["<Name>"]'                # exists, right kind, right panel?
+curl -s $S/p/m4/gifs | jq '.slots[] | {name, on_board}'     # M4: slot on the board?
+curl -s $S/p/s3/status | jq '{current, now: .now.key}'      # what the board says it plays
+```
+
+- Asset missing for a panel → re-upload the GIF at that geometry.
+- Preset missing or wrong → fix it in the web UI or with `PUT /presets`.
+- `on_board: false` → the board hasn't fetched it yet; see README → Server
+  (led-visualsgen), the `/p/<panel>/gifs` rows.
+- All right here but not in the Home app → the HA side; see homelab
+  `docs/services/home-assistant-ledwall.md` → "Adding, renaming or removing a
+  preset".
