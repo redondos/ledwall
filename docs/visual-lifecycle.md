@@ -70,7 +70,8 @@ choice, 2026-10-26.
   many times it was shown. Read every 5 s from what each board reports, so it
   also sees the carousel moving by itself and every scene step. A board gone
   for more than 60 s counts as dark; a reconnect inside that does not, and
-  after a server restart nothing closes until the board is seen again.
+  in the first 5 min after a server restart a board not back yet closes
+  nothing.
 - **Flash writes**: every time it went into a board's flash: a served loop
   the board fetched (a `200` to its own request, which carries
   `X-Flash-Free`; the UI's thumbnails do not), a slot install (the board's
