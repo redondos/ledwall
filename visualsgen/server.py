@@ -73,6 +73,7 @@ import hashlib
 import io
 import json
 import os
+import contextlib
 import concurrent.futures
 import copy
 import random
@@ -2588,7 +2589,9 @@ class Provenance:
       shown     per panel, when it last came on and went off, from what the
                 panel reported (ShowTracker), and how many times;
       flash     how many times a board downloaded it into its own flash, and
-                how many bytes that cost — the wear the HARD RULE is about.
+                how many bytes that cost — the wear the HARD RULE is about;
+      attempts  uploads the server refused for their content (413/422):
+                how many before the first one that worked, and since.
     A delete forgets the record, so a new piece under an old id starts clean.
 
     `made`/`declared` are saved on the write. `shown`/`flash` change on their
@@ -2610,6 +2613,7 @@ class Provenance:
         self._dirty = False
         self._gen = 0
         self._written = 0
+        self._rejects: dict[str, dict] = {}
         self.items: dict[str, dict] = {}
 
     def start(self):
@@ -2681,7 +2685,34 @@ class Provenance:
                 return
             shown["times"] += 1
             shown["panels"][panel] = {"since": now, "until": None, "how": how}
+            # The first showing is never overwritten: "on the panel after"
+            # is measured to it, however often the piece comes round again.
+            shown.setdefault("first", {}).setdefault(panel, now)
             self._dirty = True
+
+    # Refusals for an id with no record yet are held in memory, bounded, and
+    # written only when that id first saves: a typo that never succeeds must
+    # not leave a record nothing can delete.
+    REJECTS_KEPT = 500
+
+    def rejected(self, kind: str, ident: str, status: int, error: str):
+        key = f"{kind}/{ident}"
+        lines = (error or "").strip().splitlines()
+        entry = {"at": _now_iso(), "status": status, "error": lines[0][:160] if lines else ""}
+        with self._lock:
+            rec = self.items.get(key)
+            if rec is not None and rec.get("made"):
+                a = rec.setdefault("attempts", {"before_first": 0, "after": 0})
+                a["after"] += 1
+                a["last"] = entry
+                self._dirty = True
+                return
+            held = self._rejects.pop(key, {"n": 0})
+            held["n"] += 1
+            held["last"] = entry
+            self._rejects[key] = held               # newest last
+            while len(self._rejects) > self.REJECTS_KEPT:
+                self._rejects.pop(next(iter(self._rejects)))
 
     def flashed(self, kind: str, ident: str, panel: str, nbytes: int):
         """A board downloaded this visual into its own flash."""
@@ -2702,7 +2733,13 @@ class Provenance:
         now = _now_iso()
         with self._lock:
             rec = self.items.setdefault(f"{kind}/{ident}", {})
-            made = rec.setdefault("made", {"created": now, "created_by": caller, "writes": 0})
+            made = rec.get("made")
+            if made is None:
+                made = rec["made"] = {"created": now, "created_by": caller, "writes": 0}
+                held = self._rejects.pop(f"{kind}/{ident}", None)
+                if held:
+                    rec["attempts"] = {"before_first": held["n"], "after": 0,
+                                       "last": held["last"]}
             made["updated"] = now
             made["updated_by"] = caller
             made["writes"] = made.get("writes", 0) + 1
@@ -2754,6 +2791,7 @@ class Provenance:
 
     def forget(self, kind: str, ident: str):
         with self._lock:
+            self._rejects.pop(f"{kind}/{ident}", None)
             snap = self._snapshot() if self.items.pop(f"{kind}/{ident}", None) is not None else None
         if snap:
             self._write(*snap)
@@ -2801,6 +2839,49 @@ def visual_on(store: "Store", catalog: Catalog) -> tuple[tuple[str, str] | None,
             return None, None
         return store.served_visual(), how
     return None, None                              # black
+
+
+def _when(iso: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(iso) if iso else None
+    except ValueError:
+        return None
+
+
+def timing_of(kind: str, made: dict | None, declared: dict | None,
+              shown: dict | None) -> dict | None:
+    """How long a visual took, from times that are real, never from a file's
+    mtime: asked (the author's asked_at, the message's own timestamp) to the
+    first save (the server's made.created), to the first time on a panel
+    (shown.first), and the first-to-last-write span. A figure whose two ends
+    are not both known, or are out of order, is None — a backfilled piece
+    made before the server kept records has no first save to measure to.
+    None for presets and scenes, which are saved the moment they are asked."""
+    if kind in ("preset", "scene"):
+        return None
+    made, said, shown = made or {}, declared or {}, shown or {}
+    asked, first, last = _when(said.get("asked_at")), _when(made.get("created")), \
+        _when(made.get("updated"))
+    firsts = [t for t in map(_when, (shown.get("first") or {}).values()) if t]
+    if not firsts and shown.get("times") == 1:
+        # 0.18.0 kept only the latest showing; with one showing it is the first.
+        firsts = [t for t in (_when(p.get("since")) for p in (shown.get("panels") or {}).values()) if t]
+    on_panel = min(firsts) if firsts else None
+
+    def span(a, b):
+        return round((b - a).total_seconds()) if a and b and b >= a else None
+
+    return {
+        "asked_at": said.get("asked_at"), "first_saved": made.get("created"),
+        "last_write": made.get("updated"), "writes": made.get("writes"),
+        "first_on_panel": on_panel.isoformat() if on_panel else None,
+        "took_s": span(asked, first),
+        # Only for a piece whose whole life was recorded: a first showing
+        # before its first recorded save is a counting gap, not a time.
+        "on_panel_after_s": span(asked, on_panel) if first and on_panel and on_panel >= first else None,
+        "refined_s": span(first, last) if (made.get("writes") or 0) > 1 else None,
+        "asked_after_first_save": bool(asked and first and asked > first),
+    }
 
 
 def visual_exists(kind: str, ident: str, catalog: Catalog, fx: dict,
@@ -4475,7 +4556,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, f"no effect {name!r}")
                 self._respond(200, path.read_bytes(), "text/x-python; charset=utf-8")
             elif self.command == "PUT":
-                info = self.effects.put(name, self._read_body(FX_MAX_BYTES))
+                with self._counting_refusals("fx", name):
+                    info = self.effects.put(name, self._read_body(FX_MAX_BYTES))
                 self.mirror.schedule()
                 self._made("fx", name)
                 # The push is itself the flash write: read back byte for byte.
@@ -5085,7 +5167,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_gif(path.read_bytes())
             elif self.command == "PUT":
                 data = self._read_body(max(p.cap for p in PANELS))
-                item = self.catalog.put_gif(item_id, data)
+                with self._counting_refusals("catalog", item_id):
+                    item = self.catalog.put_gif(item_id, data)
                 self.mirror.schedule()
                 self._made("catalog", item_id)
                 self._json(200, {"id": item_id,
@@ -5315,7 +5398,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, f"no live script {item_id!r}")
                 self._respond(200, path.read_bytes(), "text/x-python; charset=utf-8")
             elif self.command == "PUT":
-                info = self.scripts.put(item_id, self._read_body(live.SCRIPT_MAX_BYTES))
+                with self._counting_refusals("live", item_id):
+                    info = self.scripts.put(item_id, self._read_body(live.SCRIPT_MAX_BYTES))
                 self.mirror.schedule()
                 self._made("live", item_id)
                 self._json(200, info)
@@ -5454,6 +5538,18 @@ class Handler(BaseHTTPRequestHandler):
     def _exists(self, kind: str, ident: str) -> bool:
         return visual_exists(kind, ident, self.catalog, self.fx, self.scripts)
 
+    @contextlib.contextmanager
+    def _counting_refusals(self, kind: str, ident: str):
+        """An upload refused for its content (413 too big, 422 does not
+        decode / validate / render) is an attempt that did not work. A bad
+        name, a seed, a board that would not take it are not."""
+        try:
+            yield
+        except ApiError as exc:
+            if exc.status in (413, 422):
+                self.provenance.rejected(kind, ident, exc.status, exc.message)
+            raise
+
     def _info(self, kind: str, ident: str):
         """`/info/<kind>/<id>`: GET everything known about one visual — what
         it is, when and how it was made, what its author said about it, what
@@ -5546,6 +5642,8 @@ class Handler(BaseHTTPRequestHandler):
         out["used_by"] = self._used_by(kind, ident)
         out["shown"] = rec.get("shown")
         out["flash"] = rec.get("flash")
+        out["attempts"] = rec.get("attempts")
+        out["timing"] = timing_of(kind, out["made"], out["declared"], out["shown"])
         if out["origin"] == "user":
             out["review"] = self.mirror.review_of(kind, ident)
         elif out["origin"] == "seed" and kind in ("fx", "live", "catalog"):

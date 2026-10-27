@@ -85,6 +85,19 @@ choice, 2026-10-26.
   minute after boot and then hourly, so a merge or close on GitHub shows
   up without a write. That read never commits: only a write syncs, so a
   reset after a rejected PR stays reset.
+- **Timing** (0.19.0): *took* is asked (the author's `asked_at`, your
+  message's own timestamp) to the first save (the server's). *On the panel*
+  is asked to the first time a board showed it; the first showing per panel
+  is kept however often it comes round again. *Refined* is the first save to
+  the last write. Each figure appears only when both ends are real: never from
+  a file's time, never for a piece made before the server kept records (a
+  backfilled `asked_at` has no first save to measure to), never for presets
+  and scenes, and not when the reported ask is after the first save (a wrong
+  match, not a negative duration).
+- **Tries** (0.19.0): uploads the server refused for their content (413 too
+  big, 422 does not decode, validate or render) before the first one that
+  worked, and since. A bad name is not counted. Refusals for an id that has
+  never worked are held in memory only, so a typo leaves nothing behind.
 
 Seeds show their registry date and build notes. Pieces made before 0.17.0
 show only their file time, and shown/flash counts start at 0.18.0.

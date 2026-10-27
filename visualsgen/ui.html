@@ -1549,6 +1549,34 @@
           "No preset or scene names it. Apple Home lists presets as inputs, so it is not one of them."));
       }
 
+      /* Timing is shown only from times that are real (the author's asked_at,
+         the server's writes and sightings); the server leaves out any figure
+         whose two ends it does not have. */
+      const t = d.timing;
+      const at = d.attempts;
+      if (t) {
+        const tries = at && at.before_first
+          ? at.before_first + " refused before the first that worked"
+            + (at.last ? " (last: " + at.last.status + " " + at.last.error + ")" : "")
+          : "";
+        const pairs = [
+          ["took", t.took_s != null ? fmtDur(t.took_s) + ", asked to first saved" : ""],
+          ["on the panel", t.on_panel_after_s != null ? fmtDur(t.on_panel_after_s) + " after it was asked" : ""],
+          ["refined", t.refined_s > 0 ? "over " + fmtDur(t.refined_s) + ", " + t.writes + " writes" : ""],
+          ["tries", tries],
+          ["refused since", at && at.after ? String(at.after) : ""],
+        ];
+        if (rows("Timing", pairs)) {
+          if (t.asked_after_first_save) {
+            host.appendChild(el("p", "said",
+              "The reported ask time is after the first save, so there is no \u201ctook\u201d."));
+          } else if (t.took_s != null) {
+            host.appendChild(el("p", "said",
+              "Asked is the author's report of your message's time; the rest is the server's."));
+          }
+        }
+      }
+
       /* Counted from 0.18.0 on: a "never" here means "not since then". */
       const sh = d.shown;
       const on = [];
@@ -2066,6 +2094,21 @@
   /* Exact under a kilobyte, where "0.0 KB" would hide a 25-byte file. */
   function fmtSize(n) {
     return Number(n) < 1024 ? Math.round(Number(n) || 0) + " bytes" : fmtKb(n);
+  }
+
+  /* 45 s, 4 min 12 s, 2 h 5 min, 3 d 4 h: two units at most. */
+  function fmtDur(s) {
+    s = Math.max(0, Math.round(Number(s) || 0));
+    const parts = [[86400, "d"], [3600, "h"], [60, "min"], [1, "s"]];
+    const out = [];
+    for (const [n, u] of parts) {
+      if (s >= n || (u === "s" && !out.length)) {
+        out.push(Math.floor(s / n) + " " + u);
+        s %= n;
+      }
+      if (out.length === 2) break;
+    }
+    return out.join(" ");
   }
 
   /* A slot source is something the library can reproduce: a stored piece at

@@ -1396,6 +1396,65 @@ def test_asked_at_is_an_aware_iso_time_normalised_to_utc(server):
         jcall(server, "DELETE", "/catalog/asked-at")
 
 
+def test_timing_uses_only_real_ends(server):
+    t = server.mod.timing_of
+    made = {"created": "2026-10-27T10:04:00+00:00", "updated": "2026-10-27T10:30:00+00:00",
+            "writes": 4}
+    asked = {"asked_at": "2026-10-27T10:00:00+00:00"}
+    shown = {"times": 3, "panels": {"s3": {"since": "2026-10-27T12:00:00+00:00"}},
+             "first": {"s3": "2026-10-27T10:06:00+00:00", "m4": "2026-10-27T11:00:00+00:00"}}
+    r = t("live", made, asked, shown)
+    assert r["took_s"] == 240 and r["on_panel_after_s"] == 360 and r["refined_s"] == 1560
+    assert r["first_on_panel"] == "2026-10-27T10:06:00+00:00"     # the first, not the latest
+    # a backfilled piece from before records were kept: no first save, no "took"
+    assert t("catalog", None, asked, shown)["took_s"] is None
+    assert t("catalog", None, asked, shown)["on_panel_after_s"] is None
+    # an ask time after the first save is a wrong match, not a negative duration
+    late = t("live", made, {"asked_at": "2026-10-27T10:10:00+00:00"}, None)
+    assert late["took_s"] is None and late["asked_after_first_save"] is True
+    # 0.18.0 kept only the latest showing: with one showing it is the first
+    one = {"times": 1, "panels": {"m4": {"since": "2026-10-27T10:05:00+00:00"}}}
+    assert t("catalog", made, asked, one)["on_panel_after_s"] == 300
+    assert t("preset", made, asked, shown) is None
+
+
+def test_first_showing_survives_later_ones(server):
+    prov = server.mod.Provenance(server.presets_path.parent / "first-showing.json")
+    prov.on_panel("s3", ("fx", "ripples"), "reported by the board")
+    first = prov.get("fx", "ripples")["shown"]["first"]["s3"]
+    time.sleep(1.1)
+    prov.on_panel("s3", None, None)
+    prov.on_panel("s3", ("fx", "ripples"), "reported by the board")
+    shown = prov.get("fx", "ripples")["shown"]
+    assert shown["times"] == 2 and shown["first"]["s3"] == first
+    assert shown["panels"]["s3"]["since"] > first
+
+
+BROKEN_SCRIPT = b'"""Broken: raises on import."""\nraise RuntimeError("not today")\n'
+
+
+def test_refused_uploads_count_as_attempts_and_typos_leave_nothing(server):
+    prov = server.mod.Handler.provenance
+    hdr = {"Content-Type": "text/x-python"}
+    for _ in range(2):
+        assert call(server, "PUT", "/live/tries.py", BROKEN_SCRIPT, hdr)[0] == 422
+    assert prov.get("live", "tries") is None              # nothing on disk while it never worked
+    assert call(server, "PUT", "/live/tries.py", GOOD_SCRIPT, hdr)[0] == 200
+    a = _info(server, "live", "tries")["attempts"]
+    assert a["before_first"] == 2 and a["after"] == 0 and a["last"]["status"] == 422
+    assert call(server, "PUT", "/live/tries.py", BROKEN_SCRIPT, hdr)[0] == 422
+    assert _info(server, "live", "tries")["attempts"]["after"] == 1
+    # a bad name is not an attempt at a visual
+    assert call(server, "PUT", "/live/Bad%20Name.py", GOOD_SCRIPT, hdr)[0] == 400
+    assert "live/Bad Name" not in prov._rejects
+    # a typo that never works stays in memory only, and a delete forgets both
+    call(server, "PUT", "/live/tires.py", BROKEN_SCRIPT, hdr)
+    assert "live/tires" in prov._rejects and prov.get("live", "tires") is None
+    assert jcall(server, "DELETE", "/live/tries")[0] == 200
+    assert prov.get("live", "tries") is None
+    prov._rejects.pop("live/tires", None)
+
+
 
 def test_the_mirror_collects_sources_and_only_sourceless_pixels(server):
     """What reaches git: every authored .py at the path it would occupy in the
