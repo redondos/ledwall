@@ -28,6 +28,7 @@ from ulab import numpy as np
 
 SIZE = 32
 FPS = 20
+WARMUP_S = 10  # skip the initial seed rings in slot bakes
 STEPS = 1  # simulation steps per frame; 2 halves the fps, doubles the pace
 
 # Feed/kill in the "mitosis" corner: spots that split, crawl and never settle.
@@ -37,7 +38,8 @@ DU = 0.16
 DV = 0.08
 V_SCALE = 300.0  # ridges sit around 0.3-0.8; the clip in frame() takes overshoot
 DEAD_V = 0.02  # max(V) below this = the reaction died out; reseed
-CHECK_EVERY = 100  # frames between death checks (np.max is a full pass)
+MOTION_MIN = 0.05  # RMS V change between checks; below this is nearly static
+CHECK_EVERY = 100  # frames between death/motion checks
 PEAK = 255  # brightest channel value in the palette
 
 KNOBS = {  # fx/README.md: KEY -> (min, max, step, scope, help)
@@ -72,11 +74,12 @@ class GrayScott:
         self.n = size
         self.U = np.ones((size, size), dtype=np.float)
         self.V = np.zeros((size, size), dtype=np.float)
-        # Scratch: Laplacians, a general temporary, and the index frame.
-        # Allocated once; see the module docstring for why that matters.
+        # Scratch: Laplacians, a general temporary, the last watchdog snapshot,
+        # and the index frame. Allocated once; see above why that matters.
         self.Lu = np.zeros((size, size), dtype=np.float)
         self.Lv = np.zeros((size, size), dtype=np.float)
         self.T = np.zeros((size, size), dtype=np.float)
+        self.checked_V = np.zeros((size, size), dtype=np.float)
         self.idx = np.zeros((size, size), dtype=np.uint8)
         self.frames = 0
         self.seed()
@@ -96,6 +99,8 @@ class GrayScott:
         for y in range(n):
             for x in range(n):
                 self.U[y, x] -= random.random() * 0.05
+        self.checked_V *= 0.0
+        self.checked_V += self.V
 
     def lap(self, a, L):
         """5-point Laplacian of a into L, in place. The border stays 0: no
@@ -136,9 +141,19 @@ class GrayScott:
         for _ in range(STEPS):
             self.step()
         self.frames += 1
-        if self.frames % CHECK_EVERY == 0 and np.max(self.V) < DEAD_V:
-            print("fx: gray_scott died out; reseeding")
-            self.seed()
+        if self.frames % CHECK_EVERY == 0:
+            T = self.T
+            T *= 0.0
+            T += self.V
+            T -= self.checked_V
+            T *= T
+            motion = math.sqrt(float(np.mean(T)))
+            if np.max(self.V) < DEAD_V or motion < MOTION_MIN:
+                print("fx: gray_scott died out or stalled; reseeding")
+                self.seed()
+            else:
+                self.checked_V *= 0.0
+                self.checked_V += self.V
         T = self.T
         T *= 0.0
         T += self.V

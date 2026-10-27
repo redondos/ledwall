@@ -111,6 +111,12 @@ Colourising and scaling happen in C (`display.refresh`, ~12 ms for a dirty
 raises mid-run is dropped from the lap like an undecodable gif, and the
 module is unloaded (`sys.modules` + `gc.collect()`) when the slot ends.
 
+`gray_scott` also checks every 100 frames for a stalled reaction, not just a
+dead one: a stationary border ridge keeps `max(V)` high after visible motion
+has stopped, so the watchdog compares RMS `V` change against a saved snapshot
+and reseeds below `MOTION_MIN` (#1446). Its `WARMUP_S = 10` keeps slot bakes
+past the initial seed rings.
+
 ## Simulating off-board
 
 `ledwall/fxsim.py` runs the same modules under CPython + numpy: `ulab.numpy`

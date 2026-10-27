@@ -52,6 +52,21 @@ def test_animates(sim):
     assert s["moving"] >= 0.9, s
 
 
+def test_gray_scott_keeps_moving_after_the_initial_transient():
+    """A nonzero V ridge can outlive all visible motion (#1446). Measure the
+    rendered frames, not just the reaction's max(V), well past that trap."""
+    s = fxsim.Sim("gray_scott", seed=1)
+    prev = s.rgb().astype(np.int16)
+    deltas = []
+    for _ in range(1599):
+        px = s.rgb().astype(np.int16)
+        deltas.append(float(np.abs(px - prev).mean()))
+        prev = px
+    for start in (400, 800, 1200, 1400):
+        motion = np.mean(deltas[start:start + 200])
+        assert motion > 0.02, (start, motion)
+
+
 def test_palette_has_true_black(sim):
     # Dead water (ripples CALM=128), dead reaction, empty sky all render
     # fully off, not dim: at least one palette entry must be exactly black.
