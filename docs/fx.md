@@ -9,9 +9,9 @@ only on sparse moving structure:
 
 | Module | What | Grid | Measured |
 |---|---|---|---|
-| `gray_scott.py` | reaction-diffusion on a 64×64 torus, chaotic band (F 0.018 / K 0.051): spots and arcs that crawl, split and merge and never settle | 64×64 | 9–10.6 fps |
-| `ripples.py` | raindrop rings + slow travelling waves on black water, slope-lit | 64×64 | 13 fps |
-| `aurora.py` | green→teal→violet curtains swaying low over black | 64×64 | 11 fps |
+| `gray_scott.py` | reaction-diffusion on a 64×64 torus, chaotic band (F 0.018 / K 0.051): spots and arcs that crawl, split and merge and never settle | 64×64 | 9–13 fps |
+| `ripples.py` | raindrop rings + slow travelling waves on black water, slope-lit | 64×64 | 14 fps |
+| `aurora.py` | green→teal→violet curtains swaying low over black | 64×64 | 14 fps |
 
 ```sh
 # USB attached (Mac owns the flash):
@@ -194,7 +194,12 @@ Two consequences:
   eight rows at a time through views
   bound once in `start()` (`for dst, src in chunks: dst[:] = src`, 512 B
   temporaries) made 4 of 4 starts hold 9–10.6 fps. `ripples` and `aurora`
-  still use the single conversion and were not re-measured across starts.
+  use the same single conversion and do **not** show it: four `ctl fx` starts
+  each (2026-10-27) held 14.0–14.6 fps with no slow start, so it is not a
+  rule that every effect needs chunking — measure across starts, since one
+  start looks like the other until it doesn't. (`gray_scott`'s fps also read
+  9.4–10.8 in a 60 s carousel-started capture and 11.4–12.8 in the four
+  `ctl` starts; the gap is unexplained.)
   Likewise `L[1:, :] += a[:-1, :]` (subscript form) costs 11.7 ms in the REPL;
   `x += y` on a view bound to a variable 0.4–0.8 ms in `code.py`. Small allocations
   (64-float rows, slice objects) cost nothing measurable. Also: ndarrays have
