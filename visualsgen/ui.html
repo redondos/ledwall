@@ -48,6 +48,8 @@
                                       to come and get it
     DELETE /p/<panel>/gifs/<name>     drop one from the flash
     GET  /p/<panel>/gifs/<n>.gif      a slot's own bytes, as a thumbnail
+    GET  /info/<kind>/<id>            the (i) dialog: when and how it was made,
+                                      what its author said, what uses it
 
   Deliberately NOT used: GET /p/<panel>/stream. That is the device push
   channel and the server holds it open in a handler thread; a browser tab left
@@ -363,22 +365,22 @@
 
   /* A bottom sheet, not a centred modal: this is driven one-handed from a
      couch, and the thumb is at the bottom of the phone. */
-  #sheet { position: fixed; inset: 0; z-index: 10; display: flex;
+  #sheet, #info { position: fixed; inset: 0; z-index: 10; display: flex;
            align-items: flex-end; justify-content: center; }
-  #sheet[hidden] { display: none; }
-  #sheet .back { position: absolute; inset: 0; background: rgba(0, 0, 0, .7); }
-  #sheet .body {
+  #sheet[hidden], #info[hidden] { display: none; }
+  #sheet .back, #info .back { position: absolute; inset: 0; background: rgba(0, 0, 0, .7); }
+  #sheet .body, #info .body {
     position: relative; width: 100%; max-width: 520px;
     max-height: 92vh; overflow: auto;
     background: var(--bg); border-top: 1px solid var(--line);
     padding: 14px 14px 20px;
   }
   @media (min-width: 560px) {
-    #sheet { align-items: center; }
-    #sheet .body { border: 1px solid var(--line); border-radius: 2px; }
+    #sheet, #info { align-items: center; }
+    #sheet .body, #info .body { border: 1px solid var(--line); border-radius: 2px; }
   }
-  #sheet .shead { display: flex; align-items: baseline; gap: 10px; }
-  #sheet h2 { font-size: 20px; font-weight: 600; margin: 0; flex: 1 1 auto; }
+  #sheet .shead, #info .shead { display: flex; align-items: baseline; gap: 10px; }
+  #sheet h2, #info h2 { font-size: 20px; font-weight: 600; margin: 0; flex: 1 1 auto; }
   #sheet .doc { font-size: 13px; color: var(--mut); margin: 4px 0 12px; }
   #sheet-view { width: 180px; aspect-ratio: 1; background: #000; margin: 0 auto 12px; }
   #sheet-view img { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
@@ -409,6 +411,38 @@
     font-size: 12px; margin: 8px 0; padding: 8px; overflow-x: auto;
     border-left: 1px solid var(--line); white-space: pre;
   }
+
+  /* ---------------------------------------------------------------- info */
+
+  /* The (i) on a tile: a sibling of the tile's own button, laid over the
+     picture's corner, so asking about a visual is never showing it. */
+  .tilebox { position: relative; }
+  .ibtn {
+    position: absolute; top: 9px; right: 9px; z-index: 1;
+    width: 24px; height: 24px; border-radius: 50%;
+    border: 1px solid var(--line); background: rgba(12, 12, 13, .75);
+    color: var(--mut); font: italic 600 13px/22px Georgia, serif;
+    padding: 0; cursor: pointer; text-align: center;
+  }
+  .ibtn:hover, .ibtn:focus-visible { color: var(--ink); border-color: var(--sel); }
+  #info .sub { font-size: 13px; color: var(--mut); margin: 4px 0 4px; }
+  #info h3 { font-size: 13px; font-weight: 600; margin: 16px 0 6px; }
+  #info dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px;
+             margin: 0; font-size: 13px; }
+  #info dt { color: var(--mut); }
+  #info dd { margin: 0; overflow-wrap: anywhere; }
+  #info .said { font-size: 12px; color: var(--mut); margin: 6px 0 0; }
+  #info .prompt {
+    margin: 8px 0 0; padding: 6px 0 6px 10px; border-left: 1px solid var(--sel);
+    font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  #info details > summary { font-size: 13px; color: var(--mut); cursor: pointer; padding: 4px 0; }
+  #info details .md { font-size: 13px; line-height: 1.5; }
+  #info .md-p, #info .md-list { margin: 8px 0; }
+  #info .md-list { padding-left: 18px; }
+  #info a { color: var(--ink); }
+  #info .md-pre { font-size: 12px; margin: 8px 0; padding: 8px; overflow-x: auto;
+                  border-left: 1px solid var(--line); white-space: pre; }
 
   .knob { margin-top: 14px; }
   .knob .top { display: flex; align-items: baseline; gap: 8px; }
@@ -490,6 +524,18 @@
       <button class="link" id="sheet-save-cancel" type="button">cancel</button>
     </div>
     <p id="sheet-said" role="status" aria-live="polite"></p>
+  </div>
+</div>
+
+<!-- What is known about one visual: GET /info/<kind>/<id>, rebuilt per open. -->
+<div id="info" hidden>
+  <div class="back" id="info-back"></div>
+  <div class="body" role="dialog" aria-modal="true" aria-labelledby="info-title" tabindex="-1">
+    <div class="shead">
+      <h2 id="info-title"></h2>
+      <button class="link" id="info-close" type="button">close</button>
+    </div>
+    <div id="info-body"></div>
   </div>
 </div>
 
@@ -1265,7 +1311,7 @@
   /* --------------------------------------------------------------- tiles */
 
   function tile(opts) {
-    const wrap = el("div");
+    const wrap = el("div", "tilebox");
     const b = el("button", "tile");
     b.type = "button";
     b.dataset.current = opts.current ? "1" : "0";
@@ -1311,7 +1357,198 @@
     }
     wrap.appendChild(b);
     if (opts.under) wrap.appendChild(opts.under);
+    if (opts.info) wrap.appendChild(infoButton(opts.info.kind, opts.info.id, opts.title));
     return wrap;
+  }
+
+  /* --------------------------------------------------------------- info
+
+     Where a visual came from. The server keeps two halves and so does this
+     dialog: what it saw (when each write arrived, and who connected — a pod
+     it can name by reverse DNS, the web host, a port-forward) and what the
+     author reported afterwards (agent, model, the prompt). Only the first is
+     evidence, and the dialog says which is which. */
+
+  const KIND_WORDS = {
+    catalog: "library GIF", fx: "on-board effect", live: "live script",
+    pattern: "built-in pattern", preset: "preset", scene: "scene",
+  };
+  let infoOpen = null;
+
+  /* A flash slot was cut from a library piece, a live script or a pattern;
+     its info is that source's. */
+  function slotInfo(src) {
+    return src && KIND_WORDS[src.kind] && src.name ? { kind: src.kind, id: src.name } : null;
+  }
+
+  function infoButton(kind, id, title) {
+    const b = el("button", "ibtn", "i");
+    b.type = "button";
+    b.title = "where this came from";
+    b.setAttribute("aria-label", "about " + (title || id));
+    b.addEventListener("click", () => openInfo(kind, id));
+    return b;
+  }
+
+  function when(iso) {
+    const t = Date.parse(iso || "");
+    if (!isFinite(t)) return "";
+    return new Date(t).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })
+      + " (" + ago(iso) + ")";
+  }
+
+  async function openInfo(kind, id) {
+    closeInfo();
+    const s = { origin: document.activeElement, onKey: null };
+    infoOpen = s;
+    $("info-title").textContent = id;
+    const body = $("info-body");
+    body.textContent = "";
+    body.appendChild(el("p", "sub", "loading \u2026"));
+    $("info").hidden = false;
+    s.onKey = (ev) => {
+      if (ev.key === "Escape") { ev.preventDefault(); closeInfo(); }
+    };
+    document.addEventListener("keydown", s.onKey, true);
+    $("info").querySelector(".body").focus();
+    const r = await api("/info/" + encodeURIComponent(kind) + "/" + encodeURIComponent(id),
+      null, LIST_TIMEOUT_MS);
+    if (infoOpen !== s) return;          // closed, or another one opened, meanwhile
+    body.textContent = "";
+    if (!r || !r.ok) {
+      body.appendChild(el("p", "sub", r ? (r.body.error || "HTTP " + r.status)
+        : "no reply from the server"));
+      return;
+    }
+    paintInfo(body, r.body);
+  }
+
+  function closeInfo() {
+    const s = infoOpen;
+    if (!s) return;
+    infoOpen = null;
+    document.removeEventListener("keydown", s.onKey, true);
+    $("info").hidden = true;
+    $("info-body").textContent = "";
+    if (s.origin && s.origin.isConnected) s.origin.focus();
+  }
+
+  function paintInfo(host, d) {
+    const f = d.facts || {};
+    $("info-title").textContent = d.title || d.id;
+    const origin = d.origin === "seed" ? "ships with the image (the repo's seed set)"
+      : d.origin === "builtin" ? "built into the server" : "made on this server";
+    host.appendChild(el("p", "sub",
+      [KIND_WORDS[d.kind] || d.kind, d.id, origin].join(" \u00b7 ")));
+
+    /* A titled list of label/value rows; empty values are dropped, and an
+       all-empty list is not drawn at all. */
+    const rows = (title, pairs) => {
+      const list = pairs.filter((p) => p && p[1] !== undefined && p[1] !== null && p[1] !== "");
+      if (!list.length) return false;
+      if (title) host.appendChild(el("h3", null, title));
+      const dl = el("dl");
+      list.forEach(([k, v]) => {
+        dl.appendChild(el("dt", null, k));
+        const dd = el("dd");
+        if (v instanceof Node) dd.appendChild(v); else dd.textContent = String(v);
+        dl.appendChild(dd);
+      });
+      host.appendChild(dl);
+      return true;
+    };
+    const notesBox = (label, text) => {
+      const det = el("details");
+      det.appendChild(el("summary", null, label));
+      renderMd(det.appendChild(el("div", "md")), text);
+      host.appendChild(det);
+    };
+
+    const m = d.made;
+    if (m) {
+      const by = m.created_by || {};
+      const pairs = [["created", when(m.created)], ["by", by.label]];
+      if (m.updated && m.updated !== m.created) {
+        pairs.push(["last changed", when(m.updated)]);
+        const later = m.updated_by || {};
+        if (later.label && later.label !== by.label) pairs.push(["changed by", later.label]);
+      }
+      pairs.push(["writes", m.writes], ["client", by.user_agent]);
+      rows("Made", pairs);
+    } else if (d.file_time) {
+      rows("Made", [["file written", when(d.file_time)],
+        ["by", "not recorded \u2014 made before this server kept a history"]]);
+    } else if (d.origin === "seed") {
+      rows("Made", [["created", f.created_date || "not recorded"],
+        ["by", "the ledwall repo; its git history has the rest"]]);
+    } else if (d.origin === "builtin") {
+      rows("Made", [["source", f.source]]);
+    }
+
+    const a = d.declared;
+    if (a) {
+      host.appendChild(el("h3", null, "What its author says"));
+      rows(null, [["agent", a.agent], ["model", a.model], ["asked on", a.asked_on],
+        ["session", a.session]]);
+      if (a.prompt) host.appendChild(el("blockquote", "prompt", a.prompt));
+      if (a.notes) notesBox("the author's notes", a.notes);
+      /* The connection is named only when it is not the one that made the
+         piece: that difference is the thing worth noticing. */
+      const maker = d.made && d.made.created_by ? d.made.created_by.label : "";
+      const from = a.by && a.by.label && a.by.label !== maker ? " from " + a.by.label : "";
+      host.appendChild(el("p", "said", "Reported" + from + " " + when(a.at)
+        + ". The server cannot check this part."));
+    } else if (d.origin === "user") {
+      host.appendChild(el("h3", null, "What its author says"));
+      host.appendChild(el("p", "said", "Nothing \u2014 no prompt or model was reported for this one."));
+    }
+    if (d.notes) notesBox("build notes", d.notes);
+
+    if (d.kind === "preset") {
+      const spec = f.spec || {};
+      rows("Preset", [["shows", [spec.kind, spec.name].filter(Boolean).join(" ")],
+        ["knobs", spec.knobs && Object.keys(spec.knobs).length ? JSON.stringify(spec.knobs) : ""],
+        ["panel", spec.panel || "either"], ["saved", when(f.saved_at)]]);
+    } else if (d.kind === "scene") {
+      const steps = f.steps || [];
+      rows("Scene", [["shows", steps.map((st) => st.kind + " " + st.name
+          + (st.seconds ? " (" + clock(st.seconds) + ")" : "")).join(", ")],
+        ["one lap", clock(f.seconds || 0)],
+        ["order", (f.shuffle ? "shuffled" : "in order") + (f.loop === false ? ", once" : ", loops")],
+        ["saved", when(f.saved_at)]]);
+    } else {
+      const file = [];
+      Object.keys(f.assets || {}).sort().forEach((pid) => {
+        const x = f.assets[pid];
+        file.push([panelOf(pid).label || pid, x.geometry + " \u00b7 " + fmtSize(x.bytes)]);
+      });
+      file.push(["geometry", f.geometry]);
+      if (f.frames) file.push(["frames", f.frames + (f.fps ? " at " + f.fps + " fps" : "")]);
+      else file.push(["fps", f.fps]);
+      if (typeof f.seconds === "number") file.push(["one loop", fmtSeconds(f.seconds) + " s"]);
+      file.push(["colours", f.colors],
+        ["knobs", (f.knobs || []).join(", ")], ["runs on", f.runs_on]);
+      if (d.source_url) {
+        const link = el("a", null, "view" + (f.source_bytes ? " (" + fmtSize(f.source_bytes) + ")" : ""));
+        link.href = d.source_url;
+        link.target = "_blank";
+        link.rel = "noopener";
+        file.push(["source", link]);
+      }
+      file.push(["description", f.description], ["tags", (f.tags || []).join(", ")],
+        ["does", f.doc]);
+      rows("The visual", file);
+
+      /* A preset is what Apple Home lists as an input, so "no preset" is
+         also "not on the TV's input list". */
+      const u = d.used_by || {};
+      if (!rows("Used by", [["presets", (u.presets || []).join(", ")],
+                            ["scenes", (u.scenes || []).join(", ")]])) {
+        host.appendChild(el("h3", null, "Used by"));
+        host.appendChild(el("p", "said",
+          "No preset or scene names it. Apple Home lists presets as inputs, so it is not one of them."));
+      }
+    }
   }
 
   function panelAr(id) {
@@ -1469,6 +1706,7 @@
         meta: s.doc || "",
         current: s.current,
         under: under,
+        info: { kind: "fx", id: s.name },
         onShow: () => postShow(id, { kind: "fx", name: s.name }, s.name),
       }));
     });
@@ -1502,6 +1740,7 @@
           meta: [secs, tags].filter(Boolean).join(" \u00b7 "),
           current: s.current,
           under: under,
+          info: { kind: "catalog", id: s.name },
           onShow: () => postShow(id, { kind: "catalog", name: s.name },
             s.title || s.name),
         }));
@@ -1529,6 +1768,7 @@
             title: cid ? (state.catalog.get(cid).name) : s.name,
             meta: "in the board's flash",
             current: s.current,
+            info: cid ? { kind: "catalog", id: cid } : null,
             onShow: () => postShow(id, { kind: "gif", name: s.name }, s.name),
           }));
         } else if (s.kind === "server") {
@@ -1724,6 +1964,7 @@
             .join(" \u00b7 "),
           current: !!(entry && entry.current),
           under: under,
+          info: slotInfo(s.source),
           /* Only a file the board actually holds can be played; asking for a
              pending one names a slot its carousel does not know. */
           onShow: s.on_board && entry
@@ -1760,6 +2001,7 @@
           meta: "on the board, not put there by the server",
           current: !!u.current,
           under: under,
+          info: cid ? { kind: "catalog", id: cid } : null,
           onShow: () => postShow(id, { kind: "gif", name: u.name }, u.name),
         }));
       });
@@ -1771,6 +2013,11 @@
   function fmtKb(n) {
     const kb = (Number(n) || 0) / 1024;
     return (kb > 0 && kb < 10 ? kb.toFixed(1) : String(Math.round(kb))) + " KB";
+  }
+
+  /* Exact under a kilobyte, where "0.0 KB" would hide a 25-byte file. */
+  function fmtSize(n) {
+    return Number(n) < 1024 ? Math.round(Number(n) || 0) + " bytes" : fmtKb(n);
   }
 
   /* A slot source is something the library can reproduce: a stored piece at
@@ -2089,6 +2336,7 @@
         meta: PATTERN_WORDS[s.name] || "",
         current: s.current,
         under: under,
+        info: { kind: "pattern", id: s.name },
         /* Every other pattern bakes with its defaults on a tap. */
         onShow: needsText ? null
           : () => postShow(id, { kind: "pattern", name: s.name }, s.name),
@@ -2153,6 +2401,7 @@
           meta: PATTERN_WORDS[s.name] || "",
           current: s.current,
           under: box,
+          info: { kind: "pattern", id: s.name },
           onShow: needsText ? null
             : () => runStream(id, "stream", s.name, null),
         }));
@@ -2173,6 +2422,7 @@
           meta: s.doc || "",
           current: s.current,
           under: tuneRow({ kind: "stream", name: s.name }),
+          info: { kind: "fx", id: bare },
           onShow: () => runStream(id, "stream", s.name, null),
         }));
       });
@@ -2198,6 +2448,7 @@
           meta: s.doc || "",
           current: s.current,
           under: tuneRow({ kind: "live", name: s.name }, kill),
+          info: { kind: "live", id: s.name },
           onShow: () => runStream(id, "live", s.name, null),
         });
         g.appendChild(node);
@@ -2516,6 +2767,7 @@
         meta: presetMeta(spec),
         current: false,
         under: under,
+        info: { kind: "preset", id: name },
         onShow: () => postShow(id, { preset: name }, name),
       }));
     });
@@ -2836,6 +3088,7 @@
     };
     verb("play", () => sceneCommand(id, { scene: name }, name + " is playing"));
     verb("edit", () => editScene(name));
+    verb("info", () => openInfo("scene", name));
     verb(state.armed === "scene:" + name ? "delete again to confirm" : "delete",
       () => deleteScene(id, name));
     return row;
@@ -3805,6 +4058,8 @@
 
   $("sheet-close").addEventListener("click", closeSheet);
   $("sheet-back").addEventListener("click", closeSheet);
+  $("info-close").addEventListener("click", closeInfo);
+  $("info-back").addEventListener("click", closeInfo);
   $("sheet-show").addEventListener("click", showFromSheet);
   $("sheet-reset").addEventListener("click", resetKnobs);
   $("sheet-saveas").addEventListener("click", openSaveAs);

@@ -73,10 +73,12 @@ import hashlib
 import io
 import json
 import os
+import concurrent.futures
 import copy
 import random
 import re
 import shutil
+import socket
 import threading
 import time
 import traceback
@@ -545,6 +547,9 @@ class Catalog:
             "assets": {pid: {"bytes": p.stat().st_size, "etag": self.etag_of(p)}
                        for pid, p in assets.items()},
             "_paths": assets,
+            # The author's build notes: long, so they stay out of GET /catalog
+            # and are served by GET /info/catalog/<id>.
+            "_notes": raw.get("notes") or "",
         }
 
     def etag_of(self, path: Path) -> str:
@@ -610,9 +615,11 @@ class Catalog:
         root.mkdir(parents=True, exist_ok=True)
         patterns = []
         for it in sorted(self._user_items.values(), key=lambda it: it["id"]):
-            patterns.append({k: it[k] for k in ("id", "name", "description", "tags",
-                                                 "created", "seconds", "fps", "frames",
-                                                 "colors")})
+            row = {k: it[k] for k in ("id", "name", "description", "tags",
+                                      "created", "seconds", "fps", "frames", "colors")}
+            if it["_notes"]:
+                row["notes"] = it["_notes"]
+            patterns.append(row)
         _write_atomic(root / "registry.json",
                       json.dumps({"_comment": "led-visualsgen writable catalog; seed set "
                                               "is baked into the image", "patterns": patterns},
@@ -656,7 +663,8 @@ class Catalog:
                    "description": prev.get("description", ""), "tags": prev.get("tags", []),
                    "created": prev.get("created") or _now_iso()[:10],
                    "seconds": round(millis / 1000.0, 3), "fps": round(frames * 1000 / millis, 1) if millis else None,
-                   "frames": frames, "colors": len(im.getpalette() or []) // 3 or None}
+                   "frames": frames, "colors": len(im.getpalette() or []) // 3 or None,
+                   "notes": prev.get("_notes", "")}
             self._user_items[item_id] = self._entry(root, raw, "user")
             self._save_user_registry()
             log(f"[catalog] {item_id}: {panel_id} asset {len(data)} bytes, {frames} frames"
@@ -695,12 +703,14 @@ class Catalog:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     if not dst.exists():
                         _write_atomic(dst, path.read_bytes())
-                prev = self._entry(root, {k: seed[k] for k in ("id", "name", "description",
-                                                              "tags", "created", "seconds",
-                                                              "fps", "frames", "colors")},
+                prev = self._entry(root, {**{k: seed[k] for k in ("id", "name", "description",
+                                                                 "tags", "created", "seconds",
+                                                                 "fps", "frames", "colors")},
+                                          "notes": seed["_notes"]},
                                    "user")
             raw = {k: prev[k] for k in ("id", "name", "description", "tags", "created",
                                         "seconds", "fps", "frames", "colors")}
+            raw["notes"] = prev["_notes"]
             if name is not None:
                 raw["name"] = name.strip()
             if "description" in meta:
@@ -2325,6 +2335,185 @@ class Scenes:
             self._save()
 
 
+# ---- where a visual came from -------------------------------------------------
+
+# The things a client can author, and so the things that have a history here.
+# Patterns are code in ledwall.gen and have none to record.
+INFO_WRITABLE = ("catalog", "fx", "live", "preset", "scene")
+INFO_KINDS = INFO_WRITABLE + ("pattern",)
+# What an author may say about its own work, and how much of it.
+INFO_DECLARED = {"agent": 48, "model": 120, "asked_on": 120, "session": 120,
+                 "prompt": 8000, "notes": 8000}
+INFO_MAX_BYTES = 64 * 1024
+# The namespaces allowed to write here, by the name the owner calls them.
+CALLER_NAMES = {"hermes": "ohmniscient", "agent-b": "Resident B",
+                "agent-reader": "reader-agent", "home-assistant": "Home Assistant"}
+_POD_PTR = re.compile(r"[0-9a-f-]+\.([a-z0-9-]+)\.([a-z0-9-]+)\.svc\.cluster\.local\.?")
+# Positive answers live a minute (a pod IP can be reused after a restart);
+# "no such name" half that; a lookup that did not answer is never cached.
+_PTR_TTL_S = {True: 60.0, False: 30.0}
+_PTR_TIMEOUT_S = 1.0
+_ptr_cache: dict[str, tuple[float, str | None]] = {}
+_ptr_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="ptr")
+
+
+def _lookup_ptr(address: str) -> str | None:
+    try:
+        return socket.gethostbyaddr(address)[0]
+    except socket.herror:          # answered: no name for this address
+        return None
+
+
+def _ptr(address: str) -> tuple[str | None, bool]:
+    """The caller's reverse-DNS name and whether DNS answered at all. In the
+    cluster a pod behind a Service answers as
+    `10-1-2-3.<service>.<ns>.svc.cluster.local`, which is how a write can be
+    attributed without trusting the writer. Bounded at a second: a slow
+    resolver must not hold a write's response."""
+    hit = _ptr_cache.get(address)
+    if hit and time.monotonic() - hit[0] < _PTR_TTL_S[hit[1] is not None]:
+        return hit[1], True
+    try:
+        name = _ptr_pool.submit(_lookup_ptr, address).result(timeout=_PTR_TIMEOUT_S)
+    except (concurrent.futures.TimeoutError, OSError, UnicodeError):
+        return None, False
+    _ptr_cache[address] = (time.monotonic(), name)
+    return name, True
+
+
+def caller_of(address: str, headers) -> dict:
+    """Who sent this request, as far as the server can tell on its own: the
+    connection's address and what it resolves to, never what the body says.
+    `channel` is one of port-forward, web, agent, pod, network, unknown."""
+    out = {"address": address}
+    ua = (headers.get("User-Agent") or "").strip()
+    if ua:
+        out["user_agent"] = ua[:160]
+    if address.startswith("127.") or address == "::1":
+        # kubectl port-forward connects from inside the pod's own network
+        # namespace, so loopback here is someone at a kubeconfig.
+        out.update(channel="port-forward",
+                   label="kubectl port-forward (someone at a kubeconfig: the operator, "
+                         "or a Claude Code session)")
+        return out
+    name, answered = _ptr(address)
+    if not answered:
+        out.update(channel="unknown", label=f"{address} (reverse DNS did not answer in time)")
+        return out
+    m = _POD_PTR.fullmatch(name or "")
+    ns = m.group(2) if m else None
+    if m:
+        out.update(namespace=ns, service=m.group(1))
+    if ns == "ingress":
+        # Only the ingress is proven here. The Host it routed on is one of the
+        # app's own names, and from the LAN either name reaches the same
+        # controller, so neither says "through Cloudflare"; a Cf-Access
+        # header is just a header on that path and is not read at all.
+        host = headers.get("Host") or "the web host"
+        out.update(channel="web", host=host,
+                   label=f"the web UI or a browser, through the ingress (Host: {host})")
+    elif ns:
+        persona = CALLER_NAMES.get(ns)
+        out.update(channel="agent" if persona else "pod",
+                   label=(f"{persona} (its pod, {m.group(1)} in namespace {ns})" if persona
+                          else f"a pod of {m.group(1)} in namespace {ns}"))
+        if persona:
+            out["agent"] = persona
+    else:
+        out.update(channel="network",
+                   label=f"{address}: a LAN client through the service address, or a "
+                         f"pod with no Service")
+    return out
+
+
+class Provenance:
+    """When each authored thing was made, by whom, and what its author says
+    about it. One JSON file under $DATA_DIR, keyed "<kind>/<id>".
+
+    Two halves, kept apart because only one can be trusted:
+      made      what the server saw: the first write, the last write, how
+                many, and who connected for each (caller_of);
+      declared  what the author reported with PUT /info/<kind>/<id> —
+                agent, model, the prompt, where it was asked. The server
+                cannot check any of it, and the UI says so.
+    A delete forgets the record, so a new piece under an old id starts clean."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self.items: dict[str, dict] = {}
+
+    def load(self):
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text())
+        except ValueError:
+            log(f"[info] {self.path} is not JSON; starting empty")
+            return
+        if isinstance(data, dict):
+            self.items = {k: v for k, v in data.items() if isinstance(v, dict)}
+            log(f"[info] provenance for {len(self.items)} things")
+
+    def _save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(self.path, json.dumps(self.items, indent=2, sort_keys=True)
+                      .encode() + b"\n")
+
+    def get(self, kind: str, ident: str) -> dict | None:
+        with self._lock:
+            rec = self.items.get(f"{kind}/{ident}")
+            return copy.deepcopy(rec) if rec else None
+
+    def written(self, kind: str, ident: str, caller: dict):
+        now = _now_iso()
+        with self._lock:
+            rec = self.items.setdefault(f"{kind}/{ident}", {})
+            made = rec.setdefault("made", {"created": now, "created_by": caller, "writes": 0})
+            made["updated"] = now
+            made["updated_by"] = caller
+            made["writes"] = made.get("writes", 0) + 1
+            self._save()
+
+    def declare(self, kind: str, ident: str, fields: dict, caller: dict) -> dict:
+        if not isinstance(fields, dict) or not fields:
+            raise ApiError(400, "body wants some of: " + ", ".join(INFO_DECLARED))
+        unknown = sorted(set(fields) - set(INFO_DECLARED))
+        if unknown:
+            raise ApiError(400, f"unknown field(s) {', '.join(unknown)}; an author can "
+                                f"say: {', '.join(INFO_DECLARED)}")
+        for key, value in fields.items():
+            if value is not None and (not isinstance(value, str)
+                                      or len(value) > INFO_DECLARED[key]):
+                raise ApiError(400, f"{key}: a string of at most {INFO_DECLARED[key]} "
+                                    f"characters, or null to clear it")
+        with self._lock:
+            rec = self.items.setdefault(f"{kind}/{ident}", {})
+            said = dict(rec.get("declared") or {})
+            for key, value in fields.items():
+                if value is None or not value.strip():
+                    said.pop(key, None)
+                else:
+                    said[key] = value.strip()
+            if any(k in said for k in INFO_DECLARED):
+                said["at"] = _now_iso()
+                said["by"] = caller
+                rec["declared"] = said
+            else:                       # everything cleared: nothing was said
+                rec.pop("declared", None)
+                said = {}
+            if not rec:
+                self.items.pop(f"{kind}/{ident}", None)
+            self._save()
+            return copy.deepcopy(said)
+
+    def forget(self, kind: str, ident: str):
+        with self._lock:
+            if self.items.pop(f"{kind}/{ident}", None) is not None:
+                self._save()
+
+
+
 def validate_scene(body, fx_catalog: dict, catalog: Catalog,
                    scripts: "LiveLibrary", panel: Panel, ctl_ok: bool = True) -> dict:
     """Shape-check a scene against one panel. Every step is validated as a show
@@ -3387,6 +3576,7 @@ class Handler(BaseHTTPRequestHandler):
     effects: FxLibrary  # the writable half of fx/, pushed to the board's flash
     mirror: Mirror      # what hermes authors, mirrored into git for review
     scenes: Scenes      # saved slideshows; the runners live on the Bakery
+    provenance: Provenance  # when and how each authored thing was made
 
     # ---- plumbing ----------------------------------------------------------
 
@@ -3439,6 +3629,13 @@ class Handler(BaseHTTPRequestHandler):
         which of the two shapes it failed to match.
         """
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        # Who is writing is settled before the write, never after it: a slow
+        # lookup then delays a request that has not touched anything yet,
+        # rather than the answer to one that has (an fx PUT is a flash write).
+        self._who = None
+        if self.command == "PUT" and path.split("/")[1:2] in (
+                ["catalog"], ["fx"], ["live"], ["presets"], ["scenes"], ["info"]):
+            self._who = self._caller()
         try:
             handler = exact.get(path)
             if handler is not None:
@@ -3463,6 +3660,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 3 and parts[0] == "fx" and parts[2] == "preview.gif" \
                     and self.command == "GET":
                 self._fx_preview(unquote(parts[1]))
+                return
+            if len(parts) == 3 and parts[0] == "info":
+                self._info(unquote(parts[1]), unquote(parts[2]))
                 return
             if len(parts) == 2 and parts[0] == "presets":
                 self._preset(unquote(parts[1]))
@@ -3899,6 +4099,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "PUT":
                 info = self.effects.put(name, self._read_body(FX_MAX_BYTES))
                 self.mirror.schedule()
+                self._made("fx", name)
                 self._json(200, info)
             else:
                 raise ApiError(405, "effect sources take GET and PUT")
@@ -3911,6 +4112,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "DELETE":
                 self.effects.delete(leaf)
                 self.mirror.schedule()
+                self.provenance.forget("fx", leaf)
                 self._json(200, {"name": leaf, "deleted": True})
             else:
                 raise ApiError(405, "effect entries take GET and DELETE")
@@ -4498,6 +4700,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = self._read_body(max(p.cap for p in PANELS))
                 item = self.catalog.put_gif(item_id, data)
                 self.mirror.schedule()
+                self._made("catalog", item_id)
                 self._json(200, {"id": item_id,
                                  "item": {k: v for k, v in item.items() if not k.startswith("_")}})
             else:
@@ -4512,6 +4715,12 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "PUT":
                 self.catalog.put_source(item_id, self._read_body(256 * 1024))
                 self.mirror.schedule()
+                # A source can arrive before its piece exists. Recording it
+                # then would leave a history nothing can delete, and on a
+                # seed id it would read as the seed's own creation.
+                it = self.catalog.get(item_id)
+                if it is not None and it["origin"] == "user":
+                    self._made("catalog", item_id)
                 self._json(200, {"id": item_id, "source": True})
             else:
                 raise ApiError(405, "catalog sources take GET and PUT")
@@ -4529,10 +4738,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, "body is not JSON") from exc
                 item = self.catalog.put_meta(item_id, meta)
                 self.mirror.schedule()
+                self._made("catalog", item_id)
                 self._json(200, {k: v for k, v in item.items() if not k.startswith("_")})
             elif self.command == "DELETE":
                 self.catalog.delete(item_id)
                 self.mirror.schedule()
+                self.provenance.forget("catalog", item_id)
                 self._json(200, {"id": item_id, "deleted": True})
             else:
                 raise ApiError(405, "catalog entries take GET, PUT, DELETE")
@@ -4719,6 +4930,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "PUT":
                 info = self.scripts.put(item_id, self._read_body(live.SCRIPT_MAX_BYTES))
                 self.mirror.schedule()
+                self._made("live", item_id)
                 self._json(200, info)
             else:
                 raise ApiError(405, "live scripts take GET and PUT")
@@ -4731,6 +4943,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "DELETE":
                 self.scripts.delete(leaf)
                 self.mirror.schedule()
+                self.provenance.forget("live", leaf)
                 self._json(200, {"id": leaf, "deleted": True})
             else:
                 raise ApiError(405, "live entries take GET and DELETE")
@@ -4774,9 +4987,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "body is not JSON") from exc
             panel = next((p for p in PANELS if p.stream_host), PANEL_INDEX["s3"])
             scene = validate_scene(body, self.fx, self.catalog, self.scripts, panel)
-            self._json(200, {"name": name, "scene": self.scenes.put(name, scene)})
+            saved = self.scenes.put(name, scene)
+            self._made("scene", name)
+            self._json(200, {"name": name, "scene": saved})
         elif self.command == "DELETE":
             self.scenes.delete(name)
+            self.provenance.forget("scene", name)
             self._json(200, {"name": name, "deleted": True})
         else:
             raise ApiError(405, "scenes take GET, PUT, DELETE")
@@ -4828,12 +5044,145 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 raise ApiError(400, "body is not JSON") from exc
             spec = validate_show_spec(body, self.fx, self.catalog, self.scripts)
-            self._json(200, {"name": name, "preset": self.presets.put(name, spec)})
+            saved = self.presets.put(name, spec)
+            self._made("preset", name)
+            self._json(200, {"name": name, "preset": saved})
         elif self.command == "DELETE":
             self.presets.delete(name)
+            self.provenance.forget("preset", name)
             self._json(200, {"name": name, "deleted": True})
         else:
             raise ApiError(405, "presets take GET, PUT, DELETE")
+
+    # ---- provenance --------------------------------------------------------
+
+    def _caller(self) -> dict:
+        if getattr(self, "_who", None) is None:
+            self._who = caller_of(self.client_address[0], self.headers)
+        return self._who
+
+    def _made(self, kind: str, ident: str):
+        self.provenance.written(kind, ident, self._caller())
+
+    def _info(self, kind: str, ident: str):
+        """`/info/<kind>/<id>`: GET everything known about one visual — what
+        it is, when and how it was made, what its author said about it, what
+        uses it. PUT is the author saying that middle part (INFO_DECLARED):
+        hermes sends it right after the write that made the thing."""
+        if kind not in INFO_KINDS:
+            raise ApiError(404, f"no info for kind {kind!r}; kinds are {', '.join(INFO_KINDS)}")
+        if self.command == "GET":
+            self._json(200, self._info_of(kind, ident))
+        elif self.command == "PUT":
+            have = self._info_of(kind, ident)      # a 404 for a thing that is not here
+            if have["origin"] != "user":
+                raise ApiError(409, f"{kind} {ident!r} ships with the image; its history "
+                                    f"is the ledwall repo's, not something to declare here")
+            try:
+                body = json.loads(self._read_body(INFO_MAX_BYTES))
+            except ValueError as exc:
+                raise ApiError(400, "body is not JSON") from exc
+            self.provenance.declare(kind, ident, body, self._caller())
+            self._json(200, self._info_of(kind, ident))
+        else:
+            raise ApiError(405, "info takes GET and PUT")
+
+    def _info_of(self, kind: str, ident: str) -> dict:
+        rec = self.provenance.get(kind, ident) or {}
+        out = {"kind": kind, "id": ident, "title": ident, "origin": "user",
+               "made": rec.get("made"), "declared": rec.get("declared"),
+               "notes": None, "source_url": None, "facts": {}}
+        path = None
+        if kind == "catalog":
+            it = self.catalog.get(ident)
+            if it is None:
+                raise ApiError(404, f"no catalog entry {ident!r}")
+            src = self.catalog.source(ident)
+            path = next(iter(it["_paths"].values()))
+            out.update(title=it["name"], origin=it["origin"], notes=it["_notes"] or None,
+                       source_url=f"/catalog/{ident}.py" if src else None)
+            out["facts"] = {
+                "description": it["description"], "tags": it["tags"],
+                "created_date": it["created"], "frames": it["frames"], "fps": it["fps"],
+                "seconds": it["seconds"], "colors": it["colors"],
+                "assets": {pid: {"bytes": a["bytes"],
+                                 "geometry": "%dx%d" % Catalog.GEOMETRY[pid]}
+                           for pid, a in it["assets"].items()},
+                "source_bytes": src.stat().st_size if src else None}
+        elif kind == "fx":
+            info = self.fx.get(ident)
+            if info is None:
+                raise ApiError(404, f"no effect {ident!r}")
+            path = self.effects.path(ident)
+            out.update(origin=info["origin"], notes=info.get("notes") or None,
+                       source_url=f"/fx/{ident}.py")
+            out["facts"] = {"doc": info["doc"], "geometry": "%dx%d" % (info["size"], info["size"]),
+                            "fps": info.get("fps"), "knobs": sorted(info["knobs"]),
+                            "source_bytes": path.stat().st_size if path else None,
+                            "runs_on": "the S3's own flash (an on-board effect)"}
+        elif kind == "live":
+            it = self.scripts.get(ident)
+            if it is None:
+                raise ApiError(404, f"no live script {ident!r}")
+            path = self.scripts.path(ident)
+            out.update(origin=it["origin"], notes=it.get("notes") or None,
+                       source_url=f"/live/{ident}.py")
+            out["facts"] = {"doc": it.get("doc"), "fps": it.get("fps"),
+                            "knobs": sorted(it.get("knobs") or {}),
+                            "source_bytes": path.stat().st_size if path else None,
+                            "runs_on": "this server, streamed to the panel's frame port"}
+        elif kind == "pattern":
+            if ident not in PATTERNS:
+                raise ApiError(404, f"no pattern {ident!r}")
+            out.update(origin="builtin")
+            out["facts"] = {"knobs": sorted(pattern_knob_schema(ident)),
+                            "source": "ledwall/gen/patterns.py, baked by this server"}
+        elif kind == "preset":
+            spec = self.presets.get(ident)
+            out["facts"] = {"saved_at": spec.pop("saved_at", None), "spec": spec}
+        elif kind == "scene":
+            scene = self.scenes.get(ident)
+            steps = scene.get("steps") or []
+            out["facts"] = {"saved_at": scene.get("saved_at"), "loop": scene.get("loop"),
+                            "shuffle": scene.get("shuffle"),
+                            "seconds": sum(float(s.get("seconds") or 0) for s in steps),
+                            "steps": [{"kind": s.get("kind"), "name": s.get("name"),
+                                       "seconds": s.get("seconds")} for s in steps]}
+        # Made before this server kept a record: the file's own time is the
+        # nearest fact there is, and it is the last write, not the first.
+        if out["made"] is None and out["origin"] == "user" and path is not None:
+            out["file_time"] = datetime.fromtimestamp(
+                path.stat().st_mtime, timezone.utc).replace(microsecond=0).isoformat()
+        out["used_by"] = self._used_by(kind, ident)
+        return out
+
+    def _used_by(self, kind: str, ident: str) -> dict:
+        """Presets and scenes that name this visual. A preset is what becomes
+        an Apple Home input, so this is also "which inputs play it"."""
+        if kind not in ("catalog", "fx", "live", "pattern"):
+            return {"presets": [], "scenes": []}
+
+        # A flash slot cut from this visual plays it too, so a `gif` preset
+        # or step naming that slot counts, on the panel that holds the slot.
+        slots = {(pid, name) for pid, store in self.bakery.stores.items()
+                 for name, row in store.gifs.list().items()
+                 if (row.get("source") or {}).get("kind") == kind
+                 and (row.get("source") or {}).get("name") == ident}
+
+        def names_it(spec: dict) -> bool:
+            k, n = spec.get("kind"), spec.get("name")
+            if k == "gif":
+                return any(n == slot and spec.get("panel") in (None, pid)
+                           for pid, slot in slots)
+            if kind == "fx":
+                return (k == "fx" and n == ident) or (k == "stream" and n == "fx:" + ident)
+            if kind == "pattern":
+                return k in ("pattern", "stream") and n == ident
+            return k == kind and n == ident
+
+        return {"presets": [n for n, s in self.presets.list().items() if names_it(s)],
+                "scenes": [n for n, sc in self.scenes.list().items()
+                           if any(names_it(st) for st in sc.get("steps") or [])]}
 
     def _get_gif(self, store: Store):
         self._note_flash_header(store)
@@ -4969,6 +5318,8 @@ def main():
     Handler.mirror.start()
     Handler.scenes = Scenes(data_dir / "scenes.json")
     Handler.scenes.load()
+    Handler.provenance = Provenance(data_dir / "provenance.json")
+    Handler.provenance.load()
     # One slideshow runner per panel. It drives run_show with the same
     # libraries the API uses, and picks up a scene a previous process left
     # running — a rollout should not drop the wall to whatever is on flash.

@@ -95,6 +95,8 @@ def server(tmp_path_factory):
     srv.Handler.mirror.start()
     srv.Handler.scenes = srv.Scenes(data / "scenes.json")
     srv.Handler.scenes.load()
+    srv.Handler.provenance = srv.Provenance(data / "provenance.json")
+    srv.Handler.provenance.load()
     for panel in srv.PANELS:
         store = bakery.stores[panel.id]
         runner = srv.SceneRunner(
@@ -1003,6 +1005,159 @@ def test_catalog_upload_flow_renders_both_geometries_and_shows(server):
 
     assert jcall(server, "DELETE", "/catalog/test-comet")[0] == 200
     assert jcall(server, "GET", "/catalog/test-comet")[0] == 404
+
+
+# ---- /info: when and how a visual was made ------------------------------------
+
+def test_info_records_the_writes_keeps_the_author_apart_and_forgets_on_delete(server):
+    gif = _tiny_gif((64, 32))
+    assert call(server, "PUT", "/catalog/info-comet.gif", gif, {"Content-Type": "image/gif"})[0] == 200
+    st, _, info = jcall(server, "GET", "/info/catalog/info-comet")
+    assert st == 200, info
+    made = info["made"]
+    # a loopback connection is kubectl port-forward: the server says so itself
+    assert made["writes"] == 1 and made["created"] == made["updated"]
+    assert made["created_by"]["channel"] == "port-forward"
+    assert info["declared"] is None and info["origin"] == "user"
+    assert set(info["facts"]["assets"]) == {"m4", "s3"}
+    assert info["facts"]["assets"]["s3"]["geometry"] == "64x64" and info["facts"]["frames"] == 4
+
+    # later writes move `updated`, never `created`
+    time.sleep(1.1)
+    jcall(server, "PUT", "/catalog/info-comet", {"name": "Info Comet"})
+    made2 = jcall(server, "GET", "/info/catalog/info-comet")[2]["made"]
+    assert made2["writes"] == 2 and made2["created"] == made["created"]
+    assert made2["updated"] > made["created"]
+
+    # what the author says is stored apart from what the server saw; null clears one field
+    st, _, info = jcall(server, "PUT", "/info/catalog/info-comet",
+                        {"agent": "ohmniscient", "model": "opus", "asked_on": "Buzz #visuals",
+                         "prompt": "a comet crossing the panel, slowly \u2604"})
+    assert st == 200, info
+    said = info["declared"]
+    assert said["agent"] == "ohmniscient" and said["prompt"].endswith("\u2604")
+    assert said["by"]["channel"] == "port-forward" and said["at"]
+    assert info["made"]["writes"] == 2      # declaring is not a write of the piece
+    said = jcall(server, "PUT", "/info/catalog/info-comet", {"model": None})[2]["declared"]
+    assert "model" not in said and said["agent"] == "ohmniscient"
+    for bad in ({"author": "x"}, {"prompt": "x" * 8001}, {"model": 5}, {}):
+        assert jcall(server, "PUT", "/info/catalog/info-comet", bad)[0] == 400, bad
+    # clearing every field is the same as never having said anything
+    cleared = jcall(server, "PUT", "/info/catalog/info-comet",
+                    {"agent": None, "asked_on": None, "prompt": None})[2]
+    assert cleared["declared"] is None and cleared["made"]["writes"] == 2
+    jcall(server, "PUT", "/info/catalog/info-comet",
+          {"agent": "ohmniscient", "prompt": "a comet crossing the panel, slowly"})
+
+    # a preset naming it is what makes it an Apple Home input: info says which
+    assert jcall(server, "PUT", "/presets/Info%20comet", {"kind": "catalog", "name": "info-comet"})[0] == 200
+    assert jcall(server, "GET", "/info/catalog/info-comet")[2]["used_by"]["presets"] == ["Info comet"]
+    assert jcall(server, "GET", "/info/preset/Info%20comet")[2]["made"]["writes"] == 1
+    assert jcall(server, "DELETE", "/presets/Info%20comet")[0] == 200
+    assert jcall(server, "GET", "/info/preset/Info%20comet")[0] == 404
+
+    # survives a restart
+    p2 = server.mod.Provenance(server.presets_path.parent / "provenance.json")
+    p2.load()
+    assert p2.get("catalog", "info-comet")["declared"]["agent"] == "ohmniscient"
+
+    # a piece made before records were kept shows its file time instead
+    server.mod.Handler.provenance.forget("catalog", "info-comet")
+    info = jcall(server, "GET", "/info/catalog/info-comet")[2]
+    assert info["made"] is None and info["file_time"]
+
+    # deleting forgets it: the same id made again starts with a clean history
+    jcall(server, "PUT", "/info/catalog/info-comet", {"prompt": "the old one"})
+    assert jcall(server, "DELETE", "/catalog/info-comet")[0] == 200
+    assert jcall(server, "GET", "/info/catalog/info-comet")[0] == 404
+    call(server, "PUT", "/catalog/info-comet.gif", gif, {"Content-Type": "image/gif"})
+    info = jcall(server, "GET", "/info/catalog/info-comet")[2]
+    assert info["declared"] is None and info["made"]["writes"] == 1
+    assert jcall(server, "DELETE", "/catalog/info-comet")[0] == 200
+
+
+def test_info_for_what_ships_with_the_image(server):
+    st, _, fx = jcall(server, "GET", "/info/fx/aurora")
+    assert st == 200 and fx["origin"] == "seed" and fx["made"] is None and "file_time" not in fx
+    assert fx["source_url"] == "/fx/aurora.py" and fx["facts"]["knobs"]
+    # the author of a seed is the repo: nothing to declare here
+    assert jcall(server, "PUT", "/info/fx/aurora", {"prompt": "x"})[0] == 409
+    st, _, pat = jcall(server, "GET", "/info/pattern/plasma")
+    assert st == 200 and pat["origin"] == "builtin"
+    assert jcall(server, "PUT", "/info/pattern/plasma", {"prompt": "x"})[0] == 409
+    # a seed piece's build notes are served here, and only here
+    seed = next(i for i in server.mod.Handler.catalog.items
+                if i["origin"] == "seed" and i["_notes"])
+    info = jcall(server, "GET", "/info/catalog/" + seed["id"])[2]
+    assert info["notes"] == seed["_notes"] and info["facts"]["created_date"]
+    listed = jcall(server, "GET", "/catalog")[2]["items"]
+    assert not any("notes" in i or "_notes" in i for i in listed)
+    for path in ("/info/pattern/nope", "/info/fx/nope", "/info/bogus/x", "/info/scene/nope"):
+        assert jcall(server, "GET", path)[0] == 404, path
+
+
+def test_caller_of_attributes_a_write_by_reverse_dns(server, monkeypatch):
+    mod = server.mod
+    names = {"10.1.0.5": "10-1-0-5.hermes-agent.hermes.svc.cluster.local",
+             "10.1.0.6": "10-1-0-6.ingress-nginx-controller.ingress.svc.cluster.local",
+             "10.1.0.7": "10-1-0-7.thing.tools.svc.cluster.local"}
+    monkeypatch.setattr(mod, "_ptr", lambda a: (names.get(a), True))
+    agent = mod.caller_of("10.1.0.5", {"User-Agent": "curl/8.5.0"})
+    assert agent["channel"] == "agent" and agent["agent"] == "ohmniscient"
+    assert agent["namespace"] == "hermes" and agent["user_agent"] == "curl/8.5.0"
+    # through the ingress only the ingress is proven: a Cf-Access header from
+    # a LAN client is just a header, and never reaches the record
+    web = mod.caller_of("10.1.0.6", {"Host": "visuals.example.home",
+                                     "Cf-Access-Authenticated-User-Email": "owner@example.com"})
+    assert web["channel"] == "web" and web["host"] == "visuals.example.home"
+    assert "owner@example.com" not in json.dumps(web)
+    assert mod.caller_of("10.1.0.7", {})["channel"] == "pod"
+    assert mod.caller_of("192.0.2.3", {})["channel"] == "network"
+    assert mod.caller_of("127.0.0.1", {})["channel"] == "port-forward"
+    # DNS that did not answer is "unknown", not a guess at the LAN
+    monkeypatch.setattr(mod, "_ptr", lambda a: (None, False))
+    assert mod.caller_of("10.1.0.5", {})["channel"] == "unknown"
+
+
+def test_ptr_lookup_is_bounded_and_only_answers_are_cached(server, monkeypatch):
+    mod = server.mod
+    monkeypatch.setattr(mod, "_PTR_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(mod, "_ptr_cache", {})
+    monkeypatch.setattr(mod, "_lookup_ptr", lambda a: time.sleep(1) or "late.example")
+    t0 = time.monotonic()
+    assert mod._ptr("10.9.9.9") == (None, False)
+    assert time.monotonic() - t0 < 0.6
+    assert "10.9.9.9" not in mod._ptr_cache
+    monkeypatch.setattr(mod, "_lookup_ptr", lambda a: "10-9-9-9.svc1.ns1.svc.cluster.local")
+    assert mod._ptr("10.9.9.9") == ("10-9-9-9.svc1.ns1.svc.cluster.local", True)
+    assert "10.9.9.9" in mod._ptr_cache
+
+
+def test_a_source_before_its_piece_leaves_no_history(server):
+    assert call(server, "PUT", "/catalog/early-src.py", b"print(1)\n",
+                {"Content-Type": "text/x-python"})[0] == 200
+    assert server.mod.Handler.provenance.get("catalog", "early-src") is None
+    call(server, "PUT", "/catalog/early-src.gif", _tiny_gif((64, 32)), {"Content-Type": "image/gif"})
+    assert jcall(server, "GET", "/info/catalog/early-src")[2]["made"]["writes"] == 1
+    assert jcall(server, "DELETE", "/catalog/early-src")[0] == 200
+
+
+def test_used_by_counts_a_gif_preset_for_a_slot_cut_from_the_piece(server):
+    call(server, "PUT", "/catalog/slot-src.gif", _tiny_gif((64, 32)), {"Content-Type": "image/gif"})
+    store = server.bakery.stores["m4"]
+    rows = store.gifs.items
+    rows["slotsrc"] = {"bytes": 1, "etag": '"x"', "source": {"kind": "catalog", "name": "slot-src"},
+                       "at": "2026-10-27T00:00:00+00:00"}
+    try:
+        server.mod.Handler.presets.items["Slot src"] = {"kind": "gif", "name": "slotsrc", "panel": "m4"}
+        server.mod.Handler.presets.items["Slot src s3"] = {"kind": "gif", "name": "slotsrc", "panel": "s3"}
+        used = jcall(server, "GET", "/info/catalog/slot-src")[2]["used_by"]["presets"]
+        assert used == ["Slot src"]           # the S3 has no such slot
+    finally:
+        rows.pop("slotsrc", None)
+        server.mod.Handler.presets.items.pop("Slot src", None)
+        server.mod.Handler.presets.items.pop("Slot src s3", None)
+        jcall(server, "DELETE", "/catalog/slot-src")
 
 
 def test_the_mirror_collects_sources_and_only_sourceless_pixels(server):

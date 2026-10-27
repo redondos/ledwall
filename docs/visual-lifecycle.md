@@ -53,6 +53,23 @@ asked for, and says the other size is in the library. It never shows,
 installs or saves a preset for the other panel on its own: the owner's
 choice, 2026-10-26.
 
+**Each one keeps a history** (0.17.0), shown by the ⓘ on its tile and served
+at `GET /info/<kind>/<id>`. It has two parts:
+
+- **What the server saw**: when each write arrived, how many there were, and
+  who connected. Reverse DNS names a pod: hermes' pod resolves to
+  `…hermes-agent.hermes.svc.cluster.local`, shown as ohmniscient. The web UI
+  arrives through the ingress, and `kubectl port-forward` arrives from
+  loopback.
+- **What the author says**: agent, model, the prompt verbatim, where it was
+  asked, and notes. Hermes sends it with `PUT /info/<kind>/<id>` right after
+  making something. The server cannot check it, and the dialog says so. The
+  model is hermes' LiteLLM route (`opus`, the newest Opus that claude-bridge
+  resolved), not a version number, which hermes cannot see.
+
+Seeds show their registry date and build notes. Pieces made before 0.17.0
+show only their file time.
+
 ## 2. Showing a library piece
 
 `POST /p/<panel>/show {"kind":"catalog","name":ID}` publishes the panel's
