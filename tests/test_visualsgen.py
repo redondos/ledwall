@@ -802,6 +802,67 @@ def test_show_catalog_publishes_the_panel_asset(server):
                  {"kind": "catalog", "name": "nope", "wait": 0})[0] == 400
 
 
+def _bake_on_fx_board(server, switches):
+    """A board on an effect gets a catalog show: NEW (hold closes), the device
+    fetches the file, reconnects and reads `CTL server`; then it either moves
+    to its server slot (switches=True) or stays on the effect."""
+    out = {}
+    fx_slots = slots_with_current("fx", "aurora")
+    # A piece other than the one already published, so the show is a new etag.
+    source = jcall(server, "GET", "/p/s3/status")[2].get("source") or ""
+    name = next(i["id"] for i in jcall(server, "GET", "/catalog")[2]["items"]
+                if "s3" in i["assets"] and source != f"catalog:{i['id']}")
+    etag0 = call(server, "GET", "/p/s3/current.gif")[1].get("ETag")  # None before any bake
+    first = FakeBoard(server, etag=etag0, slots=fx_slots)
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 1)
+
+    def board_acts():
+        new = first.line()
+        out["new"] = new
+        first.close()
+        etag = new.split(" ", 1)[1]
+        call(server, "GET", "/p/s3/current.gif", headers={"X-Flash-Free": "500000"})
+        second = FakeBoard(server, etag=etag, slots=fx_slots)
+        out["ctl"] = second.line()
+        second.close()
+        time.sleep(0.2)
+        out["third"] = FakeBoard(server, etag=etag, slots=slots_with_current(
+            "server", "server") if switches else fx_slots)
+    t = threading.Thread(target=board_acts)
+    t.start()
+    status, _, body = jcall(server, "POST", "/p/s3/show",
+                            {"kind": "catalog", "name": name,
+                             "wait": 10 if switches else 2})
+    t.join()
+    return status, body, out
+
+
+def test_show_catalog_on_an_effect_switches_the_board_to_its_server_slot(server):
+    status, body, out = _bake_on_fx_board(server, switches=True)
+    try:
+        assert out["new"] == f"NEW {body['etag']}" and out["ctl"] == "CTL server"
+        assert status == 200, body
+        assert body["landed"] is True and body["queued"] == ["server"]
+        assert body["evidence"]["current"]["kind"] == "server"
+        assert body["evidence"]["fetched"]["etag"] == body["etag"]
+    finally:
+        out["third"].close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+
+
+def test_show_catalog_fetched_but_still_on_the_effect_is_202(server):
+    """The 2026-10-26 dino: the download alone is not the panel showing it."""
+    status, body, out = _bake_on_fx_board(server, switches=False)
+    try:
+        assert out["ctl"] == "CTL server"
+        assert body["evidence"]["fetched"]["etag"] == body["etag"]
+        assert status == 202 and body["landed"] is False, body
+        assert body["evidence"]["current"]["kind"] == "fx"
+    finally:
+        out["third"].close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+
+
 def test_now_gif_follows_the_board(server):
     # a board that never reports (the M4): `now` is the served loop
     st, hdrs, gif = call(server, "GET", "/p/m4/now.gif")

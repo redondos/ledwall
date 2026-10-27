@@ -3095,9 +3095,12 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
     - black/server/gif/fx: the board acts on the CTL line, drops its stream
       and reconnects with a fresh X-Slots — a report newer than the one we
       started with, with `*` on the requested slot.
-    - pattern: the board fetched the new etag (a 200 on its current.gif);
-      whether it then jumped to the server slot is reported too when a later
-      X-Slots says so, but is not required — the M4 never reports slots.
+    - pattern/catalog: the board fetched the new etag (a 200 on its
+      current.gif). A board with a control channel plays that file only from
+      its server slot, so when it reports any other slot the server also
+      sends `server`, and the show lands only once a fresh report says the
+      board is on it. A board with no report (no control channel) lands on
+      the fetch alone.
     200 when landed, 202 when queued/baked without evidence in time: the
     caller then polls GET /p/<panel>/status (`current`, `fetched`)."""
     kind, name, knobs = spec["kind"], spec["name"], spec["knobs"]
@@ -3178,9 +3181,27 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
                                     f"asset for {store.panel.id}")
             snap = store.upload(path.read_bytes(), source=f"catalog:{name}")
         result.update({"etag": snap.etag, "bytes": len(snap.data), "seconds": snap.seconds})
+        # On an fx, a gif or black the download alone changes nothing on the
+        # panel: 2026-10-26 the S3 fetched dino-night-run, stayed on `cyclic`,
+        # and this answered 200 landed. Queued after the upload, so the board
+        # finds the new etag when it gets to its server slot.
+        with store.change:
+            cur = store.current()
+            switch = bool(store.slots is not None and store.streams
+                          and (cur is None or cur["kind"] != "server"))
+            if switch:
+                store.ctl_queue.append("server")
+                store.change.notify_all()
+        if switch:
+            result["queued"] = ["server"]
 
         def landed():
-            return bool(store.fetched and store.fetched["etag"] == snap.etag)
+            if not (store.fetched and store.fetched["etag"] == snap.etag):
+                return False
+            if not switch:
+                return True
+            cur = store.current()
+            return store.slots_seq > seq0 and bool(cur) and cur["kind"] == "server"
     else:
         reported = {(s["kind"], s["name"]) for s in store.slots or ()}
         if kind in CTL_KINDS and store.slots is None and store.streams:
