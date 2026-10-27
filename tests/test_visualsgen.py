@@ -1107,6 +1107,40 @@ def test_info_for_what_ships_with_the_image(server):
         assert jcall(server, "GET", path)[0] == 404, path
 
 
+def test_info_links_a_session_only_for_the_namespace_that_is_traced(server, monkeypatch):
+    mod = server.mod
+    gif = _tiny_gif((64, 32))
+    assert call(server, "PUT", "/catalog/link-comet.gif", gif, {"Content-Type": "image/gif"})[0] == 200
+    monkeypatch.setattr(mod, "SESSION_LINKS", mod._session_links(json.dumps(
+        {"hermes": "https://langfuse.example/project/p/sessions/{session}"})))
+    prov = mod.Handler.provenance
+    hermes = {"channel": "agent", "namespace": "hermes", "label": "ohmniscient"}
+    reader-agent = {"channel": "agent", "namespace": "agent-reader", "label": "reader-agent"}
+
+    prov.declare("catalog", "link-comet", {"agent": "ohmniscient", "session": "20261027_08 a/b"}, hermes)
+    said = jcall(server, "GET", "/info/catalog/link-comet")[2]["declared"]
+    assert said["session_url"] == "https://langfuse.example/project/p/sessions/20261027_08%20a%2Fb"
+    # what an author TYPES as its agent does not earn a link; the namespace the
+    # server attributed the declaration to does
+    prov.declare("catalog", "link-comet", {"agent": "ohmniscient", "session": "x"}, reader-agent)
+    assert "session_url" not in jcall(server, "GET", "/info/catalog/link-comet")[2]["declared"]
+    prov.declare("catalog", "link-comet", {"session": None}, hermes)
+    assert "session_url" not in jcall(server, "GET", "/info/catalog/link-comet")[2]["declared"]
+    # nothing configured, nothing linked; the record itself never holds a URL
+    prov.declare("catalog", "link-comet", {"session": "s1"}, hermes)
+    monkeypatch.setattr(mod, "SESSION_LINKS", {})
+    assert "session_url" not in jcall(server, "GET", "/info/catalog/link-comet")[2]["declared"]
+    assert "session_url" not in prov.get("catalog", "link-comet")["declared"]
+    assert jcall(server, "DELETE", "/catalog/link-comet")[0] == 200
+
+    # a malformed value costs the links, never the server
+    for raw in ("not json", "[]", '{"hermes": "http://plain/{session}"}',
+                '{"hermes": "https://no-placeholder/"}', '{"hermes": 5}'):
+        assert mod._session_links(raw) == {}, raw
+    assert mod._session_links("") == {}
+
+
+
 def test_caller_of_attributes_a_write_by_reverse_dns(server, monkeypatch):
     mod = server.mod
     names = {"10.1.0.5": "10-1-0-5.hermes-agent.hermes.svc.cluster.local",

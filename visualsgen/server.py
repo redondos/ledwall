@@ -88,7 +88,7 @@ import zlib
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote
+from urllib.parse import parse_qsl, quote, unquote
 
 import numpy as np
 from PIL import Image, ImageSequence
@@ -2545,6 +2545,41 @@ INFO_KINDS = INFO_WRITABLE + ("pattern",)
 INFO_DECLARED = {"agent": 48, "model": 120, "asked_on": 120, "asked_at": 40,
                  "session": 120, "prompt": 8000, "notes": 8000}
 INFO_MAX_BYTES = 64 * 1024
+
+
+def _session_links(raw: str) -> dict[str, str]:
+    """$SESSION_LINKS: where a declared session can be looked at, per namespace.
+
+    JSON, `{"<namespace>": "https://…/{session}"}`; today only hermes, whose
+    sessions are traced metadata-only into its own Langfuse project (homelab
+    #1430). Keyed by the namespace the SERVER attributed the declaration to
+    (caller_of, reverse DNS), never by the `agent` the author typed: only the
+    agent whose sessions really are traced there gets a link, and another pod
+    cannot point a link at someone else's sessions. The UI just opens the URL;
+    this server holds no key for it and never fetches it. Anything malformed
+    is dropped with a line in the log, so a bad value costs the links only."""
+    if not raw.strip():
+        return {}
+    try:
+        cfg = json.loads(raw)
+    except ValueError:
+        log("SESSION_LINKS is not JSON; no session links")
+        return {}
+    if not isinstance(cfg, dict):
+        log("SESSION_LINKS is not a JSON object; no session links")
+        return {}
+    links = {}
+    for ns, tpl in cfg.items():
+        if (isinstance(ns, str) and isinstance(tpl, str)
+                and tpl.startswith("https://") and tpl.count("{session}") == 1):
+            links[ns] = tpl
+        else:
+            log(f"SESSION_LINKS[{ns!r}] wants an https:// URL with one {{session}}; dropped")
+    return links
+
+
+SESSION_LINKS = _session_links(os.environ.get("SESSION_LINKS", ""))
+
 # On SIGTERM, how long requests already in flight get before the history is
 # flushed and the process exits (well inside the pod's 30 s grace).
 SHUTDOWN_DRAIN_S = 5.0
@@ -5762,6 +5797,12 @@ class Handler(BaseHTTPRequestHandler):
             out["review"] = {"state": "seed"}
         else:
             out["review"] = None
+        said = out["declared"]
+        if said and said.get("session"):
+            tpl = SESSION_LINKS.get((said.get("by") or {}).get("namespace") or "")
+            if tpl:
+                out["declared"] = {**said, "session_url": tpl.replace(
+                    "{session}", quote(said["session"], safe=""))}
         return out
 
     def _used_by(self, kind: str, ident: str) -> dict:

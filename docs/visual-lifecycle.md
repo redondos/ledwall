@@ -66,6 +66,16 @@ choice, 2026-10-26.
   after making something. The server cannot check it, and the dialog says so.
   The model is hermes' LiteLLM route (`opus`, the newest Opus that
   claude-bridge resolved), not a version number, which hermes cannot see.
+  When hermes says which **session** asked for it, the session is a link to
+  that session's trace in Langfuse (homelab #1430): model and tool calls,
+  timings, tokens, a notional cost, and no text. The server adds
+  `declared.session_url` from `$SESSION_LINKS`
+  (`{"<namespace>": "https://…/{session}"}`). The lookup is keyed by the
+  namespace the server attributed the `PUT` to, so it ignores whatever agent
+  name the author typed: only hermes' pod gets a link, and reader-agent's
+  sessions, which are never traced, never do. The browser opens Langfuse
+  itself, behind Cloudflare Access. This server holds no Langfuse key and
+  never fetches the URL.
 - **On the panels**: per panel, when it last came on and went off, and how
   many times it was shown. Read every 5 s from what each board reports, so it
   also sees the carousel moving by itself and every scene step. A board gone
