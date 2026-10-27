@@ -84,10 +84,14 @@ history-only branch that is never merged, so the one-home rule holds.
 
 On removal, every file the mirror had merged was checked byte-for-byte
 against the PVC before it left `main`: 6 effects, 6 live scripts and 3
-catalog pieces with their registry entries. A fresh backup of the namespace
-was taken first (`visuals-pre-mirror-removal-20261027`, kept 90 days). All
-of them stay in this repo's history. The OneCLI agent, its token and the
-pod's proxy wiring were kept for future use, owner's choice.
+catalog pieces with their registry entries, all identical to the versions
+the mirror merged. One had changed in the repo since: `fx/cyclic.py` gained
+`WARMUP_S = 20` in 0.20.0. That version was pushed to the server first
+(`PUT /fx/cyclic.py`, which also rewrote the S3's copy), so the PVC holds it
+byte-for-byte. A fresh backup of the namespace was taken first
+(`visuals-pre-mirror-removal-20261027`, kept 90 days). All of them stay in
+this repo's history. The OneCLI agent, its token and the pod's proxy wiring
+were kept for future use, owner's choice.
 
 **Every catalog piece has an asset for both panels.** The 64×32 master is
 row-doubled for the S3 by the server. When doubling would distort it, hermes

@@ -74,8 +74,9 @@ an undecodable gif and its module is unloaded — nothing else breaks.
 into a loop for a flash slot (`POST /p/m4/gifs {"fx": NAME}`, the M4's only
 way to play an effect), it runs the effect that many seconds at its own
 pace (`FPS`, or 12 for flat out) before the first frame it keeps. Set it
-when the first seconds are a seed rather than the picture: `cyclic` needs
-~20 s for its spirals to form, `ripples` ~15 s for the water to fill.
+when the first seconds are a seed rather than the picture: `ripples` needs
+~15 s for the water to fill, and hermes' `cyclic` (on the server) 20 s for
+its spirals to form.
 Without it a bake warms up for 3 s; a request's `warmup` overrides both.
 A number of seconds, 0–60, or the push is refused.
 
