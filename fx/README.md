@@ -98,8 +98,11 @@ v1 squared both the field and the palette and read as black (mean 0.4).
 - `A = A * 2` allocates 16 KB at 64×64 and fragments the heap; a few hundred
   frames later the effect dies with `MemoryError`. Not in `frame()`.
 - `x[:] = ndarray` copies the RHS first: 250–340 ms at 64×64. Use the
-  `+=`/`*= 0.0` idiom or `uint8[:] = float_array` (dtype conversion, 8 ms —
-  the one copy you want; it also range-checks, so keep values in 0..255).
+  `+=`/`*= 0.0` idiom. A float → `uint8` conversion (`idx[:] = F`) is the one
+  copy you want and it range-checks, so keep values in 0..255 — but at 64×64
+  do it in 8-row chunks through views bound once in `start()`: one 4.3 KB
+  result cost ~250 ms every frame in most starts of `gray_scott` (looks like
+  a garbage collection per frame; `docs/fx.md`).
 - No `np.clip` at 64×64 (300–400 ms). Soft-clamp in place:
   `g·I / sqrt(1 + (g·I)²)` as in aurora, or rely on a bounded formula.
 - Row/column vectors (64 floats) are cheap to allocate; do your trig there

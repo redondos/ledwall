@@ -52,19 +52,39 @@ def test_animates(sim):
     assert s["moving"] >= 0.9, s
 
 
-def test_gray_scott_keeps_moving_after_the_initial_transient():
-    """A nonzero V ridge can outlive all visible motion (#1446). Measure the
-    rendered frames, not just the reaction's max(V), well past that trap."""
+def test_gray_scott_evolves_without_settling_or_restarting():
+    """#1446: the reaction settled into a still frame by ~frame 500, and a
+    reseed watchdog only turned that into a visible restart every ~25 s.
+    Measure the rendered frames well past that point: every window must keep
+    moving, and no frame may jump the way a wipe back to seed squares does."""
     s = fxsim.Sim("gray_scott", seed=1)
     prev = s.rgb().astype(np.int16)
     deltas = []
-    for _ in range(1599):
+    for _ in range(2999):
         px = s.rgb().astype(np.int16)
         deltas.append(float(np.abs(px - prev).mean()))
         prev = px
-    for start in (400, 800, 1200, 1400):
+    for start in range(400, 2800, 200):
         motion = np.mean(deltas[start:start + 200])
-        assert motion > 0.02, (start, motion)
+        assert motion > 0.05, (start, motion)
+    assert max(deltas[400:]) < 5.0, max(deltas[400:])
+
+
+def test_gray_scott_stays_finite_at_every_knob_extreme():
+    """The explicit scheme blows up to inf/NaN above DU ~ 0.19 within a dozen
+    frames, and on the board a NaN raises in the uint8 conversion and drops
+    the effect from the carousel. Every corner of the slider ranges has to
+    survive, with STEPS at its maximum for the fastest blow-up."""
+    import itertools
+    knobs = fxsim.knob_schema(fxsim.load("gray_scott"))
+    corners = itertools.product(*[(knobs[k]["min"], knobs[k]["max"])
+                                  for k in ("F", "K", "DU", "DV")])
+    for f, k, du, dv in corners:
+        s = fxsim.Sim("gray_scott", seed=1,
+                      knobs={"F": f, "K": k, "DU": du, "DV": dv, "STEPS": knobs["STEPS"]["max"]})
+        for _ in range(150):
+            s.frame()
+        assert np.isfinite(s.state.U).all() and np.isfinite(s.state.V).all(), (f, k, du, dv)
 
 
 def test_palette_has_true_black(sim):
@@ -86,7 +106,8 @@ def test_warm_up_runs_board_seconds_at_the_effects_own_pace():
     """A slot bake reads frames at its own fps (2 here); a step-per-frame
     effect still needs the steps it would take on the board in that time, so
     the warm-up runs at the effect's FPS and hands the caller's clock back."""
-    s = fxsim.Sim("gray_scott", seed=1, default_fps=2.0)   # gray_scott: FPS = 20
+    s = fxsim.Sim("gray_scott", seed=1, default_fps=2.0)
+    s.mod.FPS = 20  # a paced effect; every shipped one runs flat out (FPS = 0)
     s.clock.dt = 0.5
     assert s.warm_up(20.0) == 400 and s.frames == 400
     assert s.clock.t == pytest.approx(1000.0 + 20.0)

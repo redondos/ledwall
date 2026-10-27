@@ -9,7 +9,7 @@ only on sparse moving structure:
 
 | Module | What | Grid | Measured |
 |---|---|---|---|
-| `gray_scott.py` | reaction-diffusion, crawling/splitting spots | 32×32 ×2 | 20 fps (target 20) |
+| `gray_scott.py` | reaction-diffusion on a 64×64 torus, chaotic band (F 0.018 / K 0.051): spots and arcs that crawl, split and merge and never settle | 64×64 | 9–10.6 fps |
 | `ripples.py` | raindrop rings + slow travelling waves on black water, slope-lit | 64×64 | 13 fps |
 | `aurora.py` | green→teal→violet curtains swaying low over black | 64×64 | 11 fps |
 
@@ -111,11 +111,17 @@ Colourising and scaling happen in C (`display.refresh`, ~12 ms for a dirty
 raises mid-run is dropped from the lap like an undecodable gif, and the
 module is unloaded (`sys.modules` + `gc.collect()`) when the slot ends.
 
-`gray_scott` also checks every 100 frames for a stalled reaction, not just a
-dead one: a stationary border ridge keeps `max(V)` high after visible motion
-has stopped, so the watchdog compares RMS `V` change against a saved snapshot
-and reseeds below `MOTION_MIN` (#1446). Its `WARMUP_S = 10` keeps slot bakes
-past the initial seed rings.
+`gray_scott` runs at 64×64 with wrap-around edges, because nothing else keeps
+it alive and moving (#1446): at 32×32 with the original "mitosis" parameters
+it settled into a still border ridge by frame ~500, and no F/K on a 32×32
+grid, fixed or wrapped, both stayed alive and kept moving over 8,000 frames;
+a 64×64 torus at F 0.018 / K 0.051 did, 8/8 seeds over 20,000 frames in the
+simulator. It keeps a death/stall check every 100 frames (`DEAD_V`,
+`MOTION_MIN`, NaN-safe) as a backstop that does not fire in normal running;
+a stall used to cost a visible restart every ~25 s. `WARMUP_S = 40` (the
+pattern takes ~480 steps to form) keeps slot bakes past the seed rings.
+`DU` is capped at 0.18: the explicit scheme goes to NaN above ~0.19, and on
+the board a NaN raises in the `uint8` conversion and drops the effect.
 
 ## Simulating off-board
 
@@ -155,9 +161,11 @@ frame time, which only the board measures (next table).
 
 Two consequences:
 
-- **32×32 ×2 when the physics is heavy, 64×64 when it is light.** Gray-Scott
-  (two Laplacians a step) runs at 20 fps only at 32; the wave equation and
-  the separable aurora fit at native 64.
+- **32×32 ×2 when the physics is heavy, 64×64 when it is light — unless
+  32×32 cannot hold the behaviour.** The 2026-10-23 measurement was
+  Gray-Scott at 20 fps only at 32×32, and that version is the one that froze
+  (#1446); at 64×64 it runs 9–10.6 fps. The wave equation and the separable
+  aurora fit at native 64.
 - **The hot loop must not allocate anything large.** The *same* 22 ms
   step measured 82 ms inside `code.py` (and 101 ms in a REPL seeded with
   2,000 live objects): `a + b` allocates a fresh array, and MicroPython's
@@ -175,8 +183,20 @@ Two consequences:
   ndarray on the right of a slice assignment** — `T[:] = a` copies, write
   `T *= 0.0; T += a`; no `np.clip` — clamp with in-place math (ripples uses
   `s/√(1+s²)` via `**= -0.5`) or bound the field by construction (aurora);
-  scalar fills `S[:] = 0.0` and dtype conversions `idx[:] = S` are fine but
-  the conversion **range-checks** rather than wraps. Small allocations
+  scalar fills `S[:] = 0.0` are fine and dtype conversions range-check rather
+  than wrap. **Do not convert a whole 64×64 float field with one
+  `idx[:] = S`** (2026-10-27): it allocates its 4.3 KB `uint8` result in a
+  single block, and in most starts of `gray_scott` that one request cost
+  ~250 ms *every frame* — 3–4 fps — while the same file ran at 12 fps in the
+  others. Free memory sat flat in the slow starts and fell ~9 KB a frame in
+  the fast ones (a `gc.mem_free()` trace), which is what a full collection
+  per frame looks like; the collection is inferred, not observed. Converting
+  eight rows at a time through views
+  bound once in `start()` (`for dst, src in chunks: dst[:] = src`, 512 B
+  temporaries) made 4 of 4 starts hold 9–10.6 fps. `ripples` and `aurora`
+  still use the single conversion and were not re-measured across starts.
+  Likewise `L[1:, :] += a[:-1, :]` (subscript form) costs 11.7 ms in the REPL;
+  `x += y` on a view bound to a variable 0.4–0.8 ms in `code.py`. Small allocations
   (64-float rows, slice objects) cost nothing measurable. Also: ndarrays have
   no `<<`/`|`, and `memoryview[:] = ndarray` is unsupported (`tobytes()`
   works). And because a flat-out effect starves the VM's background tasks,
