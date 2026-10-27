@@ -1489,8 +1489,18 @@
     const a = d.declared;
     if (a) {
       host.appendChild(el("h3", null, "What its author says"));
+      /* The server adds session_url only for a namespace whose sessions are
+         traced (SESSION_LINKS): the link opens that trace in a new tab. */
+      let session = a.session;
+      if (a.session && /^https:\/\//.test(a.session_url || "")) {
+        session = el("a", null, a.session);
+        session.href = a.session_url;
+        session.target = "_blank";
+        session.rel = "noopener";
+        session.title = "what this session did: model and tool calls, timings, tokens";
+      }
       rows(null, [["agent", a.agent], ["model", a.model], ["asked on", a.asked_on],
-        ["asked at", when(a.asked_at)], ["session", a.session]]);
+        ["asked at", when(a.asked_at)], ["session", session]]);
       if (a.prompt) host.appendChild(el("blockquote", "prompt", a.prompt));
       if (a.notes) notesBox("the author's notes", a.notes);
       /* The connection is named only when it is not the one that made the
