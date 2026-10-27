@@ -133,7 +133,10 @@ class GitMirror:
         pull request is open for it.
 
         Returns {"changed": [paths], "commit": sha or None, "branch": name,
-        "pr": {"number", "url"} or None, "pr_error": str or None}. When every
+        "pr": {"number", "url"} or None, "pr_error": str or None, "tree":
+        {path: blob sha} on the branch after this sync and "base": the same
+        on the base branch, both for the mirrored prefixes only — which is
+        what lets a caller say, per file, "in review" or "adopted". When every
         file already matches the branch, nothing is written and `changed` is
         empty.
         """
@@ -160,6 +163,9 @@ class GitMirror:
         gone = sorted(p for p in entries
                       if p.startswith(self.prefixes)
                       and p not in files and p not in inherited)
+        mine = lambda tree: {p: s for p, s in tree.items() if p.startswith(self.prefixes)}
+        after = {p: s for p, s in entries.items() if p not in gone}
+        after.update({p: blob_sha(files[p]) for p in changed})
         result = {
             "changed": changed,
             "removed": gone,
@@ -167,6 +173,8 @@ class GitMirror:
             "branch": self.branch,
             "pr": None,
             "pr_error": None,
+            "tree": mine(after),
+            "base": mine(inherited),
         }
         if not changed and not gone:
             # Report an already standing PR so the caller can link it, but do
@@ -178,6 +186,25 @@ class GitMirror:
                                         message, removed=gone)
         result["pr"], result["pr_error"] = self._standing_pull(message, body, create=True)
         return result
+
+    def inspect(self) -> dict:
+        """The same {"branch", "tree", "base", "pr", "pr_error"} a sync reports,
+        by reading only: no commit, no branch creation, no pull request. This
+        is what a timed check may do. A sync after a reset re-commits every
+        authored file not on the base and opens a new PR — undoing the owner's
+        reject — so only a real write may ever cause one. A missing branch
+        reads as an empty tree."""
+        mine = lambda tree: {p: s for p, s in tree.items() if p.startswith(self.prefixes)}
+        try:
+            head = self._ref_sha(self.branch)
+        except GitMirrorError as exc:
+            if exc.status != 404:
+                raise
+            head = None
+        tree = mine(self._tree_entries(self._commit_tree(head))) if head else {}
+        base = mine(self._tree_entries(self._commit_tree(self._ref_sha(self.base))))
+        pr, err = self._standing_pull("", "", create=False) if head else (None, None)
+        return {"branch": self.branch, "tree": tree, "base": base, "pr": pr, "pr_error": err}
 
     def reset_branch(self) -> str:
         """Point the branch back at the base head, discarding everything the

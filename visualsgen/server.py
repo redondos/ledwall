@@ -78,7 +78,9 @@ import copy
 import random
 import re
 import shutil
+import signal
 import socket
+import sys
 import threading
 import time
 import traceback
@@ -1241,22 +1243,47 @@ class Mirror:
         self.client = client          # a GitMirror, or None when unconfigured
         self.debounce_s = debounce_s
         self._cv = threading.Condition()
-        self._due: float | None = None
+        self._due: float | None = None        # a sync, owed to a write
+        self._check_due: float | None = None  # a read-only look, on a timer
+        # Exists from a write until the sync that carried it: a restart inside
+        # the debounce must still sync, and nothing else may.
+        self.pending = data_dir / ".mirror-pending"
         self.last: dict = {"state": "idle" if client else "off (no GIT_MIRROR_TOKEN)"}
+        # Per-file shas from the last sync or check, branch and base: what GET
+        # /info compares a visual against to say "in review" or "adopted".
+        # Kept out of `last`, which GET /mirror serves whole.
+        self.review: dict | None = None
+
+    # A merge or a close happens on GitHub, not here, so with no writes the
+    # review state would go stale. The timed look is read-only
+    # (GitMirror.inspect): a *sync* after the owner's reset would re-commit
+    # everything just rejected and open a new PR, so only a write causes one.
+    REFRESH_S = 3600.0
+    BOOT_CHECK_S = 60.0
 
     def start(self):
         if self.client is None:
             log("[mirror] off: no GIT_MIRROR_TOKEN")
             return
+        with self._cv:
+            self._check_due = time.monotonic() + self.BOOT_CHECK_S
+            if self.pending.exists():
+                self._due = time.monotonic() + self.BOOT_CHECK_S
         threading.Thread(target=self._loop, daemon=True, name="mirror").start()
         log(f"[mirror] {self.client.repo} branch {self.client.branch}, "
-            f"{self.debounce_s:g}s after the last write")
+            f"{self.debounce_s:g}s after the last write, review state read every "
+            f"{self.REFRESH_S:g}s"
+            + (", a write from before the restart still to sync" if self._due else ""))
 
     def schedule(self):
         """Called after any successful authored write. Resets the timer, so a
         burst of writes produces one sync at the end of the burst."""
         if self.client is None:
             return
+        try:
+            self.pending.touch()
+        except OSError as exc:
+            log(f"[mirror] cannot mark a pending sync: {exc}")
         with self._cv:
             self._due = time.monotonic() + self.debounce_s
             self.last = {**self.last, "state": "pending"}
@@ -1265,18 +1292,29 @@ class Mirror:
     def _loop(self):
         while True:
             with self._cv:
-                while self._due is None:
-                    self._cv.wait()
-                wait = self._due - time.monotonic()
-                if wait > 0:
-                    self._cv.wait(wait)
-                    continue      # a later write pushed the deadline out
-                self._due = None
+                while True:
+                    now = time.monotonic()
+                    if self._due is not None and now >= self._due:
+                        self._due, action = None, self.sync
+                        break
+                    if self._check_due is not None and now >= self._check_due:
+                        action = self.check
+                        break
+                    due = [d for d in (self._due, self._check_due) if d is not None]
+                    self._cv.wait(max(0.0, min(due) - now) if due else None)
+                self._check_due = time.monotonic() + self.REFRESH_S
             try:
-                self.sync()
+                action()
             except Exception as exc:          # a mirror must never take the server down
-                log(f"[mirror] failed: {exc}")
-                self.last = {"state": "error", "error": str(exc), "at": _now_iso()}
+                log(f"[mirror] {action.__name__} failed: {exc}")
+                if action == self.sync:       # a failed look is not a failed mirror
+                    self.last = {"state": "error", "error": str(exc), "at": _now_iso()}
+
+    def check(self):
+        """Refresh the review state without writing anything to GitHub."""
+        got = self.client.inspect()
+        self.review = {"at": _now_iso(), "branch": got["branch"], "pr": got["pr"],
+                       "tree": got["tree"], "base": got["base"]}
 
     def collect(self) -> dict:
         """The authored files as {repo path: bytes}."""
@@ -1318,10 +1356,15 @@ class Mirror:
             raise ApiError(503, "mirroring is off: this server has no GIT_MIRROR_TOKEN")
         files = self.collect()
         if not files:
+            self.pending.unlink(missing_ok=True)
             self.last = {"state": "clean", "changed": [], "at": _now_iso()}
             return self.last
         head, body = self._message(files)
         result = self.client.sync(files, head, body)
+        self.pending.unlink(missing_ok=True)
+        self.review = {"at": _now_iso(), "branch": result.get("branch"),
+                       "pr": result.get("pr"), "tree": result.pop("tree", {}),
+                       "base": result.pop("base", {})}
         moved = result["changed"] + result["removed"]
         self.last = {"state": "synced" if moved else "clean",
                      "at": _now_iso(), **result}
@@ -1331,6 +1374,44 @@ class Mirror:
                 f"{self.client.branch} {str(result.get('commit'))[:8]}"
                 + (f", PR #{result['pr']['number']}" if result.get("pr") else ""))
         return self.last
+
+    def path_of(self, kind: str, ident: str, files: dict) -> str | None:
+        """Where a visual sits in the repo, by the rules `collect` uses."""
+        if kind == "fx":
+            return f"fx/{ident}.py"
+        if kind == "live":
+            return f"live/{ident}.py"
+        if kind == "catalog":
+            src = f"catalog/incoming/{ident}.py"
+            return src if src in files else f"catalog/incoming/{ident}.gif"
+        return None
+
+    def review_of(self, kind: str, ident: str) -> dict | None:
+        """Where one visual stands in review: `waiting` (changed since the
+        last sync), `in review` (on the branch, PR open), `on the branch` (no
+        PR open: closed, or not opened yet), `adopted` (the same bytes are on
+        the base branch), `off` (no token) or `unknown` (no sync since boot).
+        None for kinds that are never mirrored (presets, scenes)."""
+        if kind not in ("fx", "live", "catalog"):
+            return None
+        if self.client is None:
+            return {"state": "off"}
+        files = self.collect()
+        path = self.path_of(kind, ident, files)
+        data = files.get(path)
+        out = {"path": path, "branch": self.client.branch, "repo": self.client.repo}
+        if data is None:
+            return {**out, "state": "not mirrored"}
+        r = self.review
+        if r is None:
+            return {**out, "state": "unknown"}
+        sha = gitmirror.blob_sha(data)
+        out.update(pr=r["pr"], checked_at=r["at"])
+        if r["base"].get(path) == sha:
+            return {**out, "state": "adopted"}
+        if r["tree"].get(path) == sha:
+            return {**out, "state": "in review" if r["pr"] else "on the branch"}
+        return {**out, "state": "waiting"}
 
     @staticmethod
     def _message(files: dict) -> tuple[str, str]:
@@ -1712,6 +1793,16 @@ class Store:
         # failure that turns a panel black on its own, and that was only ever
         # printed to a serial console nobody is attached to.
         self.gif_error: dict | None = None
+        # Slots told to `pull` and not yet seen on the board: {name: {seq,
+        # bytes, source}}. The report that first lists one after its pull is
+        # the flash write, counted through on_installed(store, source, bytes).
+        # The board's pull request itself carries no marker to tell it from
+        # a browser fetching the same file, so the install is what counts.
+        self.pending_pulls: dict[str, dict] = {}
+        self.on_installed = None
+        # The ETag of the served loop the board holds: what it sent as
+        # If-None-Match, or last fetched. Only that loop is on its server slot.
+        self.board_etag: str | None = None
         # What `power on` should put back: the show (or scene) that was on
         # the panel when something turned it black. Written to power.json so
         # a restart does not forget what "on" meant — off is the one state
@@ -1924,6 +2015,7 @@ class Store:
         not a 304): the first half of a `pattern` show's landing evidence."""
         with self.change:
             self.fetched = {"etag": etag, "at": _now_iso()}
+            self.board_etag = etag
             self.change.notify_all()
 
     def note_firmware(self, header: str, error: str = ""):
@@ -1955,8 +2047,32 @@ class Store:
         without the name — and the difference (no room, a short read, a 404)
         only ever existed on a serial console nobody is attached to."""
         why = error.strip()[:120]
+        installed = []
         with self.change:
             self.slot_error = {"error": why, "at": _now_iso()} if why else None
+            # Settled against the report this error came with (note_slots ran
+            # first): listed and not named in the error = installed; named in
+            # the error = refused; neither = not pulled yet, still pending.
+            names = {s["name"] for s in self.slots or () if s["kind"] == "gif"}
+            for name, p in list(self.pending_pulls.items()):
+                if self.slots_seq <= p["seq"]:
+                    continue
+                if name in why:
+                    del self.pending_pulls[name]
+                elif name in names:
+                    installed.append(self.pending_pulls.pop(name))
+        for p in installed:
+            if self.on_installed:
+                self.on_installed(self, p["source"], p["bytes"])
+
+    def expect_pull(self, name: str, row: dict):
+        with self.change:
+            self.pending_pulls[name] = {"seq": self.slots_seq, "bytes": row["bytes"],
+                                        "source": row["source"]}
+
+    def note_board_etag(self, etag: str | None):
+        with self.change:
+            self.board_etag = etag
 
     def note_gif_error(self, error: str):
         """The board's X-Gif-Error: the file, the exception and its free heap
@@ -1975,6 +2091,14 @@ class Store:
             if s["current"]:
                 return s
         return None
+
+    def served_visual(self) -> tuple[str, str] | None:
+        """Which visual the served loop is: `catalog:<id>` or `pattern:<name>`
+        in its source. An upload, or a bake from before 0.17.0 (`pattern`
+        alone), is no visual anyone can look up."""
+        snap = self.snapshot
+        kind, _, name = (snap.source if snap else "").partition(":")
+        return (kind, name) if kind in ("catalog", "pattern") and name else None
 
     def now(self) -> dict | None:
         """What the panel is showing, as far as the server can know: the
@@ -2143,7 +2267,9 @@ class Store:
                     f"lower fps, or fewer seconds",
                 )
             seconds, frames = validate_gif(data, self.panel, cap)
-            snap = self.publish(data, "pattern", seconds)
+            # Named, so the served loop says which pattern it is (status,
+            # the sidecar, and ShowTracker's "last shown").
+            snap = self.publish(data, f"pattern:{params['test']}", seconds)
             log(f"[bake:{self.panel.id}] {params['test']} -> {len(data)} bytes, "
                 f"{frames} frames, {seconds:g}s, etag {snap.etag} in "
                 f"{time.monotonic() - t0:.1f}s")
@@ -2342,8 +2468,8 @@ class Scenes:
 INFO_WRITABLE = ("catalog", "fx", "live", "preset", "scene")
 INFO_KINDS = INFO_WRITABLE + ("pattern",)
 # What an author may say about its own work, and how much of it.
-INFO_DECLARED = {"agent": 48, "model": 120, "asked_on": 120, "session": 120,
-                 "prompt": 8000, "notes": 8000}
+INFO_DECLARED = {"agent": 48, "model": 120, "asked_on": 120, "asked_at": 40,
+                 "session": 120, "prompt": 8000, "notes": 8000}
 INFO_MAX_BYTES = 64 * 1024
 # The namespaces allowed to write here, by the name the owner calls them.
 CALLER_NAMES = {"hermes": "ohmniscient", "agent-b": "Resident B",
@@ -2427,21 +2553,46 @@ def caller_of(address: str, headers) -> dict:
 
 
 class Provenance:
-    """When each authored thing was made, by whom, and what its author says
-    about it. One JSON file under $DATA_DIR, keyed "<kind>/<id>".
+    """A visual's history. One JSON file under $DATA_DIR, keyed "<kind>/<id>".
 
-    Two halves, kept apart because only one can be trusted:
+    Kept in separate parts, because only some of them can be trusted:
       made      what the server saw: the first write, the last write, how
                 many, and who connected for each (caller_of);
       declared  what the author reported with PUT /info/<kind>/<id> —
-                agent, model, the prompt, where it was asked. The server
-                cannot check any of it, and the UI says so.
-    A delete forgets the record, so a new piece under an old id starts clean."""
+                agent, model, the prompt, where and when it was asked. The
+                server cannot check any of it, and the UI says so;
+      shown     per panel, when it last came on and went off, from what the
+                panel reported (ShowTracker), and how many times;
+      flash     how many times a board downloaded it into its own flash, and
+                how many bytes that cost — the wear the HARD RULE is about.
+    A delete forgets the record, so a new piece under an old id starts clean.
+
+    `made`/`declared` are saved on the write. `shown`/`flash` change on their
+    own clock (a scene can switch every 5 s), so they mark the file dirty and
+    `flush` — every FLUSH_S from `start` — writes it at most that often."""
+
+    FLUSH_S = 30.0
 
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.Lock()
+        self._dirty = False
         self.items: dict[str, dict] = {}
+
+    def start(self):
+        def loop():
+            while True:
+                time.sleep(self.FLUSH_S)
+                try:
+                    self.flush()
+                except OSError as exc:
+                    log(f"[info] could not save {self.path}: {exc}")
+        threading.Thread(target=loop, daemon=True, name="provenance").start()
+
+    def flush(self):
+        with self._lock:
+            if self._dirty:
+                self._save()
 
     def load(self):
         if not self.path.exists():
@@ -2459,6 +2610,41 @@ class Provenance:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         _write_atomic(self.path, json.dumps(self.items, indent=2, sort_keys=True)
                       .encode() + b"\n")
+        self._dirty = False
+
+    def on_panel(self, panel: str, visual: tuple[str, str] | None, how: str | None):
+        """What `panel` shows now, as ShowTracker read it. Closes whatever
+        else was open on that panel and opens this one, unless it is already
+        open — so a tick that sees no change writes nothing, and a restart
+        does not count the piece that was on as shown again."""
+        now = _now_iso()
+        key = f"{visual[0]}/{visual[1]}" if visual else None
+        with self._lock:
+            for k, rec in self.items.items():
+                p = (rec.get("shown") or {}).get("panels", {}).get(panel)
+                if p and p.get("until") is None and k != key:
+                    p["until"] = now
+                    self._dirty = True
+            if key is None:
+                return
+            rec = self.items.setdefault(key, {})
+            shown = rec.setdefault("shown", {"times": 0, "panels": {}})
+            p = shown["panels"].get(panel)
+            if p and p.get("until") is None:
+                return
+            shown["times"] += 1
+            shown["panels"][panel] = {"since": now, "until": None, "how": how}
+            self._dirty = True
+
+    def flashed(self, kind: str, ident: str, panel: str, nbytes: int):
+        """A board downloaded this visual into its own flash."""
+        with self._lock:
+            rec = self.items.setdefault(f"{kind}/{ident}", {})
+            f = rec.setdefault("flash", {"writes": 0, "bytes": 0})
+            f["writes"] += 1
+            f["bytes"] += nbytes
+            f["last"] = {"at": _now_iso(), "panel": panel, "bytes": nbytes}
+            self._dirty = True
 
     def get(self, kind: str, ident: str) -> dict | None:
         with self._lock:
@@ -2487,6 +2673,15 @@ class Provenance:
                                       or len(value) > INFO_DECLARED[key]):
                 raise ApiError(400, f"{key}: a string of at most {INFO_DECLARED[key]} "
                                     f"characters, or null to clear it")
+        if (fields.get("asked_at") or "").strip():
+            try:
+                when = datetime.fromisoformat(fields["asked_at"].strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ApiError(400, "asked_at: an ISO 8601 time, e.g. "
+                                    "2026-10-26T20:30:00Z") from exc
+            if when.tzinfo is None:
+                raise ApiError(400, "asked_at: give the time zone (Z or +hh:mm)")
+            fields = {**fields, "asked_at": when.astimezone(timezone.utc).isoformat()}
         with self._lock:
             rec = self.items.setdefault(f"{kind}/{ident}", {})
             said = dict(rec.get("declared") or {})
@@ -2512,6 +2707,131 @@ class Provenance:
             if self.items.pop(f"{kind}/{ident}", None) is not None:
                 self._save()
 
+
+
+def visual_on(store: "Store", catalog: Catalog) -> tuple[tuple[str, str] | None, str | None]:
+    """The visual a panel is showing now, as an /info (kind, id), and how
+    that is known. (None, "offline") when the board holds no connection;
+    (None, None) when it is on black, or what it plays maps to no visual.
+
+    The board's own report is the evidence wherever it exists, so this also
+    sees the carousel moving by itself and every scene step. A board that has
+    never reported is credited only with the served loop it actually fetched."""
+    run = store.streamer.status()
+    streaming = bool(run and run.get("connected") and not run.get("error"))
+    if not streaming and store.streams == 0:
+        return None, "offline"
+    now = store.now()
+    if now is None:
+        return None, None
+    kind, name = now["kind"], now["name"]
+    if kind in ("stream", "live"):
+        how = "streamed from the server"
+        if kind == "live":
+            return ("live", name), how
+        return (("fx", name[3:]) if name.startswith("fx:") else ("pattern", name)), how
+    reported = store.slots is not None
+    how = "reported by the board" if reported else "the loop it fetched (it reports nothing else)"
+    if kind == "fx":
+        return ("fx", name), how
+    if kind == "gif":
+        src = (store.gifs.get(name) or {}).get("source") or {}
+        if src.get("kind") in ("catalog", "live", "pattern") and src.get("name"):
+            return (src["kind"], src["name"]), how
+        for cid in (name, re.sub(r"^\d+-", "", name)):
+            if catalog.get(cid) is not None:
+                return ("catalog", cid), how
+        return None, None
+    if kind == "server":
+        # The slot plays the loop the board holds, which is not the one just
+        # published until it has fetched it.
+        snap = store.snapshot
+        if not (snap and etag_matches(store.board_etag, snap.etag)):
+            return None, None
+        return store.served_visual(), how
+    return None, None                              # black
+
+
+def visual_exists(kind: str, ident: str, catalog: Catalog, fx: dict,
+                  scripts: "LiveLibrary") -> bool:
+    """Whether /info would find it: a deleted piece still playing from a slot
+    must not grow a new history under its old id."""
+    if kind == "catalog":
+        return catalog.get(ident) is not None
+    if kind == "fx":
+        return ident in fx
+    if kind == "live":
+        return scripts.get(ident) is not None
+    if kind == "pattern":
+        return ident in PATTERNS
+    return False
+
+
+class ShowTracker:
+    """Reads what every panel shows every SAMPLE_S and hands it to
+    Provenance.on_panel, which keeps "last shown" per visual and panel.
+    Sampling rather than hooking show requests: the boards change by
+    themselves (the carousel, a scene step, a reboot), and the report is
+    what is true."""
+
+    SAMPLE_S = 5.0
+    # A board drops and retakes its stream on every control line and on its
+    # own reconnects; only an absence longer than this means it went dark.
+    OFFLINE_GRACE_S = 60.0
+
+    def __init__(self, stores: dict, catalog: Catalog, provenance: Provenance, exists):
+        self.stores = stores
+        self.catalog = catalog
+        self.provenance = provenance
+        self.exists = exists               # (kind, id) -> bool
+        self._gone: dict[str, float] = {}
+        # Panels seen connected since this process started. Until then an
+        # absence is this server's own restart, not the board going dark: a
+        # board whose retry backoff grew while the pod was down can take
+        # minutes to come back, and must find what it was showing still open.
+        self._seen: set[str] = set()
+
+    def tick(self):
+        for pid, store in self.stores.items():
+            try:
+                visual, how = visual_on(store, self.catalog)
+                if how == "offline":
+                    if pid not in self._seen:
+                        continue
+                    since = self._gone.setdefault(pid, time.monotonic())
+                    if time.monotonic() - since < self.OFFLINE_GRACE_S:
+                        continue
+                else:
+                    self._seen.add(pid)
+                    self._gone.pop(pid, None)
+                if visual is not None and not self.exists(*visual):
+                    visual = None
+                self.provenance.on_panel(pid, visual, how)
+            except Exception as exc:       # a sampler must never take the server down
+                log(f"[shown:{pid}] {exc!r}")
+
+    def start(self):
+        def loop():
+            while True:
+                self.tick()
+                time.sleep(self.SAMPLE_S)
+        threading.Thread(target=loop, daemon=True, name="shown").start()
+
+
+def wire_history(stores: dict, catalog: Catalog, fx: dict, scripts: "LiveLibrary",
+                 provenance: Provenance) -> ShowTracker:
+    """Connect the boards' stores to the history: slot installs count as
+    flash writes, and a ShowTracker (not started) samples what they show."""
+    exists = lambda kind, ident: visual_exists(kind, ident, catalog, fx, scripts)
+
+    def installed(store: "Store", source: dict, nbytes: int):
+        kind, ident = source.get("kind"), source.get("name")
+        if kind and ident and exists(kind, ident):
+            provenance.flashed(kind, ident, store.panel.id, nbytes)
+
+    for store in stores.values():
+        store.on_installed = installed
+    return ShowTracker(stores, catalog, provenance, exists)
 
 
 def validate_scene(body, fx_catalog: dict, catalog: Catalog,
@@ -3828,6 +4148,7 @@ class Handler(BaseHTTPRequestHandler):
             store.note_slot_error(self.headers.get("X-Slot-Error") or "")
             store.note_gif_error(self.headers.get("X-Gif-Error") or "")
         client_etag = self.headers.get("If-None-Match")
+        store.note_board_etag(client_etag)
         self.send_response(200)
         self.send_header("Content-Type", "text/x-led-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -4100,6 +4421,10 @@ class Handler(BaseHTTPRequestHandler):
                 info = self.effects.put(name, self._read_body(FX_MAX_BYTES))
                 self.mirror.schedule()
                 self._made("fx", name)
+                # The push is itself the flash write: read back byte for byte.
+                self.provenance.flashed("fx", name,
+                                        next((p.id for p in PANELS if p.stream_host), "s3"),
+                                        info["bytes"])
                 self._json(200, info)
             else:
                 raise ApiError(405, "effect sources take GET and PUT")
@@ -4536,9 +4861,14 @@ class Handler(BaseHTTPRequestHandler):
         result = {"panel": store.panel.id, "name": name, "source": row["source"],
                   "bytes": row["bytes"], "etag": row["etag"], "at": row["at"],
                   "seconds": gif_seconds, "frames": frames}
-        result.update(self._relay_slot(
-            store, f"pull {name}", lambda names: name in names, float(wait),
-            stored=f" — {name}.gif is stored here, so POST again once it is back"))
+        store.expect_pull(name, row)
+        try:
+            result.update(self._relay_slot(
+                store, f"pull {name}", lambda names: name in names, float(wait),
+                stored=f" — {name}.gif is stored here, so POST again once it is back"))
+        except ApiError:
+            store.pending_pulls.pop(name, None)   # nothing was told to pull it
+            raise
         if not result["landed"]:
             result["note"] = (f"no X-Slots report naming {name} within {wait:g} s; "
                               f"the board may still be downloading — poll "
@@ -5064,6 +5394,9 @@ class Handler(BaseHTTPRequestHandler):
     def _made(self, kind: str, ident: str):
         self.provenance.written(kind, ident, self._caller())
 
+    def _exists(self, kind: str, ident: str) -> bool:
+        return visual_exists(kind, ident, self.catalog, self.fx, self.scripts)
+
     def _info(self, kind: str, ident: str):
         """`/info/<kind>/<id>`: GET everything known about one visual — what
         it is, when and how it was made, what its author said about it, what
@@ -5154,6 +5487,14 @@ class Handler(BaseHTTPRequestHandler):
             out["file_time"] = datetime.fromtimestamp(
                 path.stat().st_mtime, timezone.utc).replace(microsecond=0).isoformat()
         out["used_by"] = self._used_by(kind, ident)
+        out["shown"] = rec.get("shown")
+        out["flash"] = rec.get("flash")
+        if out["origin"] == "user":
+            out["review"] = self.mirror.review_of(kind, ident)
+        elif out["origin"] == "seed" and kind in ("fx", "live", "catalog"):
+            out["review"] = {"state": "seed"}
+        else:
+            out["review"] = None
         return out
 
     def _used_by(self, kind: str, ident: str) -> dict:
@@ -5194,13 +5535,20 @@ class Handler(BaseHTTPRequestHandler):
         # device revalidates with If-None-Match after every /stream NEW.
         headers = (("ETag", snap.etag), ("Cache-Control", "no-cache"))
         if etag_matches(self.headers.get("If-None-Match"), snap.etag):
+            if self.headers.get("X-Flash-Free") is not None:
+                store.note_board_etag(snap.etag)    # already on its flash
             self._respond(304, b"", "image/gif", headers)
             return
         self._respond(200, snap.data, "image/gif", headers)
         # A 200 here is the device taking the new loop (browsers hit the
-        # cache-busted URL too, but only the device sends X-Flash-Free).
+        # cache-busted URL too, but only the device sends X-Flash-Free). It
+        # counts as a flash write even when a board on USB discards the body:
+        # the count is of downloads, and the board says nothing either way.
         if self.headers.get("X-Flash-Free") is not None:
             store.note_fetch(snap.etag)
+            kind, _, ident = snap.source.partition(":")
+            if kind in ("catalog", "pattern") and ident and self._exists(kind, ident):
+                self.provenance.flashed(kind, ident, store.panel.id, len(snap.data))
 
     def _post_pattern(self):
         """Multi-target bake. One render per panel, sequentially, one lock."""
@@ -5320,6 +5668,9 @@ def main():
     Handler.scenes.load()
     Handler.provenance = Provenance(data_dir / "provenance.json")
     Handler.provenance.load()
+    Handler.provenance.start()
+    wire_history(bakery.stores, Handler.catalog, Handler.fx, Handler.scripts,
+                 Handler.provenance).start()
     # One slideshow runner per panel. It drives run_show with the same
     # libraries the API uses, and picks up a scene a previous process left
     # running — a rollout should not drop the wall to whatever is on flash.
@@ -5343,11 +5694,15 @@ def main():
     for name, info in fx_catalog.items():
         log("[serve]   fx %-12s %dx%d  %d knobs" % (name, info["size"], info["size"],
                                                     len(info["knobs"])))
+    # SIGTERM (every rollout) as a clean exit, so the history's last 30 s of
+    # shown/flash changes are flushed rather than dropped with the process.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        Handler.provenance.flush()
         httpd.server_close()
 
 

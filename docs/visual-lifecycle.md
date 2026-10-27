@@ -53,22 +53,40 @@ asked for, and says the other size is in the library. It never shows,
 installs or saves a preset for the other panel on its own: the owner's
 choice, 2026-10-26.
 
-**Each one keeps a history** (0.17.0), shown by the ⓘ on its tile and served
-at `GET /info/<kind>/<id>`. It has two parts:
+**Each one keeps a history**, shown by the ⓘ on its tile and served at
+`GET /info/<kind>/<id>` (0.17.0; the last three parts 0.18.0):
 
 - **What the server saw**: when each write arrived, how many there were, and
   who connected. Reverse DNS names a pod: hermes' pod resolves to
   `…hermes-agent.hermes.svc.cluster.local`, shown as ohmniscient. The web UI
   arrives through the ingress, and `kubectl port-forward` arrives from
   loopback.
-- **What the author says**: agent, model, the prompt verbatim, where it was
-  asked, and notes. Hermes sends it with `PUT /info/<kind>/<id>` right after
-  making something. The server cannot check it, and the dialog says so. The
-  model is hermes' LiteLLM route (`opus`, the newest Opus that claude-bridge
-  resolved), not a version number, which hermes cannot see.
+- **What the author says**: agent, model, the prompt verbatim, where and when
+  it was asked, and notes. Hermes sends it with `PUT /info/<kind>/<id>` right
+  after making something. The server cannot check it, and the dialog says so.
+  The model is hermes' LiteLLM route (`opus`, the newest Opus that
+  claude-bridge resolved), not a version number, which hermes cannot see.
+- **On the panels**: per panel, when it last came on and went off, and how
+  many times it was shown. Read every 5 s from what each board reports, so it
+  also sees the carousel moving by itself and every scene step. A board gone
+  for more than 60 s counts as dark; a reconnect inside that does not, and
+  after a server restart nothing closes until the board is seen again.
+- **Flash writes**: every time it went into a board's flash: a served loop
+  the board fetched (a `200` to its own request, which carries
+  `X-Flash-Free`; the UI's thumbnails do not), a slot install (the board's
+  first report listing the slot after the server told it to pull one; the
+  pull request itself looks like any browser's), an effect pushed to it.
+  That is the wear the HARD RULE in the README is about. A loop a board on
+  USB fetches and throws away still counts: the board does not say.
+- **Review in git**: the file's state in the mirror's review branch:
+  waiting to go up, in the open pull request, or merged into `main`
+  (adopted, a seed at the next image build). The mirror reads the branch a
+  minute after boot and then hourly, so a merge or close on GitHub shows
+  up without a write. That read never commits: only a write syncs, so a
+  reset after a rejected PR stays reset.
 
 Seeds show their registry date and build notes. Pieces made before 0.17.0
-show only their file time.
+show only their file time, and shown/flash counts start at 0.18.0.
 
 ## 2. Showing a library piece
 

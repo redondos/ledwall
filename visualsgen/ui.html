@@ -885,7 +885,7 @@
       const p = state.pattern[id];
       if (p && p.key === now.key) return "pattern: " + p.name;
       if (st.source === "upload") return "an uploaded GIF";
-      if (st.source === "pattern") return "a pattern from the server";
+      if (String(st.source || "").startsWith("pattern")) return "a pattern from the server";
       return "the server's loop";
     }
     return now.kind + " " + now.name;
@@ -1489,7 +1489,7 @@
     if (a) {
       host.appendChild(el("h3", null, "What its author says"));
       rows(null, [["agent", a.agent], ["model", a.model], ["asked on", a.asked_on],
-        ["session", a.session]]);
+        ["asked at", when(a.asked_at)], ["session", a.session]]);
       if (a.prompt) host.appendChild(el("blockquote", "prompt", a.prompt));
       if (a.notes) notesBox("the author's notes", a.notes);
       /* The connection is named only when it is not the one that made the
@@ -1547,6 +1547,54 @@
         host.appendChild(el("h3", null, "Used by"));
         host.appendChild(el("p", "said",
           "No preset or scene names it. Apple Home lists presets as inputs, so it is not one of them."));
+      }
+
+      /* Counted from 0.18.0 on: a "never" here means "not since then". */
+      const sh = d.shown;
+      const on = [];
+      Object.keys((sh && sh.panels) || {}).sort().forEach((pid) => {
+        const p = sh.panels[pid];
+        on.push([panelOf(pid).label || pid, p.until
+          ? "on " + when(p.since) + ", off " + ago(p.until)
+          : "on now, since " + when(p.since)]);
+      });
+      if (on.length) {
+        rows("On the panels", on.concat([["times shown", sh.times]]));
+        host.appendChild(el("p", "said",
+          "From what each board reports, read every few seconds."));
+      } else {
+        host.appendChild(el("h3", null, "On the panels"));
+        host.appendChild(el("p", "said", "Not seen on a panel since the server started counting (0.18.0)."));
+      }
+
+      const fl = d.flash;
+      rows("Flash writes", fl
+        ? [["writes", fl.writes], ["total", fmtSize(fl.bytes)],
+           ["last", when(fl.last.at) + " on " + (panelOf(fl.last.panel).label || fl.last.panel)
+             + " (" + fmtSize(fl.last.bytes) + ")"]]
+        : [["writes", "none since the server started counting (0.18.0)"]]);
+
+      const rv = d.review;
+      if (rv) {
+        const words = {
+          seed: "ships with the image: it is in main",
+          adopted: "merged into main; it becomes a seed at the next image build",
+          "in review": "in the review pull request, waiting for you",
+          "on the branch": "on the review branch, with no pull request open",
+          waiting: "changed since the last mirror; it goes up a few minutes after the last write",
+          "not mirrored": "the mirror does not carry it",
+          unknown: "not checked yet: the mirror checks a minute after the server starts, then hourly",
+          off: "the mirror is off on this server",
+        };
+        let pr = "";
+        if (rv.pr && /^https:\/\/github\.com\//.test(rv.pr.url || "")) {
+          pr = el("a", null, "#" + rv.pr.number);
+          pr.href = rv.pr.url;
+          pr.target = "_blank";
+          pr.rel = "noopener";
+        }
+        rows("Review in git", [["status", words[rv.state] || rv.state], ["pull request", pr],
+          ["file", rv.path ? rv.repo + " " + rv.path : ""], ["checked", when(rv.checked_at)]]);
       }
     }
   }

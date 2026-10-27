@@ -97,6 +97,10 @@ def server(tmp_path_factory):
     srv.Handler.scenes.load()
     srv.Handler.provenance = srv.Provenance(data / "provenance.json")
     srv.Handler.provenance.load()
+    # Slot installs count as flash writes, as in main(); the sampler it
+    # returns is not started: the tests build and tick their own.
+    srv.wire_history(bakery.stores, srv.Handler.catalog, srv.Handler.fx,
+                     srv.Handler.scripts, srv.Handler.provenance)
     for panel in srv.PANELS:
         store = bakery.stores[panel.id]
         runner = srv.SceneRunner(
@@ -1158,6 +1162,215 @@ def test_used_by_counts_a_gif_preset_for_a_slot_cut_from_the_piece(server):
         server.mod.Handler.presets.items.pop("Slot src", None)
         server.mod.Handler.presets.items.pop("Slot src s3", None)
         jcall(server, "DELETE", "/catalog/slot-src")
+
+
+def _info(server, kind, ident):
+    return jcall(server, "GET", f"/info/{kind}/{ident}")[2]
+
+
+def _exists(mod):
+    return lambda k, i: mod.visual_exists(k, i, mod.Handler.catalog, mod.Handler.fx,
+                                          mod.Handler.scripts)
+
+
+def test_last_shown_follows_the_boards_report(server, monkeypatch):
+    mod, prov = server.mod, server.mod.Handler.provenance
+    store = server.bakery.stores["s3"]
+    tracker = mod.ShowTracker({"s3": store}, mod.Handler.catalog, prov, _exists(mod))
+    _drain_ctl(server, "s3")                 # a queued line would drop the stream at once
+    etag0 = call(server, "GET", "/p/s3/current.gif")[1].get("ETag")   # or NEW closes the hold
+    board = FakeBoard(server, etag=etag0,
+                      slots="black:0:black server:1:server *fx:7:aurora fx:8:gray_scott")
+    try:
+        assert wait_for(lambda: store.streams == 1 and (store.current() or {}).get("name") == "aurora")
+        tracker.tick()
+        tracker.tick()                       # still on: not shown a second time
+        shown = _info(server, "fx", "aurora")["shown"]
+        assert shown["times"] == 1
+        assert shown["panels"]["s3"]["until"] is None
+        assert shown["panels"]["s3"]["how"] == "reported by the board"
+        # the carousel moved by itself: the board's report is the evidence
+        store.note_slots("black:0:black server:1:server fx:7:aurora *fx:8:gray_scott")
+        tracker.tick()
+        assert _info(server, "fx", "aurora")["shown"]["panels"]["s3"]["until"]
+        assert _info(server, "fx", "gray_scott")["shown"]["panels"]["s3"]["until"] is None
+    finally:
+        board.close()
+    # a dropped stream is a reconnect until the grace runs out, then the panel went dark
+    assert wait_for(lambda: store.streams == 0)
+    tracker.tick()
+    assert _info(server, "fx", "gray_scott")["shown"]["panels"]["s3"]["until"] is None
+    monkeypatch.setattr(tracker, "OFFLINE_GRACE_S", 0)
+    tracker.tick()
+    assert _info(server, "fx", "gray_scott")["shown"]["panels"]["s3"]["until"]
+    # after this server's own restart a board that has not come back yet is
+    # still showing what it was: no grace runs before it is seen once
+    prov.on_panel("s3", ("fx", "aurora"), "reported by the board")
+    fresh = mod.ShowTracker({"s3": store}, mod.Handler.catalog, prov, _exists(mod))
+    monkeypatch.setattr(fresh, "OFFLINE_GRACE_S", 0)
+    fresh.tick()
+    assert _info(server, "fx", "aurora")["shown"]["panels"]["s3"]["until"] is None
+    # persisted on the flush, not on every tick
+    prov.flush()
+    p2 = mod.Provenance(prov.path)
+    p2.load()
+    assert p2.get("fx", "aurora")["shown"]["times"] == 2
+    prov.forget("fx", "aurora")
+    prov.forget("fx", "gray_scott")
+
+
+def test_a_deleted_piece_still_on_a_panel_grows_no_new_history(server):
+    mod, prov = server.mod, server.mod.Handler.provenance
+    call(server, "PUT", "/catalog/gone-test.gif", _tiny_gif((64, 32)), {"Content-Type": "image/gif"})
+    store = server.bakery.stores["m4"]
+    store.gifs.items["gonetest"] = {"bytes": 1, "etag": '"g"', "at": "2026-10-27T00:00:00+00:00",
+                                    "source": {"kind": "catalog", "name": "gone-test"}}
+    saved = (store.slots, store.streams)
+    tracker = mod.ShowTracker({"m4": store}, mod.Handler.catalog, prov, _exists(mod))
+    try:
+        store.slots = [{"kind": "gif", "index": 2, "name": "gonetest", "current": True}]
+        store.streams = 1
+        tracker.tick()
+        assert prov.get("catalog", "gone-test")["shown"]["times"] == 1
+        assert jcall(server, "DELETE", "/catalog/gone-test")[0] == 200
+        tracker.tick()                       # the slot still plays it
+        assert prov.get("catalog", "gone-test") is None
+    finally:
+        store.slots, store.streams = saved
+        store.gifs.items.pop("gonetest", None)
+
+
+def test_the_server_slot_is_credited_only_with_the_loop_the_board_holds(server):
+    mod = server.mod
+    call(server, "PUT", "/catalog/served-test.gif", _tiny_gif((64, 32)), {"Content-Type": "image/gif"})
+    store = server.bakery.stores["m4"]
+    saved = (store.slots, store.streams, store.board_etag, store.snapshot)
+    try:
+        snap = store.upload(mod.Handler.catalog.asset("served-test", "m4").read_bytes(),
+                            source="catalog:served-test")
+        store.slots = [{"kind": "server", "index": 1, "name": "server", "current": True}]
+        store.streams = 1
+        store.board_etag = '"an-older-loop"'          # published, not fetched yet
+        assert mod.visual_on(store, mod.Handler.catalog) == (None, None)
+        store.note_board_etag(snap.etag)
+        assert mod.visual_on(store, mod.Handler.catalog)[0] == ("catalog", "served-test")
+    finally:
+        store.slots, store.streams, store.board_etag, store.snapshot = saved
+        jcall(server, "DELETE", "/catalog/served-test")
+
+
+def test_flash_writes_count_the_boards_downloads_and_installs_nothing_else(server):
+    gif = _tiny_gif((64, 32))
+    call(server, "PUT", "/catalog/flash-test.gif", gif, {"Content-Type": "image/gif"})
+    store = server.bakery.stores["m4"]
+    data = server.mod.Handler.catalog.asset("flash-test", "m4").read_bytes()
+    snap = store.upload(data, source="catalog:flash-test")
+    board = {"X-Flash-Free": "500000"}
+    assert call(server, "GET", "/p/m4/current.gif")[0] == 200               # a browser
+    assert _info(server, "catalog", "flash-test")["flash"] is None
+    assert call(server, "GET", "/p/m4/current.gif", headers=board)[0] == 200
+    assert call(server, "GET", "/p/m4/current.gif",                          # already on flash
+                headers={**board, "If-None-Match": snap.etag})[0] == 304
+    f = _info(server, "catalog", "flash-test")["flash"]
+    assert f["writes"] == 1 and f["bytes"] == len(data) and f["last"]["panel"] == "m4"
+    # a slot cut from it: the install is the board's next report listing the
+    # slot after a pull; a download of the file alone (the UI's thumbnail) is not
+    row = {"bytes": len(data), "etag": '"s1"', "at": "2026-10-27T00:00:00+00:00",
+           "source": {"kind": "catalog", "name": "flash-test"}}
+    store.gifs.items["flashtest"] = row
+    path = store.gifs.file("flashtest")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    saved = store.slots
+    try:
+        store.expect_pull("flashtest", row)
+        assert call(server, "GET", "/p/m4/gifs/flashtest.gif?v=x")[0] == 200
+        store.note_slots("black:0:black *gif:2:other")             # not pulled yet
+        store.note_slot_error("")
+        assert _info(server, "catalog", "flash-test")["flash"]["writes"] == 1
+        store.note_slots("black:0:black *gif:2:flashtest")         # there now
+        store.note_slot_error("")
+        store.note_slots("black:0:black *gif:2:flashtest")         # and still: once
+        store.note_slot_error("")
+        f = _info(server, "catalog", "flash-test")["flash"]
+        assert f["writes"] == 2 and f["bytes"] == 2 * len(data)
+        store.expect_pull("flashtest", row)                       # a refused re-pull
+        store.note_slots("black:0:black *gif:2:flashtest")
+        store.note_slot_error("pull flashtest: no room")
+        assert _info(server, "catalog", "flash-test")["flash"]["writes"] == 2
+        assert "flashtest" not in store.pending_pulls
+    finally:
+        store.slots = saved
+        store.pending_pulls.clear()
+        store.gifs.items.pop("flashtest", None)
+        path.unlink(missing_ok=True)
+        jcall(server, "DELETE", "/catalog/flash-test")
+
+
+def test_review_status_compares_each_file_with_the_branch_and_main(server, tmp_path):
+    mod = server.mod
+
+    class Client:
+        repo, branch = "redondos/ledwall", "fx-inbox"
+        tree, base, pr = {}, {}, {"number": 3, "url": "https://github.com/redondos/ledwall/pull/3"}
+
+        syncs = 0
+
+        def sync(self, files, head, body):
+            self.syncs += 1
+            return {"changed": [], "removed": [], "commit": None, "branch": self.branch,
+                    "pr": self.pr, "pr_error": None, "tree": dict(self.tree), "base": dict(self.base)}
+
+        def inspect(self):
+            return {"branch": self.branch, "tree": dict(self.tree), "base": dict(self.base),
+                    "pr": self.pr, "pr_error": None}
+
+    client = Client()
+    (tmp_path / "live").mkdir()
+    (tmp_path / "live" / "glow.py").write_bytes(b"one\n")
+    m = mod.Mirror(tmp_path, client)
+    assert m.review_of("live", "glow")["state"] == "unknown"         # no sync since boot
+    client.tree = {"live/glow.py": mod.gitmirror.blob_sha(b"one\n")}
+    m.sync()
+    r = m.review_of("live", "glow")
+    assert r["state"] == "in review" and r["pr"]["number"] == 3 and r["path"] == "live/glow.py"
+    assert "tree" not in m.last and "base" not in m.last              # GET /mirror stays small
+    (tmp_path / "live" / "glow.py").write_bytes(b"two\n")
+    assert m.review_of("live", "glow")["state"] == "waiting"         # edited since the sync
+    client.tree, client.pr = {}, None
+    client.base = {"live/glow.py": mod.gitmirror.blob_sha(b"two\n")}
+    m.sync()
+    assert m.review_of("live", "glow")["state"] == "adopted"         # merged into main
+    assert m.review_of("preset", "x") is None
+    assert mod.Mirror(tmp_path, None).review_of("live", "glow") == {"state": "off"}
+    # the timed look reads and never syncs: a sync after the owner's reset
+    # would re-propose everything just rejected
+    before = client.syncs
+    client.tree, client.base = {"live/glow.py": mod.gitmirror.blob_sha(b"two\n")}, {}
+    client.pr = {"number": 4, "url": "https://github.com/redondos/ledwall/pull/4"}
+    m.check()
+    assert client.syncs == before and m.review_of("live", "glow")["state"] == "in review"
+    # a write leaves a marker until a sync carries it, so a restart in the
+    # debounce still syncs it and nothing else does
+    m.schedule()
+    assert m.pending.exists()
+    m.sync()
+    assert not m.pending.exists()
+    # and /info carries it: seeds say so, a user piece asks the mirror (off here)
+    assert _info(server, "fx", "aurora")["review"] == {"state": "seed"}
+
+
+def test_asked_at_is_an_aware_iso_time_normalised_to_utc(server):
+    call(server, "PUT", "/catalog/asked-at.gif", _tiny_gif((64, 32)), {"Content-Type": "image/gif"})
+    try:
+        st, _, info = jcall(server, "PUT", "/info/catalog/asked-at",
+                            {"asked_at": "2026-10-26T14:30:00-06:00", "prompt": "a dino"})
+        assert st == 200 and info["declared"]["asked_at"] == "2026-10-26T20:30:00+00:00"
+        for bad in ("yesterday", "2026-10-26T14:30:00"):
+            assert jcall(server, "PUT", "/info/catalog/asked-at", {"asked_at": bad})[0] == 400, bad
+    finally:
+        jcall(server, "DELETE", "/catalog/asked-at")
+
 
 
 def test_the_mirror_collects_sources_and_only_sourceless_pixels(server):

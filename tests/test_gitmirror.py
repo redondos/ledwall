@@ -368,6 +368,38 @@ def test_a_file_the_server_dropped_is_removed_from_the_branch(github, mirror):
     assert routes(github, "POST").count(("POST", "/git/blobs")) == 0  # nothing to upload
 
 
+def test_sync_reports_the_branch_and_base_trees_it_ended_with(github, mirror):
+    """What the server compares a visual against to say "in review" or
+    "adopted": the mirrored files as the branch holds them after this sync,
+    and as the base holds them — never the rest of the repository."""
+    seed = "fx/aurora.py"
+    tree = github.put_tree({**github.trees[github.commits[github.refs[BASE]]["tree"]],
+                            seed: github.put_blob(b"# the seed effect\n")})
+    github.refs[BASE] = github.put_commit(tree, [github.refs[BASE]], "seed effect on main")
+    mirror.sync({"live/42.py": b"b\n", "live/43.py": b"c\n"}, "mirror two")
+    result = mirror.sync({"live/42.py": b"b2\n"}, "change one, drop one")
+    on_branch = {p: blob_sha(d) for p, d in github.files_at(BRANCH).items()
+                 if p.startswith(("fx/", "live/", "catalog/incoming/"))}
+    assert result["tree"] == on_branch
+    assert result["tree"]["live/42.py"] == blob_sha(b"b2\n") and "live/43.py" not in result["tree"]
+    assert result["base"] == {seed: blob_sha(b"# the seed effect\n")}
+    assert BYSTANDER not in result["tree"]
+
+
+def test_inspect_reads_only_even_on_a_branch_reset_to_base(github, mirror):
+    """The timed review check: after the owner's reject (reset to main) a sync
+    would re-commit every authored file and open a PR. inspect must not."""
+    mirror.sync({"live/42.py": b"b\n"}, "mirror a script")
+    mirror.reset_branch()
+    github.log.clear()
+    seen = mirror.inspect()
+    assert seen["tree"] == {} and seen["base"] == {}        # nothing mirrored on either
+    assert [r for r in github.log if r[0] != "GET"] == []
+    github.refs.pop(BRANCH)                                  # no branch at all
+    assert mirror.inspect()["tree"] == {}
+    assert BRANCH not in github.refs                         # and none created
+
+
 def test_nothing_to_add_or_remove_still_writes_nothing(github, mirror):
     files = {"fx/aurora.py": b"a\n"}
     mirror.sync(files, "mirror one")
