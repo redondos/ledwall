@@ -689,10 +689,27 @@ def test_show_validation(server):
     assert status == 409, body
 
 
+def _forget_board(server, panel):
+    """No report since the server started: what a restart looks like."""
+    store = server.bakery.stores[panel]
+    with store.change:
+        store.slots = None
+
+
+def _drain_ctl(server, panel):
+    """The board would take queued lines on its next hold; none comes here."""
+    store = server.bakery.stores[panel]
+    with store.change:
+        lines, store.ctl_queue[:] = list(store.ctl_queue), []
+    return lines
+
+
 def test_show_pattern_lands_on_the_device_fetch(server):
     """A pattern show bakes, then counts as landed when the *device* (the
-    request carrying X-Flash-Free) downloads the new etag — the M4 path,
-    which never reports slots."""
+    request carrying X-Flash-Free) downloads the new etag — for a board that
+    has not reported slots since the server started. The `server` switch is
+    still queued for its next hold."""
+    _forget_board(server, "m4")
     def device_fetches():
         time.sleep(0.4)
         st = jcall(server, "GET", "/p/m4/status")[2]
@@ -708,7 +725,8 @@ def test_show_pattern_lands_on_the_device_fetch(server):
     assert body["landed"] is True and body["etag"] and body["bytes"] > 0
     assert body["evidence"]["fetched"]["etag"] == body["etag"]
     assert body["knobs"]["text"] == "hi" and body["knobs"]["bg"] == "sweep"
-    assert body["evidence"]["slots_reported_since"] is False  # the M4 never does
+    assert body["evidence"]["slots_reported_since"] is False
+    assert body["queued"] == ["server"] and _drain_ctl(server, "m4") == ["server"]
     # a browser's fetch (no X-Flash-Free) is not evidence
     st = jcall(server, "GET", "/p/m4/status")[2]
     assert st["fetched"]["etag"] == body["etag"] and st["current"] is None
@@ -783,6 +801,7 @@ def test_pattern_preview_is_a_short_bake_at_panel_geometry(server):
 
 
 def test_show_catalog_publishes_the_panel_asset(server):
+    _forget_board(server, "s3")
     def device_fetches():
         time.sleep(0.4)
         call(server, "GET", "/p/s3/current.gif", headers={"X-Flash-Free": "500000"})
@@ -793,6 +812,7 @@ def test_show_catalog_publishes_the_panel_asset(server):
     t.join()
     assert status == 200, body
     assert body["landed"] and body["etag"]
+    assert _drain_ctl(server, "s3") == ["server"]
     st = jcall(server, "GET", "/p/s3/status")[2]
     assert st["source"] == "catalog:rain-window" and st["etag"] == body["etag"]
     shows = jcall(server, "GET", "/p/s3/shows")[2]["shows"]
@@ -802,10 +822,12 @@ def test_show_catalog_publishes_the_panel_asset(server):
                  {"kind": "catalog", "name": "nope", "wait": 0})[0] == 400
 
 
-def _bake_on_fx_board(server, switches):
+def _bake_on_fx_board(server, switches, held=True):
     """A board on an effect gets a catalog show: NEW (hold closes), the device
     fetches the file, reconnects and reads `CTL server`; then it either moves
-    to its server slot (switches=True) or stays on the effect."""
+    to its server slot (switches=True) or stays on the effect. held=False: the
+    board holds no stream when the show arrives (the S3 on a live script) and
+    comes back a moment later."""
     out = {}
     fx_slots = slots_with_current("fx", "aurora")
     # A piece other than the one already published, so the show is a new etag.
@@ -815,8 +837,15 @@ def _bake_on_fx_board(server, switches):
     etag0 = call(server, "GET", "/p/s3/current.gif")[1].get("ETag")  # None before any bake
     first = FakeBoard(server, etag=etag0, slots=fx_slots)
     assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 1)
+    if not held:
+        first.close()
+        assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
 
     def board_acts():
+        nonlocal first
+        if not held:
+            time.sleep(0.5)
+            first = FakeBoard(server, etag=etag0, slots=fx_slots)
         new = first.line()
         out["new"] = new
         first.close()
@@ -845,6 +874,19 @@ def test_show_catalog_on_an_effect_switches_the_board_to_its_server_slot(server)
         assert body["landed"] is True and body["queued"] == ["server"]
         assert body["evidence"]["current"]["kind"] == "server"
         assert body["evidence"]["fetched"]["etag"] == body["etag"]
+    finally:
+        out["third"].close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+
+
+def test_show_catalog_with_no_stream_held_switches_when_the_board_returns(server):
+    """The S3 on a live script holds no /stream; the switch waits for it."""
+    status, body, out = _bake_on_fx_board(server, switches=True, held=False)
+    try:
+        assert out["new"] == f"NEW {body['etag']}" and out["ctl"] == "CTL server"
+        assert status == 200, body
+        assert body["landed"] is True and body["queued"] == ["server"]
+        assert body["evidence"]["current"]["kind"] == "server"
     finally:
         out["third"].close()
     assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)

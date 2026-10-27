@@ -3097,10 +3097,11 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
       started with, with `*` on the requested slot.
     - pattern/catalog: the board fetched the new etag (a 200 on its
       current.gif). A board with a control channel plays that file only from
-      its server slot, so when it reports any other slot the server also
-      sends `server`, and the show lands only once a fresh report says the
-      board is on it. A board with no report (no control channel) lands on
-      the fetch alone.
+      its server slot, so unless its last report already says `server` the
+      server also queues `server` (held until the board next takes its
+      stream, if it holds none now), and the show lands only once a fresh
+      report says the board is on it. A board that has never reported since
+      this process started (no control channel) lands on the fetch alone.
     200 when landed, 202 when queued/baked without evidence in time: the
     caller then polls GET /p/<panel>/status (`current`, `fetched`)."""
     kind, name, knobs = spec["kind"], spec["name"], spec["knobs"]
@@ -3184,11 +3185,16 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
         # On an fx, a gif or black the download alone changes nothing on the
         # panel: 2026-10-26 the S3 fetched dino-night-run, stayed on `cyclic`,
         # and this answered 200 landed. Queued after the upload, so the board
-        # finds the new etag when it gets to its server slot.
+        # finds the new etag when it gets to its server slot; queued even with
+        # no stream held (a live script on the S3's frame port, a reconnect,
+        # a server restart before the first report), since the line waits for
+        # the next hold. A board without a control channel ignores it.
         with store.change:
             cur = store.current()
-            switch = bool(store.slots is not None and store.streams
-                          and (cur is None or cur["kind"] != "server"))
+            # Holding its stream without ever sending X-Slots = no control
+            # channel (see the CTL branch below): nothing to switch.
+            no_ctl = store.slots is None and store.streams > 0
+            switch = not no_ctl and not (cur is not None and cur["kind"] == "server")
             if switch:
                 store.ctl_queue.append("server")
                 store.change.notify_all()
@@ -3198,8 +3204,8 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
         def landed():
             if not (store.fetched and store.fetched["etag"] == snap.etag):
                 return False
-            if not switch:
-                return True
+            if not switch or store.slots is None:
+                return True  # already on server, or a board that never reports
             cur = store.current()
             return store.slots_seq > seq0 and bool(cur) and cur["kind"] == "server"
     else:
