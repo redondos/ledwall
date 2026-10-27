@@ -1555,16 +1555,18 @@
       const t = d.timing;
       const at = d.attempts;
       if (t) {
+        const why = (e) => (e ? " (last: " + e.status + " " + e.error + ")" : "");
+        /* Each row quotes its own refusal: the one before the first success,
+           and the latest one since. */
         const tries = at && at.before_first
-          ? at.before_first + " refused before the first that worked"
-            + (at.last ? " (last: " + at.last.status + " " + at.last.error + ")" : "")
+          ? at.before_first + " refused before the first that worked" + why(at.last_before_first)
           : "";
         const pairs = [
           ["took", t.took_s != null ? fmtDur(t.took_s) + ", asked to first saved" : ""],
           ["on the panel", t.on_panel_after_s != null ? fmtDur(t.on_panel_after_s) + " after it was asked" : ""],
           ["refined", t.refined_s > 0 ? "over " + fmtDur(t.refined_s) + ", " + t.writes + " writes" : ""],
           ["tries", tries],
-          ["refused since", at && at.after ? String(at.after) : ""],
+          ["refused since", at && at.after ? at.after + why(at.last) : ""],
         ];
         if (rows("Timing", pairs)) {
           if (t.asked_after_first_save) {

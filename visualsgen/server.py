@@ -2683,11 +2683,19 @@ class Provenance:
             p = shown["panels"].get(panel)
             if p and p.get("until") is None:
                 return
+            if "first" not in shown and shown["times"] > 0:
+                # A 0.18.0 record: it kept only the latest showing per panel.
+                # With one showing that one is the first; with more the first
+                # is unknown for good, and None says so rather than letting
+                # the next showing pose as it.
+                shown["first"] = ({pid: q["since"] for pid, q in shown["panels"].items()
+                                   if q.get("since")} if shown["times"] == 1 else None)
             shown["times"] += 1
             shown["panels"][panel] = {"since": now, "until": None, "how": how}
             # The first showing is never overwritten: "on the panel after"
             # is measured to it, however often the piece comes round again.
-            shown.setdefault("first", {}).setdefault(panel, now)
+            if shown.setdefault("first", {}) is not None:
+                shown["first"].setdefault(panel, now)
             self._dirty = True
 
     # Refusals for an id with no record yet are held in memory, bounded, and
@@ -2738,7 +2746,11 @@ class Provenance:
                 made = rec["made"] = {"created": now, "created_by": caller, "writes": 0}
                 held = self._rejects.pop(f"{kind}/{ident}", None)
                 if held:
+                    # The refusal before the first success is kept on its own:
+                    # `last` moves on with later ones, and the dialog's "tries"
+                    # row must not quote an error from after it worked.
                     rec["attempts"] = {"before_first": held["n"], "after": 0,
+                                       "last_before_first": held["last"],
                                        "last": held["last"]}
             made["updated"] = now
             made["updated_by"] = caller
@@ -2862,10 +2874,14 @@ def timing_of(kind: str, made: dict | None, declared: dict | None,
     made, said, shown = made or {}, declared or {}, shown or {}
     asked, first, last = _when(said.get("asked_at")), _when(made.get("created")), \
         _when(made.get("updated"))
-    firsts = [t for t in map(_when, (shown.get("first") or {}).values()) if t]
-    if not firsts and shown.get("times") == 1:
-        # 0.18.0 kept only the latest showing; with one showing it is the first.
-        firsts = [t for t in (_when(p.get("since")) for p in (shown.get("panels") or {}).values()) if t]
+    if "first" in shown and shown["first"] is None:
+        firsts = []                       # several 0.18.0 showings: first unknown
+    else:
+        firsts = [t for t in map(_when, (shown.get("first") or {}).values()) if t]
+        if not firsts and shown.get("times") == 1:
+            # 0.18.0 kept only the latest showing; with one showing it is the first.
+            firsts = [t for t in (_when(p.get("since"))
+                                  for p in (shown.get("panels") or {}).values()) if t]
     on_panel = min(firsts) if firsts else None
 
     def span(a, b):
@@ -5166,8 +5182,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, f"{item_id!r} has no asset for {panel.id}")
                 self._send_gif(path.read_bytes())
             elif self.command == "PUT":
-                data = self._read_body(max(p.cap for p in PANELS))
                 with self._counting_refusals("catalog", item_id):
+                    data = self._read_body(max(p.cap for p in PANELS))
                     item = self.catalog.put_gif(item_id, data)
                 self.mirror.schedule()
                 self._made("catalog", item_id)
@@ -5546,7 +5562,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             yield
         except ApiError as exc:
-            if exc.status in (413, 422):
+            # Only under a name that could ever save: an oversized body is
+            # refused before the name is checked, and a bad name is no visual.
+            valid = {"fx": FX_NAME, "live": live.LIVE_ID, "catalog": CATALOG_ID}[kind]
+            if exc.status in (413, 422) and valid.fullmatch(ident):
                 self.provenance.rejected(kind, ident, exc.status, exc.message)
             raise
 

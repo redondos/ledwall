@@ -1430,6 +1430,29 @@ def test_first_showing_survives_later_ones(server):
     assert shown["panels"]["s3"]["since"] > first
 
 
+def test_a_0_18_record_keeps_its_true_first_showing_or_admits_it_is_lost(server):
+    mod = server.mod
+    prov = mod.Provenance(server.presets_path.parent / "first-migrate.json")
+    made = {"created": "2026-10-27T10:04:00+00:00", "updated": "2026-10-27T10:04:00+00:00",
+            "writes": 1}
+    asked = {"asked_at": "2026-10-27T10:00:00+00:00"}
+    # shown once under 0.18.0, at 10:05: that is the first showing
+    prov.items["fx/once"] = {"made": made, "declared": asked, "shown": {
+        "times": 1, "panels": {"m4": {"since": "2026-10-27T10:05:00+00:00",
+                                      "until": "2026-10-27T10:06:00+00:00"}}}}
+    prov.on_panel("m4", ("fx", "once"), "reported by the board")
+    rec = prov.get("fx", "once")
+    assert mod.timing_of("fx", rec["made"], rec["declared"], rec["shown"])["on_panel_after_s"] == 300
+    # shown twice under 0.18.0: the first is unknown, and a new showing must not pose as it
+    prov.items["fx/twice"] = {"made": made, "declared": asked, "shown": {
+        "times": 2, "panels": {"m4": {"since": "2026-10-27T12:00:00+00:00",
+                                      "until": "2026-10-27T12:01:00+00:00"}}}}
+    prov.on_panel("m4", ("fx", "twice"), "reported by the board")
+    rec = prov.get("fx", "twice")
+    assert rec["shown"]["first"] is None and rec["shown"]["times"] == 3
+    assert mod.timing_of("fx", rec["made"], rec["declared"], rec["shown"])["on_panel_after_s"] is None
+
+
 BROKEN_SCRIPT = b'"""Broken: raises on import."""\nraise RuntimeError("not today")\n'
 
 
@@ -1443,10 +1466,30 @@ def test_refused_uploads_count_as_attempts_and_typos_leave_nothing(server):
     a = _info(server, "live", "tries")["attempts"]
     assert a["before_first"] == 2 and a["after"] == 0 and a["last"]["status"] == 422
     assert call(server, "PUT", "/live/tries.py", BROKEN_SCRIPT, hdr)[0] == 422
-    assert _info(server, "live", "tries")["attempts"]["after"] == 1
+    later = _info(server, "live", "tries")["attempts"]
+    assert later["after"] == 1
+    # the "tries" row quotes the refusal before the first success, not this one
+    assert later["last_before_first"]["at"] <= later["last"]["at"]
+    assert later["last_before_first"] == a["last_before_first"]
     # a bad name is not an attempt at a visual
     assert call(server, "PUT", "/live/Bad%20Name.py", GOOD_SCRIPT, hdr)[0] == 400
     assert "live/Bad Name" not in prov._rejects
+    # an oversized library GIF is refused before put_gif sees it, and still
+    # counts. The server answers 413 from Content-Length alone, so only the
+    # headers are sent (a client pushing the whole body would hit a reset).
+    def oversized(path):
+        s = socket.create_connection(("127.0.0.1", server.port))
+        try:
+            s.sendall((f"PUT {path} HTTP/1.1\r\nHost: x\r\nContent-Type: image/gif\r\n"
+                       f"Content-Length: {max(p.cap for p in server.mod.PANELS) + 1}\r\n\r\n").encode())
+            return int(s.recv(64).split()[1])
+        finally:
+            s.close()
+
+    assert oversized("/catalog/too-big.gif") == 413
+    assert prov._rejects.pop("catalog/too-big")["last"]["status"] == 413
+    assert oversized("/catalog/Too%20Big.gif") == 413
+    assert "catalog/Too Big" not in prov._rejects
     # a typo that never works stays in memory only, and a delete forgets both
     call(server, "PUT", "/live/tires.py", BROKEN_SCRIPT, hdr)
     assert "live/tires" in prov._rejects and prov.get("live", "tires") is None
