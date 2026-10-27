@@ -71,9 +71,9 @@ def test_warm_up_runs_board_seconds_at_the_effects_own_pace():
     """A slot bake reads frames at its own fps (2 here); a step-per-frame
     effect still needs the steps it would take on the board in that time, so
     the warm-up runs at the effect's FPS and hands the caller's clock back."""
-    s = fxsim.Sim("cyclic", seed=1, default_fps=2.0)   # cyclic: FPS = 8
+    s = fxsim.Sim("gray_scott", seed=1, default_fps=2.0)   # gray_scott: FPS = 20
     s.clock.dt = 0.5
-    assert s.warm_up(20.0) == 160 and s.frames == 160
+    assert s.warm_up(20.0) == 400 and s.frames == 400
     assert s.clock.t == pytest.approx(1000.0 + 20.0)
     assert s.clock.dt == 0.5
     assert fxsim.Sim("ripples", seed=1).warm_up(1.0) == round(fxsim.FLAT_OUT_FPS)  # FPS = 0

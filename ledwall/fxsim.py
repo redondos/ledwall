@@ -339,8 +339,8 @@ class Sim:
     def warm_up(self, seconds: float) -> int:
         """Run `seconds` of board time unseen, at the effect's own pace (its
         FPS, or FLAT_OUT_FPS when it runs flat out) whatever rate the caller
-        reads frames at afterwards: a step-per-frame simulation (cyclic,
-        ripples) needs its steps, not a wall-clock span at a slower rate.
+        reads frames at afterwards: a step-per-frame simulation (ripples,
+        gray_scott) needs its steps, not a wall-clock span at a slower rate.
         Returns the number of frames run."""
         pace = self.mod.FPS or FLAT_OUT_FPS
         n = round(seconds * pace)

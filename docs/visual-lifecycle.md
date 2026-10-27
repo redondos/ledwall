@@ -46,6 +46,49 @@ sequenceDiagram
 Hermes, the web UI (knob sheet, Slots tab) and the API all write the same
 stores.
 
+**One home per visual (0.22.0).** A visual made through the API lives on the
+server's PVC (`led-visualsgen-data`, `/data/fx`, `/data/live`,
+`/data/catalog`) and, for an effect, on the S3's flash. That is its only
+home: it never goes into this repo. The off-site copy is the cluster's
+backup (velero daily, 30 days; weekly, 90 days; mirrored to Backblaze B2).
+Everything in `fx/`, `live/` and `catalog/` here was written in the repo and
+ships in the image. When a name exists in both, the PVC copy wins: a live
+script or catalog piece written over a seed's name overrides it. An effect
+cannot be pushed over a seed's name (`409`).
+
+### Why there is no git mirror (decided 2026-10-27)
+
+From 0.8.6 to 0.21.0 the server pushed every authored file to the `fx-inbox`
+branch and kept one pull request open against `main`. Merging it made the
+piece a seed. The owner removed it after #1450 (homelab) because:
+
+- **The pull request gated nothing.** An effect is on the board before the
+  PR exists, and closing the PR left it running. It was a record, not a
+  control.
+- **Merging created two homes, and the PVC copy always won.** Six effects
+  merged in PR #3 (`caustics`, `chladni`, `cyclic`, `lava_lamp`, `moire`,
+  `neon_tunnel`) stayed on the PVC, byte-identical, and kept shadowing the
+  repo. So no repo change to them could ever load: 0.20.0's `WARMUP_S` on
+  `cyclic` was the first one lost. Fixing that would have needed history
+  lookups against GitHub and a new path for hermes to edit an adopted piece,
+  which is more code for a gate that does not gate.
+- **The PVC is already backed up off-site**, so the mirror's durability
+  argument was already covered.
+- **It was the namespace's only internet path**: a GitHub token held in
+  OneCLI and an egress rule to it, in the most closed namespace in the
+  cluster.
+
+What was given up: a diff of every version hermes wrote, and copies older
+than the backup window. If those start to matter, the cheap way back is a
+history-only branch that is never merged, so the one-home rule holds.
+
+On removal, every file the mirror had merged was checked byte-for-byte
+against the PVC before it left `main`: 6 effects, 6 live scripts and 3
+catalog pieces with their registry entries. A fresh backup of the namespace
+was taken first (`visuals-pre-mirror-removal-20261027`, kept 90 days). All
+of them stay in this repo's history. The OneCLI agent, its token and the
+pod's proxy wiring were kept for future use, owner's choice.
+
 **Every catalog piece has an asset for both panels.** The 64×32 master is
 row-doubled for the S3 by the server. When doubling would distort it, hermes
 also uploads a 64×64 version. Hermes puts a piece only on the panel it was
@@ -89,12 +132,6 @@ choice, 2026-10-26.
   pull request itself looks like any browser's), an effect pushed to it.
   That is the wear the [flash-wear rule](server-mode.md#flash-wear--the-pattern-to-avoid) is about. A loop a board on
   USB fetches and throws away still counts: the board does not say.
-- **Review in git**: the file's state in the mirror's review branch:
-  waiting to go up, in the open pull request, or merged into `main`
-  (adopted, a seed at the next image build). The mirror reads the branch a
-  minute after boot and then hourly, so a merge or close on GitHub shows
-  up without a write. That read never commits: only a write syncs, so a
-  reset after a rejected PR stays reset.
 - **Timing** (0.19.0): *took* is asked (the author's `asked_at`, your
   message's own timestamp) to the first save (the server's). *On the panel*
   is asked to the first time a board showed it; the first showing per panel

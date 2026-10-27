@@ -90,10 +90,6 @@ def server(tmp_path_factory):
     flash = FakeFlash()
     srv.Handler.effects = srv.FxLibrary(srv.fxsim.FX_DIR, data / "fx",
                                         srv.Handler.fx, lambda: flash)
-    # No token in tests: the mirror is wired but off, which is also the
-    # posture of a server nobody has given GitHub credentials to.
-    srv.Handler.mirror = srv.Mirror(data, None)
-    srv.Handler.mirror.start()
     srv.Handler.scenes = srv.Scenes(data / "scenes.json")
     srv.Handler.scenes.load()
     srv.Handler.provenance = srv.Provenance(data / "provenance.json")
@@ -1360,71 +1356,6 @@ def test_flash_writes_count_the_boards_downloads_and_installs_nothing_else(serve
         jcall(server, "DELETE", "/catalog/flash-test")
 
 
-def test_review_status_compares_each_file_with_the_branch_and_main(server, tmp_path):
-    mod = server.mod
-
-    class Client:
-        repo, branch = "redondos/ledwall", "fx-inbox"
-        tree, base, pr = {}, {}, {"number": 3, "url": "https://github.com/redondos/ledwall/pull/3"}
-
-        syncs = 0
-
-        def sync(self, files, head, body):
-            self.syncs += 1
-            return {"changed": [], "removed": [], "commit": None, "branch": self.branch,
-                    "pr": self.pr, "pr_error": None, "tree": dict(self.tree), "base": dict(self.base)}
-
-        def inspect(self):
-            return {"branch": self.branch, "tree": dict(self.tree), "base": dict(self.base),
-                    "pr": self.pr, "pr_error": None}
-
-    client = Client()
-    (tmp_path / "live").mkdir()
-    (tmp_path / "live" / "glow.py").write_bytes(b"one\n")
-    m = mod.Mirror(tmp_path, client)
-    assert m.review_of("live", "glow")["state"] == "unknown"         # no sync since boot
-    client.tree = {"live/glow.py": mod.gitmirror.blob_sha(b"one\n")}
-    m.sync()
-    r = m.review_of("live", "glow")
-    assert r["state"] == "in review" and r["pr"]["number"] == 3 and r["path"] == "live/glow.py"
-    assert "tree" not in m.last and "base" not in m.last              # GET /mirror stays small
-    (tmp_path / "live" / "glow.py").write_bytes(b"two\n")
-    assert m.review_of("live", "glow")["state"] == "waiting"         # edited since the sync
-    client.tree, client.pr = {}, None
-    client.base = {"live/glow.py": mod.gitmirror.blob_sha(b"two\n")}
-    m.sync()
-    assert m.review_of("live", "glow")["state"] == "adopted"         # merged into main
-    assert m.review_of("preset", "x") is None
-    assert mod.Mirror(tmp_path, None).review_of("live", "glow") == {"state": "off"}
-    # the timed look reads and never syncs: a sync after the owner's reset
-    # would re-propose everything just rejected
-    before = client.syncs
-    client.tree, client.base = {"live/glow.py": mod.gitmirror.blob_sha(b"two\n")}, {}
-    client.pr = {"number": 4, "url": "https://github.com/redondos/ledwall/pull/4"}
-    m.check()
-    assert client.syncs == before and m.review_of("live", "glow")["state"] == "in review"
-    # a write leaves a marker until a sync carries it, so a restart in the
-    # debounce still syncs it and nothing else does
-    m.schedule()
-    assert m.pending.exists()
-    m.sync()
-    assert not m.pending.exists()
-    # a write that lands while a sync is in flight keeps its marker: that
-    # sync read the files before it, so only the next one carries it
-    m.schedule()
-
-    def write_during_sync(files, head, body, _orig=Client.sync):
-        time.sleep(0.01)
-        m.pending.touch()
-        return _orig(client, files, head, body)
-
-    client.sync = write_during_sync
-    m.sync()
-    assert m.pending.exists()
-    # and /info carries it: seeds say so, a user piece asks the mirror (off here)
-    assert _info(server, "fx", "aurora")["review"] == {"state": "seed"}
-
-
 def test_asked_at_is_an_aware_iso_time_normalised_to_utc(server):
     call(server, "PUT", "/catalog/asked-at.gif", _tiny_gif((64, 32)), {"Content-Type": "image/gif"})
     try:
@@ -1537,44 +1468,6 @@ def test_refused_uploads_count_as_attempts_and_typos_leave_nothing(server):
     assert jcall(server, "DELETE", "/live/tries")[0] == 200
     assert prov.get("live", "tries") is None
     prov._rejects.pop("live/tires", None)
-
-
-
-def test_the_mirror_collects_sources_and_only_sourceless_pixels(server):
-    """What reaches git: every authored .py at the path it would occupy in the
-    repo, plus a GIF *only* for a piece with no generator script — git keeps
-    every version of a blob forever and a script's GIF is reproducible."""
-    call(server, "PUT", "/live/mirrored.py", GOOD_SCRIPT, {"Content-Type": "text/x-python"})
-    call(server, "PUT", "/fx/mirrored.py", GOOD_FX, {"Content-Type": "text/x-python"})
-    jcall(server, "PUT", "/catalog/with-src.gif", _tiny_gif((64, 32)),
-          {"Content-Type": "image/gif"})
-    call(server, "PUT", "/catalog/with-src.py", b"print('gen')\n",
-         {"Content-Type": "text/x-python"})
-    jcall(server, "PUT", "/catalog/no-src.gif", _tiny_gif((64, 32)),
-          {"Content-Type": "image/gif"})
-
-    files = server.mod.Handler.mirror.collect()
-    assert files["live/mirrored.py"] == GOOD_SCRIPT
-    assert files["fx/mirrored.py"] == GOOD_FX
-    assert files["catalog/incoming/with-src.py"] == b"print('gen')\n"
-    assert "catalog/incoming/with-src.gif" not in files      # the script is enough
-    assert files["catalog/incoming/no-src.gif"].startswith(b"GIF")
-    assert "catalog/incoming/registry.json" in files
-    # nothing from the image's seed sets: those are already in the repo
-    assert "fx/aurora.py" not in files and "live/ticker.py" not in files
-
-    head, body = server.mod.Mirror._message(files)
-    assert head.startswith("Authored through the API: 1 effect, 1 live script")
-    assert "- `fx/mirrored.py` — Band: a lit diagonal sweeping over black." in body
-
-    # with no token the endpoints say so rather than pretending to work
-    status, _, info = jcall(server, "GET", "/mirror")
-    assert status == 200 and info["mirror"]["state"].startswith("off")
-    assert info["branch"] is None
-    assert jcall(server, "POST", "/mirror", {})[0] == 503
-
-    for path in ("/live/mirrored", "/fx/mirrored", "/catalog/with-src", "/catalog/no-src"):
-        jcall(server, "DELETE", path)
 
 
 def test_catalog_upload_validation(server):
@@ -2309,17 +2202,17 @@ def test_an_effect_bakes_into_a_slot_fitted_to_the_panel(server):
         # The effect's own WARMUP_S is the default; the request's overrides it;
         # an unspecified fit is squash.
         status, _, body = jcall(server, "POST", "/p/m4/gifs",
-                                {"name": "cyclic", "fx": "cyclic", "seconds": 2,
+                                {"name": "ripples", "fx": "ripples", "seconds": 2,
                                  "fps": 2, "colors": 16, "wait": 0})
         assert status == 202, body
-        made.append("cyclic")
-        assert ctl_line(board) == "CTL pull cyclic"
-        assert body["source"]["warmup_s"] == 20.0 and body["source"]["fit"] == "squash"
+        made.append("ripples")
+        assert ctl_line(board) == "CTL pull ripples"
+        assert body["source"]["warmup_s"] == 15.0 and body["source"]["fit"] == "squash"
         status, _, body = jcall(server, "POST", "/p/m4/gifs",
-                                {"name": "cyclic", "fx": "cyclic", "seconds": 2,
+                                {"name": "ripples", "fx": "ripples", "seconds": 2,
                                  "fps": 2, "colors": 16, "warmup": 0, "wait": 0})
         assert status == 202 and body["source"]["warmup_s"] == 0.0, body
-        assert ctl_line(board) == "CTL pull cyclic"
+        assert ctl_line(board) == "CTL pull ripples"
 
         for bad in ({"name": "nope", "fx": "no-such-effect"},
                     {"name": "nope", "fx": "aurora", "knobs": {"NOPE": 1}},

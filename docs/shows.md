@@ -183,35 +183,12 @@ undecodable gif. The board's password is per panel
 else is unaffected — an effect push is the only thing in this system that
 writes to hardware, so it fails closed.
 
-**Where what hermes writes ends up** (0.8.6). An effect or a script authored
-through the API lives on the PVC and, for effects, on the board's flash —
-neither of which is a record: an image rebuild reverts to the seed sets, a
-reflash wipes the board, and no diff exists of what the agent changed between
-attempts. So the server **mirrors the authored files into this repo**: `fx/*.py`,
-`live/*.py` and `catalog/incoming/*` (sources always; a GIF only for a piece
-with no generator script, because git keeps every version of a blob forever),
-pushed to the `fx-inbox` branch with **one pull request left open** against
-`main`. That PR is the review surface: merge to adopt something as a seed,
-close it to reject an experiment — the artefact keeps running on the panel
-either way, since rejecting only declines to adopt it. `POST /mirror
-{"reset": true}` then points the branch back at `main`. A visual deleted at the
-source is **deleted on the branch too** (0.8.8): a pull request claiming a visual
-exists after the server dropped it is a lie about the thing under review. Only
-paths under the mirrored prefixes are ever pruned — the rest of the repository
-on that branch is not the mirror's to touch.
-
-Three deliberate properties. It is **debounced** (`MIRROR_DEBOUNCE_S`, 300 s):
-an author's 422-fix-422 loop collapses into one commit of the version that
-survived, and a flash write never waits on GitHub. It writes **one commit per
-batch** through the git data API (blobs, tree with `base_tree`, commit, ref) —
-no `git` binary in the image, no working copy on the PVC, and it re-reads the
-head immediately before the ref update so it can never clobber a commit pushed
-from the laptop. And the client enforces a **path allowlist** (`fx/`, `live/`,
-`catalog/incoming/`) before the first socket call, so no bug or confused agent
-can write `visualsgen/`, `boards/` or `.github/` into the repo this code came
-from. Token: a fine-grained PAT on this repo only (Contents + Pull requests),
-`GIT_MIRROR_TOKEN` from a sops-managed Secret; absent, mirroring is off and
-everything else is unaffected.
+**Where what hermes writes ends up.** An effect or a script authored through
+the API lives on the server's PVC and, for effects, on the board's flash. That
+is its only home: the PVC is backed up off-site (velero → B2), and nothing is
+pushed into this repo. 0.8.6–0.21.0 mirrored it to a review branch; 0.22.0
+removed that. Why:
+[visual-lifecycle.md → Why there is no git mirror](visual-lifecycle.md#why-there-is-no-git-mirror-decided-2026-10-27).
 
 Limits to know: S3 only (the M4 has no frame port); the pod needs its
 Multus leg onto the boards' WiFi (homelab `values/microk8s.yaml`,

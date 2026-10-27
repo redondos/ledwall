@@ -1614,29 +1614,6 @@
            ["last", when(fl.last.at) + " on " + (panelOf(fl.last.panel).label || fl.last.panel)
              + " (" + fmtSize(fl.last.bytes) + ")"]]
         : [["writes", "none since the server started counting (0.18.0)"]]);
-
-      const rv = d.review;
-      if (rv) {
-        const words = {
-          seed: "ships with the image: it is in main",
-          adopted: "merged into main; it becomes a seed at the next image build",
-          "in review": "in the review pull request, waiting for you",
-          "on the branch": "on the review branch, with no pull request open",
-          waiting: "changed since the last mirror; it goes up a few minutes after the last write",
-          "not mirrored": "the mirror does not carry it",
-          unknown: "not checked yet: the mirror checks a minute after the server starts, then hourly",
-          off: "the mirror is off on this server",
-        };
-        let pr = "";
-        if (rv.pr && /^https:\/\/github\.com\//.test(rv.pr.url || "")) {
-          pr = el("a", null, "#" + rv.pr.number);
-          pr.href = rv.pr.url;
-          pr.target = "_blank";
-          pr.rel = "noopener";
-        }
-        rows("Review in git", [["status", words[rv.state] || rv.state], ["pull request", pr],
-          ["file", rv.path ? rv.repo + " " + rv.path : ""], ["checked", when(rv.checked_at)]]);
-      }
     }
   }
 
