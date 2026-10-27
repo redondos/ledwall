@@ -30,6 +30,7 @@ from ulab import numpy as np
 
 SIZE = 64
 FPS = 0  # flat out; code.py still yields a sliver per frame
+WARMUP_S = 15  # slot bakes: the first drops land on a flat, black tank
 
 DAMP = 0.988  # energy kept per step: rings fade before they muddle the tank
 DROP_EVERY = (8, 36)  # frames between raindrops, before RAIN scales it

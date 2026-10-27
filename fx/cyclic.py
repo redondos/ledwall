@@ -119,6 +119,7 @@ from ulab import numpy as np
 
 SIZE = 64
 FPS = 8
+WARMUP_S = 20       # slot bakes: the random seed takes ~15 s to organise into spirals
 
 STATES = 12          # number of colours in the cycle
 THRESHOLD = 1        # neighbours (of 4) that must already hold my next state

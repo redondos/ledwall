@@ -51,6 +51,7 @@ from ulab import numpy as np
 
 SIZE = 64        # grid side; must divide 64 (32 → Group(scale=2))
 FPS = 0          # frame pacing; 0 = flat out (code.py still yields a sliver)
+WARMUP_S = 15    # optional: board seconds before it looks like itself
 
 KNOBS = {...}    # what the UI may change at runtime; see below
 
@@ -68,6 +69,15 @@ result into a 256-colour `Bitmap`. Colourising and scaling happen in C
 a 64×64 effect at 10 fps gets ~85 ms of ulab per frame. An effect that
 fails to import, or raises in `frame()`, is dropped from the carousel like
 an undecodable gif and its module is unloaded — nothing else breaks.
+
+`WARMUP_S` is read only off the board: when the server bakes the effect
+into a loop for a flash slot (`POST /p/m4/gifs {"fx": NAME}`, the M4's only
+way to play an effect), it runs the effect that many seconds at its own
+pace (`FPS`, or 12 for flat out) before the first frame it keeps. Set it
+when the first seconds are a seed rather than the picture: `cyclic` needs
+~20 s for its spirals to form, `ripples` ~15 s for the water to fill.
+Without it a bake warms up for 3 s; a request's `warmup` overrides both.
+A number of seconds, 0–60, or the push is refused.
 
 ## Dark by construction
 

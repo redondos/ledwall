@@ -20,6 +20,7 @@ import zlib
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+import numpy as np
 import pytest
 from PIL import Image, ImageSequence
 
@@ -463,6 +464,12 @@ def test_an_effect_that_breaks_a_rule_never_reaches_the_board(server):
     status, _, body = call(server, "PUT", "/fx/oddsize.py", odd_size,
                            {"Content-Type": "text/x-python"})
     assert status == 422 and b"dividing 64" in body
+
+    # a warm-up no bake could run: refused at push, not at the first slot bake
+    sleepy = GOOD_FX.replace(b"SIZE = 32", b"SIZE = 32\nWARMUP_S = 600")
+    status, _, body = call(server, "PUT", "/fx/sleepy.py", sleepy,
+                           {"Content-Type": "text/x-python"})
+    assert status == 422 and b"WARMUP_S" in body
 
     # a slider whose bottom end divides by zero: the board range-checks the
     # uint8 conversion, so this has to fail here, not on the panel
@@ -2217,6 +2224,101 @@ def test_a_live_script_bakes_into_a_slot_as_a_loop_at_panel_geometry(server):
     assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
 
 
+def test_fit_frame_squashes_row_pairs_or_crops_the_middle(server):
+    """64x64 onto 64x32: squash averages rows 2i and 2i+1, crop keeps rows
+    16..47. Rows carry their own index so a wrong row shows up as a value."""
+    mod = server.mod
+    px = np.repeat((np.arange(64, dtype=np.uint8) * 2)[:, None, None], 64, axis=1)
+    px = np.repeat(px, 3, axis=2)
+    m4 = mod.PANEL_INDEX["m4"].geo
+    squash = mod.fit_frame(px, m4, "squash")
+    crop = mod.fit_frame(px, m4, "crop")
+    assert squash.shape == crop.shape == (32, 64, 3)
+    assert squash.dtype == np.uint8
+    assert list(squash[:, 0, 0]) == [4 * i + 1 for i in range(32)]   # mean(4i, 4i+2)
+    assert list(crop[:, 0, 0]) == [2 * (16 + i) for i in range(32)]
+    assert mod.fit_frame(px, mod.PANEL_INDEX["s3"].geo, "squash") is px
+
+
+def test_an_effect_bakes_into_a_slot_fitted_to_the_panel(server):
+    """The M4 has no effect engine: an effect reaches it only as a loop the
+    server renders at 64x64, warms up, and fits to 64x32. The source row
+    keeps what a rebake needs, and the slot counts as the effect for what is
+    showing and for which presets play it."""
+    mod = server.mod
+    store = server.bakery.stores["m4"]
+    board = m4_board(server, "rain")
+    made = []
+    try:
+        gifs = {}
+        for fit in ("squash", "crop"):
+            name = f"aurora-{fit}"
+            status, _, body = jcall(server, "POST", "/p/m4/gifs",
+                                    {"name": name, "fx": "aurora", "fit": fit,
+                                     "seconds": 2, "fps": 5, "colors": 32,
+                                     "knobs": {"PEAK": 201}, "wait": 0})
+            assert status == 202, body
+            made.append(name)
+            assert ctl_line(board) == f"CTL pull {name}"
+            # PEAK 201 snaps to the knob's step of 5; no WARMUP_S on aurora
+            assert body["source"] == {"kind": "fx", "name": "aurora",
+                                      "knobs": {"PEAK": 200}, "fit": fit,
+                                      "warmup_s": mod.SLOT_WARMUP_DEFAULT_S}
+            assert slot_rows(server)[name]["source"] == body["source"]
+            raw = call(server, "GET", f"/p/m4/gifs/{name}.gif")[2]
+            im = Image.open(io.BytesIO(raw))
+            assert im.size == (64, 32) and im.n_frames > 1
+            gifs[fit] = raw
+        assert gifs["squash"] != gifs["crop"]
+
+        # The effect's own WARMUP_S is the default; the request's overrides it;
+        # an unspecified fit is squash.
+        status, _, body = jcall(server, "POST", "/p/m4/gifs",
+                                {"name": "cyclic", "fx": "cyclic", "seconds": 2,
+                                 "fps": 2, "colors": 16, "wait": 0})
+        assert status == 202, body
+        made.append("cyclic")
+        assert ctl_line(board) == "CTL pull cyclic"
+        assert body["source"]["warmup_s"] == 20.0 and body["source"]["fit"] == "squash"
+        status, _, body = jcall(server, "POST", "/p/m4/gifs",
+                                {"name": "cyclic", "fx": "cyclic", "seconds": 2,
+                                 "fps": 2, "colors": 16, "warmup": 0, "wait": 0})
+        assert status == 202 and body["source"]["warmup_s"] == 0.0, body
+        assert ctl_line(board) == "CTL pull cyclic"
+
+        for bad in ({"name": "nope", "fx": "no-such-effect"},
+                    {"name": "nope", "fx": "aurora", "knobs": {"NOPE": 1}},
+                    {"name": "nope", "fx": "aurora", "knobs": {"PEAK": "high"}},
+                    {"name": "nope", "fx": "aurora", "fit": "stretch"},
+                    {"name": "nope", "fx": "aurora", "warmup": 61},
+                    {"name": "nope", "fx": "aurora", "pattern": "plasma"},
+                    {"name": "nope", "live": "ticker", "fit": "crop"},
+                    {"name": "nope", "pattern": "plasma", "warmup": 1},
+                    {"name": "nope", "catalog": "rain-window", "fit": "crop"}):
+            status, _, body = jcall(server, "POST", "/p/m4/gifs", bad)
+            assert status == 400, (bad, body)
+        assert "nope" not in slot_rows(server)
+    finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+    saved = (store.slots, store.streams)
+    try:
+        # The board on that slot is showing the effect, not an unknown gif.
+        store.slots = [{"kind": "gif", "index": 2, "name": "aurora-crop", "current": True}]
+        store.streams = 1
+        assert mod.visual_on(store, mod.Handler.catalog)[0] == ("fx", "aurora")
+        # A preset playing the slot is an input that plays the effect.
+        mod.Handler.presets.items["Aurora m4"] = {"kind": "gif", "name": "aurora-crop",
+                                                  "panel": "m4"}
+        assert "Aurora m4" in _info(server, "fx", "aurora")["used_by"]["presets"]
+    finally:
+        store.slots, store.streams = saved
+        mod.Handler.presets.items.pop("Aurora m4", None)
+        for name in made:
+            store.gifs.drop(name)
+
+
 def test_slots_are_refused_past_the_count_and_past_the_flash_budget(server):
     """Both limits are the board's, not the server's: it holds every slot on
     one small filesystem, beside the loop the server already serves it."""
@@ -2810,6 +2912,11 @@ def check_examples_are_honest(server):
     m4 = jcall(server, "GET", "/p/m4/examples")[2]
     slots = next(sec for sec in m4["sections"] if "Replace what lives" in sec["title"])
     assert "of 12 files" in slots["note"] and "flash write" in slots["note"]
+    effects = jcall(server, "GET", "/fx")[2]["fx"]
+    for row in slots["examples"]:
+        if "fx" in (row.get("body") or {}):
+            assert row["body"]["fx"] in effects, row
+            assert row["body"].get("fit", "squash") in server.mod.SLOT_FITS, row
 
     assert set(jcall(server, "GET", "/examples")[2]["panels"]) == {"m4", "s3"}
 

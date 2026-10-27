@@ -387,6 +387,19 @@ SLOT_FPS = (2, 20)
 SLOT_COLORS = (8, 256)
 SLOT_DEFAULTS = {"seconds": 8.0, "fps": 10, "colors": 64}
 SLOT_CROSSFADE_S = 0.5
+# An on-board effect baked into a slot. The simulator renders it at the S3's
+# 64x64 (FxSource refuses anything else), and a panel with fewer rows takes
+# the square one of two ways: `squash` averages the rows in groups — the
+# whole picture, 2:1 on the M4 — and `crop` keeps the middle rows — true
+# proportions, half the picture. Squash is the default because the M4's
+# library art is full-frame.
+SLOT_FX_GEO = geometry.Geometry(fxsim.PANEL, fxsim.PANEL)
+SLOT_FITS = ("squash", "crop")
+SLOT_FIT_DEFAULT = "squash"
+# Board seconds an effect runs before its loop starts, when neither the
+# request (`warmup`) nor the effect (WARMUP_S) says: enough for drops and
+# seeds to land, too little for anything that has to grow (cyclic).
+SLOT_WARMUP_DEFAULT_S = 3.0
 # Sized to the slowest install that still succeeds, because answering "queued"
 # for something already on the flash sends someone hunting a failure that is
 # not there. Three costs stack, all measured on the M4 on 2026-10-25: a
@@ -402,7 +415,7 @@ SLOT_WAIT_MAX_S = 150.0
 def slot_number(body: dict, key: str, bounds: tuple, integer: bool):
     """One bake parameter, refused rather than clamped when out of range:
     a silently shortened loop is a bug report about something else."""
-    value = body.get(key, SLOT_DEFAULTS[key])
+    value = body[key] if key in body else SLOT_DEFAULTS[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)) \
             or (integer and not isinstance(value, int)):
         raise ApiError(400, f"{key} must be "
@@ -414,17 +427,37 @@ def slot_number(body: dict, key: str, bounds: tuple, integer: bool):
     return int(value) if integer else float(value)
 
 
+def fit_frame(px: np.ndarray, geo: geometry.Geometry, fit: str) -> np.ndarray:
+    """A square effect frame onto a panel as wide and at most as tall: rows
+    averaged in groups (`squash`) or the middle rows kept (`crop`)."""
+    h = geo.height
+    if px.shape[0] == h:
+        return px
+    if fit == "crop":
+        top = (px.shape[0] - h) // 2
+        return px[top:top + h]
+    k = px.shape[0] // h
+    rows = px.reshape(h, k, px.shape[1], 3).astype(np.uint16).sum(axis=1)
+    return ((rows + k // 2) // k).astype(np.uint8)
+
+
 def bake_slot_gif(kind: str, ref: str, panel: Panel, scripts: "LiveLibrary",
                   bake_lock: threading.Lock, scratch_dir: Path,
-                  seconds: float, fps: int, colors: int, knobs: dict) -> bytes:
-    """Render a live script or a test pattern at this panel's geometry into
-    the looping GIF bytes a flash slot holds.
+                  seconds: float, fps: int, colors: int, knobs: dict,
+                  fit: str = SLOT_FIT_DEFAULT, warmup: float = 0.0) -> bytes:
+    """Render a live script, a test pattern or an on-board effect at this
+    panel's geometry into the looping GIF bytes a flash slot holds.
 
     This is the only route anything generative has onto a board with no
-    frame port: the server renders, the board downloads a file. The scratch
-    file goes under $DATA_DIR because the pod's root filesystem is read-only
-    and there is no /tmp.
+    frame port: the server renders, the board downloads a file. An effect
+    runs `warmup` board seconds unseen first, then is fitted frame by frame
+    (`fit`). The scratch file goes under $DATA_DIR because the pod's root
+    filesystem is read-only and there is no /tmp.
     """
+    if kind == "fx" and (panel.geo.width != fxsim.PANEL
+                         or fxsim.PANEL % panel.geo.height):
+        raise ApiError(400, f"an effect renders at {fxsim.PANEL}x{fxsim.PANEL}; "
+                            f"{panel.id} is {panel.geometry} and cannot take one")
     scratch_dir.mkdir(parents=True, exist_ok=True)
     path = scratch_dir / f"slot-{panel.id}-{kind}-{ref}.scratch.gif"
     with bake_lock:  # one CPU-heavy render at a time; same lock as bake()
@@ -436,6 +469,14 @@ def bake_slot_gif(kind: str, ref: str, panel: Panel, scripts: "LiveLibrary",
                 except live.ScriptError as exc:
                     raise ApiError(422, f"{ref}: {exc}", detail=exc.detail) from exc
                 render = src.frame
+            elif kind == "fx":
+                try:
+                    src = live.FxSource(ref, SLOT_FX_GEO, float(fps), knobs)
+                    src.sim.warm_up(warmup)
+                except Exception as exc:
+                    raise ApiError(422, f"fx {ref} raised while starting: {exc}",
+                                   detail=traceback.format_exc()) from exc
+                render = lambda t: fit_frame(src.frame(t), panel.geo, fit)  # noqa: E731
             else:
                 render, _ = gen.make_test_renderer(ref, knobs.get("text", ""),
                                                    knobs.get("bg", "plasma"),
@@ -445,6 +486,12 @@ def bake_slot_gif(kind: str, ref: str, panel: Panel, scripts: "LiveLibrary",
                                     crossfade=SLOT_CROSSFADE_S, colors=colors)
             except live.ScriptError as exc:
                 raise ApiError(422, f"{ref}: {exc}", detail=exc.detail) from exc
+            except Exception as exc:
+                if kind != "fx":
+                    raise
+                # The effect's own frame() raised: its fault, like a refused push.
+                raise ApiError(422, f"fx {ref} raised while rendering: {exc}",
+                               detail=traceback.format_exc()) from exc
             return path.read_bytes()
         finally:
             if src is not None:
@@ -986,6 +1033,7 @@ def validate_fx(name: str, scratch: Path) -> dict:
                 and callable(getattr(mod, "start", None))):
             raise ValueError("needs palette(pal) and start(size)")
         fxsim.knob_schema(mod)  # raises on a malformed KNOBS row
+        fxsim.warmup_of(mod)    # and on a WARMUP_S a bake could not use
     except Exception as exc:
         raise ApiError(422, f"{name}: {exc}", detail=traceback.format_exc()) from exc
 
@@ -2837,7 +2885,7 @@ def visual_on(store: "Store", catalog: Catalog) -> tuple[tuple[str, str] | None,
         return ("fx", name), how
     if kind == "gif":
         src = (store.gifs.get(name) or {}).get("source") or {}
-        if src.get("kind") in ("catalog", "live", "pattern") and src.get("name"):
+        if src.get("kind") in ("catalog", "live", "pattern", "fx") and src.get("name"):
             return (src["kind"], src["name"]), how
         for cid in (name, re.sub(r"^\d+-", "", name)):
             if catalog.get(cid) is not None:
@@ -3569,11 +3617,14 @@ def examples_for(store: Store, shows: list[dict], scenes: dict, presets: dict,
                    "catalog": cat["name"]},
                   "a catalog piece, stored here so it can be rebuilt later")
                if cat else None,
-               ex(f"bake ten seconds of caustics onto the {label}",
+               ex(f"bake ten seconds of the caustics effect onto the {label}",
                   f"POST /p/{pid}/gifs",
-                  {"name": "caustics", "live": "caustics", "seconds": 10,
-                   "fps": 10, "colors": 64},
-                  "seconds 2–30, fps 2–20, colors 8–256; refused, not clamped"),
+                  {"name": "caustics", "fx": "caustics", "seconds": 10,
+                   "fps": 10, "colors": 64, "fit": "squash"},
+                  "seconds 2–30, fps 2–20, colors 8–256, refused, not clamped; "
+                  "an effect is fitted to the panel (squash | crop) and runs its "
+                  "warm-up first (`warmup`, or the effect's WARMUP_S); `live` "
+                  "and `pattern` bake the same way"),
                ex(f"what is on the {label}'s flash?", f"GET /p/{pid}/gifs", None,
                   ("pending right now: " + ", ".join(pending)) if pending
                   else "`on_board: false` means stored here but not fetched yet"),
@@ -4944,9 +4995,11 @@ class Handler(BaseHTTPRequestHandler):
         get it.
 
         Body is a slot name plus exactly one source: `{"catalog": ID}` for a
-        stored piece already at this panel's geometry, `{"live": ID}` or
-        `{"pattern": NAME}` for a loop baked here and now. Deliberately no
-        raw upload: a slot is something the library can reproduce.
+        stored piece already at this panel's geometry, `{"live": ID}`,
+        `{"pattern": NAME}` or `{"fx": NAME}` for a loop baked here and now
+        (an effect also takes `fit` and `warmup`). Deliberately no raw
+        upload: a slot is something the library can reproduce, so the
+        source row records what a rebake needs.
         200 landed / 202 queued, the evidence rule of /show.
         """
         self._needs_slots(store)
@@ -4956,19 +5009,19 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "body is not JSON") from exc
         if not isinstance(body, dict):
             raise ApiError(400, 'body wants {"name": ..., '
-                                '"catalog"|"live"|"pattern": ...}')
-        unknown = set(body) - {"name", "catalog", "live", "pattern", "seconds",
-                               "fps", "colors", "knobs", "wait"}
+                                '"catalog"|"live"|"pattern"|"fx": ...}')
+        unknown = set(body) - {"name", "catalog", "live", "pattern", "fx", "seconds",
+                               "fps", "colors", "knobs", "fit", "warmup", "wait"}
         if unknown:
             raise ApiError(400, f"unknown field(s): {', '.join(sorted(unknown))}")
         name = body.get("name")
         if not isinstance(name, str) or not SLOT_NAME.fullmatch(name):
             raise ApiError(400, "name must match ^[a-z0-9][a-z0-9-]{0,23}$: it is "
                                 "the filename the board keeps on its flash")
-        sources = [k for k in ("catalog", "live", "pattern") if k in body]
+        sources = [k for k in ("catalog", "live", "pattern", "fx") if k in body]
         if len(sources) != 1:
-            raise ApiError(400, f"body wants exactly one source — catalog, live or "
-                                f"pattern (got {', '.join(sources) or 'none'})")
+            raise ApiError(400, f"body wants exactly one source — catalog, live, "
+                                f"pattern or fx (got {', '.join(sources) or 'none'})")
         kind = sources[0]
         ref = body[kind]
         if not isinstance(ref, str) or not ref:
@@ -4982,11 +5035,12 @@ class Handler(BaseHTTPRequestHandler):
         # that cannot be stored; GifSlots.put re-checks it under its lock.
         store.gifs.room(name)
         cap, bound = store.cap()
+        source = {"kind": kind, "name": ref}
         if kind == "catalog":
-            for field in ("seconds", "fps", "colors", "knobs"):
+            for field in ("seconds", "fps", "colors", "knobs", "fit", "warmup"):
                 if field in body:
-                    raise ApiError(400, f"{field} is for live and pattern bakes; a "
-                                        f"catalog slot is the stored asset verbatim")
+                    raise ApiError(400, f"{field} is for live, pattern and fx bakes; "
+                                        f"a catalog slot is the stored asset verbatim")
             path = self.catalog.asset(ref, store.panel.id)
             if path is None:
                 if self.catalog.get(ref) is None:
@@ -4996,23 +5050,42 @@ class Handler(BaseHTTPRequestHandler):
                                     f"{store.panel.geometry} asset for {store.panel.id}")
             data = path.read_bytes()
         else:
+            for field in ("fit", "warmup"):
+                if field in body and kind != "fx":
+                    raise ApiError(400, f"{field} is for fx bakes: how an effect's "
+                                        f"square frame meets this panel, and how long "
+                                        f"it runs first")
             knobs = body.get("knobs") or {}
             if not isinstance(knobs, dict):
                 raise ApiError(400, "knobs must be an object")
+            knobs = self._slot_knobs(kind, ref, knobs)
             seconds = slot_number(body, "seconds", SLOT_SECONDS, integer=False)
             fps = slot_number(body, "fps", SLOT_FPS, integer=True)
             colors = slot_number(body, "colors", SLOT_COLORS, integer=True)
+            fit, warmup = SLOT_FIT_DEFAULT, 0.0
+            if kind == "fx":
+                fit = body.get("fit", SLOT_FIT_DEFAULT)
+                if fit not in SLOT_FITS:
+                    raise ApiError(400, f"fit must be one of {', '.join(SLOT_FITS)}: "
+                                        f"squash keeps the whole square at 2:1, crop "
+                                        f"keeps its middle rows")
+                if "warmup" in body:
+                    warmup = slot_number(body, "warmup", (0.0, fxsim.WARMUP_MAX_S),
+                                         integer=False)
+                else:
+                    own = self.fx[ref].get("warmup_s")
+                    warmup = SLOT_WARMUP_DEFAULT_S if own is None else own
+                source.update(knobs=knobs, fit=fit, warmup_s=warmup)
             data = bake_slot_gif(kind, ref, store.panel, self.scripts,
                                  self.bakery.bake_lock, self.bakery.dir, seconds,
-                                 fps, colors,
-                                 self._slot_knobs(kind, ref, knobs))
+                                 fps, colors, knobs, fit=fit, warmup=warmup)
         if len(data) > cap:
             raise ApiError(413, f"{name}.gif is {len(data)} bytes, over {cap} — the "
                                 f"limit is {bound}; retry with fewer colors, a lower "
                                 f"fps, or fewer seconds")
         gif_seconds, frames = validate_gif(data, store.panel, cap)
         budget, bound = store.slot_budget()
-        row = store.gifs.put(name, data, {"kind": kind, "name": ref}, budget, bound)
+        row = store.gifs.put(name, data, source, budget, bound)
         result = {"panel": store.panel.id, "name": name, "source": row["source"],
                   "bytes": row["bytes"], "etag": row["etag"], "at": row["at"],
                   "seconds": gif_seconds, "frames": frames}
@@ -5031,8 +5104,23 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200 if result["landed"] else 202, result)
 
     def _slot_knobs(self, kind: str, ref: str, knobs: dict) -> dict:
-        """Coerce a bake's parameters: a live script's own KNOBS, or the two
-        a test pattern has. Unknown keys are a 400, never a silent default."""
+        """Coerce a bake's parameters: a live script's or an effect's own
+        KNOBS, or the two a test pattern has. Unknown keys are a 400, never a
+        silent default."""
+        if kind == "fx":
+            info = self.fx.get(ref)
+            if info is None:
+                raise ApiError(400, f"no effect {ref!r}; GET /fx lists them")
+            out = {}
+            for key, value in knobs.items():
+                if key not in info["knobs"]:
+                    raise ApiError(400, f"fx {ref} has no knob {key!r}; it has "
+                                        f"{', '.join(info['knobs']) or 'none'}")
+                try:
+                    out[key] = fxsim.knob_coerce(info["knobs"][key], value)
+                except (TypeError, ValueError) as exc:
+                    raise ApiError(400, f"{key}: {exc}") from exc
+            return out
         if kind == "live":
             info = self.scripts.get(ref)
             if info is None:

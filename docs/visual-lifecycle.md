@@ -37,10 +37,10 @@ sequenceDiagram
 
 | Kind | Made by | Stored | Panels |
 |---|---|---|---|
-| `fx` (on-board effect) | `PUT /fx/<name>.py` | the S3's own flash, as a carousel slot | S3 |
+| `fx` (on-board effect) | `PUT /fx/<name>.py` | the S3's own flash, as a carousel slot | S3; on the M4 only as a baked slot (below) |
 | `live` (script) | `PUT /live/<id>.py` | the server; rendered and streamed to the frame port | S3 (the M4 has no frame port) |
 | catalog piece | `PUT /catalog/<id>.gif` + `PUT /catalog/<id>` + `PUT /catalog/<id>.py` | the server's library, one asset per panel | both; showing one is a bake (one flash write) |
-| M4 slot (`gif`) | `POST /p/m4/gifs` from a catalog piece or a bake | the M4's flash. The server owns it: the budget is the board's own free space, max 12 files | M4 |
+| M4 slot (`gif`) | `POST /p/m4/gifs` from a catalog piece or a bake of a live script, a pattern or (0.20.0) an effect, fitted to 64×32 | the M4's flash. The server owns it: the budget is the board's own free space, max 12 files | M4 |
 | preset | `PUT /presets/<Name>` | the server; a named show spec, optionally pinned to a panel | the panel it's pinned to, or both |
 
 Hermes, the web UI (knob sheet, Slots tab) and the API all write the same

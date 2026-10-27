@@ -317,6 +317,7 @@
   .slotform select { flex: 1 1 200px; min-width: 0; max-width: 100%; }
   .slotform input.named { flex: 1 1 140px; min-width: 0; }
   .slotform input.num { width: 76px; flex: none; }
+  .slotform select.fit { flex: none; }
   .slotform label { display: flex; gap: 6px; align-items: center; }
   .slotform select:focus-visible, .slotform input:focus-visible {
     border-color: var(--sel); outline: none;
@@ -601,9 +602,9 @@
   /* The board's filename rule for a flash slot, applied here so a name it
      would refuse never costs an install. */
   const SLOT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
-  /* What the server takes for the two generative slot sources, and what it
-     uses when a field is left out. Narrower than a /pattern bake on purpose:
-     a slot is written to flash once and then played for hours. */
+  /* What the server takes for the generative slot sources, and what it uses
+     when a field is left out. Narrower than a /pattern bake on purpose: a
+     slot is written to flash once and then played for hours. */
   const SLOT_BAKE = {
     seconds: { def: 8, min: 2, max: 30, step: 0.5, whole: false },
     fps: { def: 10, min: 2, max: 20, step: 1, whole: true },
@@ -1375,8 +1376,8 @@
   };
   let infoOpen = null;
 
-  /* A flash slot was cut from a library piece, a live script or a pattern;
-     its info is that source's. */
+  /* A flash slot was cut from a library piece, a live script, a pattern or
+     an effect; its info is that source's. */
   function slotInfo(src) {
     return src && KIND_WORDS[src.kind] && src.name ? { kind: src.kind, id: src.name } : null;
   }
@@ -2114,7 +2115,8 @@
   }
 
   /* A slot source is something the library can reproduce: a stored piece at
-     this panel's geometry, a live script, or a test pattern. No raw upload —
+     this panel's geometry, a live script, a test pattern, or an on-board
+     effect (rendered here at 64x64 and fitted to the panel). No raw upload —
      the server refuses one, because a file on the flash has to be
      re-creatable from the library after the board is wiped. */
   function slotSources(id) {
@@ -2136,6 +2138,13 @@
         out.push({ key: "pattern:" + s.name, kind: "pattern", ref: s.name,
                    label: s.name, group: "patterns" });
       }
+    });
+    /* Every effect the server knows, not the board's carousel: the bake runs
+       the effect's source under the simulator, so the M4 — no effect engine,
+       no report of its own — can take one as a loop. */
+    Object.keys(state.fx || {}).sort().forEach((name) => {
+      out.push({ key: "fx:" + name, kind: "fx", ref: name,
+                 label: name, group: "effects" });
     });
     return out;
   }
@@ -2181,6 +2190,7 @@
         seconds: String(SLOT_BAKE.seconds.def),
         fps: String(SLOT_BAKE.fps.def),
         colors: String(SLOT_BAKE.colors.def),
+        fit: "squash",
       };
     }
     return f;
@@ -2263,6 +2273,23 @@
         row.appendChild(lab);
       });
     }
+    if (chosen.kind === "fx") {
+      /* The effect is square; this panel may not be. Squash keeps the whole
+         picture at 2:1, crop keeps true proportions and loses the rest. */
+      const lab = el("label", null, "fit");
+      const fit = el("select", "fit");
+      fit.setAttribute("aria-label", "how the square effect meets this panel");
+      [["squash", "squash (whole picture)"], ["crop", "crop (middle rows)"]]
+        .forEach(([v, text]) => {
+          const opt = el("option", null, text);
+          opt.value = v;
+          fit.appendChild(opt);
+        });
+      fit.value = f.fit || "squash";
+      fit.addEventListener("change", () => { f.fit = fit.value; });
+      lab.appendChild(fit);
+      row.appendChild(lab);
+    }
 
     const bytes = chosen.kind === "catalog" ? slotAssetBytes(id, chosen.ref) : 0;
     const go = el("button", "btn go",
@@ -2329,6 +2356,7 @@
         }
         body[key] = spec.whole ? Math.round(n) : n;
       }
+      if (chosen.kind === "fx") body.fit = f.fit || "squash";
     }
     state.slotBusy[id] = true;
     renderLibrary();

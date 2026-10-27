@@ -28,6 +28,13 @@ import numpy
 
 FX_DIR = Path(__file__).resolve().parent.parent / "fx"
 PANEL = 64
+# The pace the simulator assumes for an effect that runs flat out (FPS = 0):
+# what the board roughly reaches with one, and the rate its clock advances.
+FLAT_OUT_FPS = 12.0
+# An effect may say how long it has to run before it looks like itself
+# (WARMUP_S, seconds of board time: seeds landed, spirals formed). Bounded,
+# because a bake runs it on the server, holding the render lock.
+WARMUP_MAX_S = 60.0
 
 # ulab's float is the MCU's single-precision float; matching it keeps the
 # simulated arithmetic (and the overflow a float32 clamp hides) honest.
@@ -206,6 +213,20 @@ def knob_coerce(spec: dict, value) -> int | float:
     return round(v, 6)
 
 
+def warmup_of(mod) -> float | None:
+    """The effect's `WARMUP_S` in seconds, or None when it sets none. Raises
+    ValueError for anything else, so a bad value fails the contract (the PUT
+    validator, tests/test_fx.py) rather than a bake."""
+    if not hasattr(mod, "WARMUP_S"):
+        return None
+    v = mod.WARMUP_S
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not 0 <= v <= WARMUP_MAX_S:
+        raise ValueError("%s.WARMUP_S must be a number of seconds, 0..%g, not %r"
+                         % (mod.__name__, WARMUP_MAX_S, v))
+    return float(v)
+
+
 def fx_catalog(dirs: list[Path] | None = None) -> dict:
     """Every effect's static description for `GET /fx`.
 
@@ -225,6 +246,7 @@ def fx_catalog(dirs: list[Path] | None = None) -> dict:
         doc, notes = split_doc(mod.__doc__)
         cat[name] = {"size": int(mod.SIZE), "fps": int(mod.FPS),
                      "doc": doc, "notes": notes, "knobs": knob_schema(mod),
+                     "warmup_s": warmup_of(mod),
                      "origin": "seed" if path.parent == FX_DIR else "user"}
     return cat
 
@@ -271,7 +293,7 @@ class Sim:
 
     def __init__(self, name: str, dirs: list[Path] | None = None,
                  seed: int | None = None,
-                 default_fps: float = 12.0, knobs: dict | None = None):
+                 default_fps: float = FLAT_OUT_FPS, knobs: dict | None = None):
         if seed is not None:
             import random
             random.seed(seed)
@@ -313,6 +335,22 @@ class Sim:
         self.frames += 1
         self.clock.tick()
         return idx
+
+    def warm_up(self, seconds: float) -> int:
+        """Run `seconds` of board time unseen, at the effect's own pace (its
+        FPS, or FLAT_OUT_FPS when it runs flat out) whatever rate the caller
+        reads frames at afterwards: a step-per-frame simulation (cyclic,
+        ripples) needs its steps, not a wall-clock span at a slower rate.
+        Returns the number of frames run."""
+        pace = self.mod.FPS or FLAT_OUT_FPS
+        n = round(seconds * pace)
+        dt, self.clock.dt = self.clock.dt, 1.0 / pace
+        try:
+            for _ in range(n):
+                self.frame()
+        finally:
+            self.clock.dt = dt
+        return n
 
     def rgb(self):
         """The panel's pixels for the next frame, PANELxPANELx3 uint8."""

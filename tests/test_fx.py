@@ -29,6 +29,7 @@ def test_module_contract(sim):
     assert isinstance(mod.SIZE, int) and fxsim.PANEL % mod.SIZE == 0
     assert isinstance(mod.FPS, int) and mod.FPS >= 0
     assert callable(mod.palette) and callable(mod.start)
+    fxsim.warmup_of(mod)  # absent, or seconds a slot bake can run (raises otherwise)
 
 
 def test_frame_is_palette_indices_of_panel_size(sim):
@@ -64,6 +65,18 @@ def test_virtual_clock_drives_time_based_effects():
         a.frame()
     assert not np.array_equal(first, np.asarray(a.frame()))
     assert a.clock.t == pytest.approx(1000.0 + 22 * a.clock.dt)
+
+
+def test_warm_up_runs_board_seconds_at_the_effects_own_pace():
+    """A slot bake reads frames at its own fps (2 here); a step-per-frame
+    effect still needs the steps it would take on the board in that time, so
+    the warm-up runs at the effect's FPS and hands the caller's clock back."""
+    s = fxsim.Sim("cyclic", seed=1, default_fps=2.0)   # cyclic: FPS = 8
+    s.clock.dt = 0.5
+    assert s.warm_up(20.0) == 160 and s.frames == 160
+    assert s.clock.t == pytest.approx(1000.0 + 20.0)
+    assert s.clock.dt == 0.5
+    assert fxsim.Sim("ripples", seed=1).warm_up(1.0) == round(fxsim.FLAT_OUT_FPS)  # FPS = 0
 
 
 def test_seeded_runs_are_reproducible():
