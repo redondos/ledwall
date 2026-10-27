@@ -4,8 +4,8 @@ The path from "hermes, make a visual" (or the web UI, or a `curl`) to a
 picture on a panel and an input on its Apple Home TV. Each part is
 documented in detail elsewhere; this page is how they fit together.
 
-- Server API: [README → Server (led-visualsgen)](../README.md#server-led-visualsgen)
-- Flash rules: [README → Untethered mode](../README.md#untethered-mode-gif-on-flash)
+- Server API: [Server (led-visualsgen)](visualsgen.md#server-led-visualsgen)
+- Flash rules: [Untethered mode](untethered-gifs.md#untethered-mode-gif-on-flash)
 - Home Assistant side (sensors, TVs, HomeKit rebuilds): homelab
   `docs/services/home-assistant-ledwall.md`
 - Hermes' rules: homelab `argocd/hermes/hermes-agent/skills/led-display/SKILL.md`
@@ -77,7 +77,7 @@ choice, 2026-10-26.
   `X-Flash-Free`; the UI's thumbnails do not), a slot install (the board's
   first report listing the slot after the server told it to pull one; the
   pull request itself looks like any browser's), an effect pushed to it.
-  That is the wear the HARD RULE in the README is about. A loop a board on
+  That is the wear the [flash-wear rule](server-mode.md#flash-wear--the-pattern-to-avoid) is about. A loop a board on
   USB fetches and throws away still counts: the board does not say.
 - **Review in git**: the file's state in the mirror's review branch:
   waiting to go up, in the open pull request, or merged into `main`
@@ -188,8 +188,8 @@ curl -s $S/p/s3/status | jq '{current, now: .now.key}'      # what the board say
 
 - Asset missing for a panel → re-upload the GIF at that geometry.
 - Preset missing or wrong → fix it in the web UI or with `PUT /presets`.
-- `on_board: false` → the board hasn't fetched it yet; see README → Server
-  (led-visualsgen), the `/p/<panel>/gifs` rows.
+- `on_board: false` → the board hasn't fetched it yet; see [Server
+  (led-visualsgen)](visualsgen.md#api), the `/p/<panel>/gifs` rows.
 - All right here but not in the Home app → the HA side; see homelab
   `docs/services/home-assistant-ledwall.md` → "Adding, renaming or removing a
   preset".

@@ -80,7 +80,7 @@ level curve should have a gamma floor (`v ** GAMMA`, GAMMA 1.4–2) so the
 first few levels are nearly black. One shaping stage per quantity — aurora
 v1 squared both the field and the palette and read as black (mean 0.4).
 
-## Allocation rules (measured; `README.md` → "What the board can afford")
+## Allocation rules (measured; `docs/fx.md` → "What the board can afford")
 
 - Preallocate every full-grid array in `start()`; in `frame()` use only
   in-place ops on them: `A *= x`, `A += B`, `A **= -0.5`, slice views.

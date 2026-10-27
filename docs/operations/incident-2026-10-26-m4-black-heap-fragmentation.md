@@ -182,7 +182,7 @@ sleep 6; curl -s $S/p/m4/status | jq -r .now.key   # caustics, not black
 Landed in this change:
 
 - The M4 runs the last firmware seen working on it (0.16.7).
-- README → Device maintenance: M4 firmware changes are gated on measuring on
+- `docs/device-maintenance.md`: M4 firmware changes are gated on measuring on
   the board first. Never add a module-level allocation to its `code.py`
   without a `try`.
 - `status.gif_error` on the server, ready for a firmware that sends
@@ -203,4 +203,4 @@ Still open (TODO.md):
   the same heap, one day earlier
 - homelab #1388–#1395; homelab `docs/services/home-assistant-ledwall.md`
   (the `Particles` preset)
-- README → Device maintenance → "Heap layout, not just heap size"
+- `docs/device-maintenance.md` → "Heap layout, not just heap size"

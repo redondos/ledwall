@@ -7,7 +7,7 @@
 #   boards/matrixportal-s3/deploy.sh restart             # reboot the board over WiFi (no RESET press)
 #
 # restart exists because this board has no console CDC port to hold a REPL
-# (see README: the S3 USB endpoint budget), so microcontroller.reset() is not
+# (see docs/matrixportal-s3.md: the S3 USB endpoint budget), so microcontroller.reset() is not
 # reachable over USB and every code.py change would otherwise need a physical
 # RESET press. It drives the web workflow's WebSocket REPL at /cp/serial/.
 # push is the wall-powered counterpart of deploy: CircuitPython refuses to

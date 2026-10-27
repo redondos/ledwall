@@ -2407,7 +2407,7 @@ class Presets:
 
 # Steps that cost a flash write on the board, and what that costs: the board
 # downloads the bake and writes 100-700 KB to its own flash, which is the wear
-# the HARD RULE in README.md exists to prevent. A scene that cycles two of them
+# the flash-wear rule in docs/server-mode.md exists to prevent. A scene that cycles two of them
 # rewrites flash every lap, forever, so the two limits below are refusals
 # rather than warnings. Revisiting the *same* baked gif is free — the board
 # already holds it as /server.gif — which is why one is allowed and two are not.

@@ -12,7 +12,7 @@
 #
 # The cluster node is linux/amd64 — keep --platform linux/amd64 even on an
 # Apple Silicon Mac (qemu cross-build; an arm64 image dies in-cluster with
-# `exec format error`). See README.md "Server (led-visualsgen)"
+# `exec format error`). See docs/visualsgen-deploy.md "Build and push"
 # for the push flow and homelab docs/infrastructure/docker-registry.md for
 # the registry itself.
 FROM python:3.12-slim

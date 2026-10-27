@@ -193,7 +193,7 @@ if ser is not None:
     # skips the internal wait loop in CircuitPython 10.3.0's
     # shared-module/usb_cdc/Serial.c) left the rate at exactly 7.0 fps /
     # 57 KB/s. The CDC ceiling is below this layer -- see the S3 link-budget
-    # section in README.md.
+    # section in docs/matrixportal-s3.md.
     ser.timeout = 0.25  # short waits so idle detection stays responsive
 else:
     print("usb_cdc.data disabled; gif-only mode (RESET runs boot.py)")
@@ -1071,7 +1071,7 @@ else:
 # ------------------------------------------------------------- tcp transport
 #
 # The fast path for live frames, and the reason this board can stream at all:
-# see the header note and the link-budget section in README.md. Framing is
+# see the header note and the link-budget section in docs/matrixportal-s3.md. Framing is
 # identical to USB, so only the byte source below differs.
 #
 # Socket semantics are not guessed; boards/matrixportal-s3/probe_socket.py measured them

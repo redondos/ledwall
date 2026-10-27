@@ -1,0 +1,187 @@
+# On-board generative effects (fx)
+
+Modality 4, S3 only: the board *computes* the picture instead of playing
+or receiving one. Every `/fx/*.py` on flash is a carousel slot after the
+gifs (UP/DOWN reach it like any other; the selection persists in nvm), and
+needs no Mac, no server and no network. Added 2026-10-23. Three effects so
+far, all built dark because these LEDs are bright — black floor, light
+only on sparse moving structure:
+
+| Module | What | Grid | Measured |
+|---|---|---|---|
+| `gray_scott.py` | reaction-diffusion, crawling/splitting spots | 32×32 ×2 | 20 fps (target 20) |
+| `ripples.py` | raindrop rings + slow travelling waves on black water, slope-lit | 64×64 | 13 fps |
+| `aurora.py` | green→teal→violet curtains swaying low over black | 64×64 | 11 fps |
+
+```sh
+# USB attached (Mac owns the flash):
+mkdir -p /Volumes/CIRCUITPY/fx && cp fx/*.py /Volumes/CIRCUITPY/fx/ && sync
+# wall power (board owns the flash): over WiFi, with byte-for-byte readback
+export S3_HOST=198.51.100.195 S3_WEB_PASSWORD=…
+boards/matrixportal-s3/deploy.sh push                        # code.py + fx/*.py
+boards/matrixportal-s3/deploy.sh push fx/aurora.py # one file
+```
+
+`code.py` auto-reloads on either write. The two paths are exclusive by the
+flash-ownership rule: `push` with the cable in gets HTTP 409 and says so.
+
+## Switching remotely: the control port, and the server relay
+
+Two paths, one grammar. On the LAN, `code.py` listens on TCP
+`MATRIX_CTL_PORT` (default **5002**) and takes one text line per connection:
+
+```sh
+echo list       | nc 198.51.100.195 5002   # ok 0:black 1:server 2:0-particles … 7:aurora *8:gray_scott 9:ripples
+echo fx aurora  | nc 198.51.100.195 5002   # ok 7 aurora
+echo next       | nc 198.51.100.195 5002   # also: prev | slot N | gif NAME | black | server | status
+```
+
+`*` marks the current slot. The port is polled once per frame exactly like
+the frame port (`ctl_poll` beside `tcp_ready`), a connected client can hold
+a frame for at most `CTL_TIMEOUT_S` (0.5 s), the choice goes to nvm like a
+button press, and nothing is written to flash. Stream bytes still preempt
+it.
+
+From anywhere else — the web UI, hermes, a phone off the LAN — the same
+words ride the led-visualsgen stream (server 0.4.0, 2026-10-23):
+
+```sh
+curl -X POST http://192.0.2.159:8080/p/s3/ctl -d '{"cmd":"fx aurora"}'
+# 202 {"panel":"s3","queued":"fx aurora","streams":1}
+# 409 when the board holds no stream (off, on USB, or mid-reconnect)
+```
+
+The board reports its carousel on every `/stream` connect (`X-Slots:
+black:0:black server:1:server gif:2:rain *fx:7:aurora …`), the UI draws
+one button per slot from `/status`, a click becomes a `CTL fx aurora` line
+on the held stream, `stream_line` hands it to the same `ctl_apply()` the
+port uses, the carousel moves, and the board drops the stream so its
+reconnect re-reports with the new `*`. Wall power only, like everything on
+the stream: on USB the board's server mode is off and the UI's row says so
+with the 409. The port stays the right tool with the cable in.
+
+## Knobs: tuning a running effect
+
+Each effect declares what it wants on a slider — `KNOBS = {KEY: (min,
+max, step, scope, help)}` over its module globals, see
+[`fx/README.md`](../fx/README.md) — and nothing else knows anything about
+it: the board, the server, the simulator and the UI all read that one
+dict, so a new effect with a `KNOBS` block gets its sliders for free.
+
+```sh
+echo "set aurora PEAK 220"  | nc 198.51.100.195 5002   # ok set aurora PEAK 220
+echo "set ripples RAIN 2.5" | nc 198.51.100.195 5002   # ok … (applies when it runs)
+echo "knobs"                | nc 198.51.100.195 5002   # ok aurora PEAK=220 GAMMA=1.6 …
+echo "unset aurora"         | nc 198.51.100.195 5002   # back to the module's defaults
+```
+
+`scope` says what a change costs the board: `frame` globals are read every
+frame (nothing to do), `palette` ones re-run `palette()` on the live
+Palette, `start` ones rebuild the state. Overrides are sticky until reboot
+(`fx_knobs` in `code.py`; re-applied each time the slot opens) and ride
+the next `/stream` connect as `X-Knobs: aurora.PEAK=220 …`, so the server's
+mirror follows the board, not the last click. Over HTTP (server 0.5.0):
+
+```sh
+curl http://192.0.2.159:8080/fx                       # every effect's schema, in slider order
+curl -X POST http://192.0.2.159:8080/p/s3/knob -d '{"fx":"aurora","knob":"PEAK","value":203}'
+# 202 {"fx":"aurora","knob":"PEAK","value":205,"queued":"set aurora PEAK 205",…}
+curl -X POST http://192.0.2.159:8080/p/s3/knob -d '{"fx":"aurora","reset":true}'
+curl -o a.gif "http://192.0.2.159:8080/fx/aurora/preview.gif?PEAK=255&SPEED=2"
+```
+
+The server clamps, snaps to the step and casts before relaying (the
+board only clamps and casts — step snapping in float32 produced
+`3.000001`), so the `202` reports exactly what the panel runs. The
+preview is the numpy simulator rendering 4 s of the effect with those
+values, panel-sized; the UI's "tune" button beside each effect opens a
+bottom sheet with one slider per knob, the preview above them, and
+"Reset to defaults".
+
+## Module contract
+
+`fx/gray_scott.py` is the reference. `code.py`'s `open_fx` imports
+the module, builds a `displayio.Palette(256)` through `palette(pal)`, a
+`SIZE × SIZE` 8-bit `Bitmap`, and a `Group(scale=WIDTH // SIZE)`; `run_fx`
+then calls `start(SIZE).frame()` once per frame and `bitmaptools.arrayblit`s
+the returned `(SIZE, SIZE)` uint8 ndarray of palette indices into the bitmap.
+Colourising and scaling happen in C (`display.refresh`, ~12 ms for a dirty
+64×64), so **the ulab step is the whole frame budget**. `FPS` paces the loop;
+`0` runs flat out. `SIZE` must divide 64. An effect that fails to import or
+raises mid-run is dropped from the lap like an undecodable gif, and the
+module is unloaded (`sys.modules` + `gc.collect()`) when the slot ends.
+
+## Simulating off-board
+
+`ledwall/fxsim.py` runs the same modules under CPython + numpy: `ulab.numpy`
+becomes a forwarding module (with ulab's `np.float` = float32 and friends),
+`displayio.Palette` a 256×3 array, and the module's `time` a virtual clock
+that advances 1/FPS per frame so a 10,000 fps simulation still animates at
+board speed and seeded runs reproduce exactly.
+
+```sh
+uv run python -m ledwall.fxsim                       # every effect: luminance, peak, motion
+uv run python -m ledwall.fxsim aurora --gif /tmp/a.gif --frames 300
+uv run pytest                                        # tests/test_fx.py: the contract above, per effect
+```
+
+This is how aurora v1's black panel was diagnosed (mean luminance 0.4/255 —
+a floor squared twice) and how a new effect should be tuned before it
+goes anywhere near the board. It proves imports, shapes, dtypes, palette
+ranges, darkness and motion; it cannot see the allocation rules or the
+frame time, which only the board measures (next table).
+
+## What the board can afford (measured 2026-10-23)
+
+| ulab op, float32 | 32×32 (1,024) | 64×64 (4,096) |
+|---|---|---|
+| elementwise `+`/`*`, allocating | 0.85 ms | 3–5 ms |
+| elementwise `+=`/`*=`, in place, on views | ~1 ms | ~1.5 ms |
+| 5-point Laplacian via slices | — | 31 ms (`np.roll` version: 50 ms) |
+| Gray-Scott step, allocating | 25 ms | 153 ms |
+| Gray-Scott step, in place | 22 ms | — |
+| `x[:] = ndarray` (ulab copies the RHS first) | 4 KB alloc | **250–340 ms** |
+| `np.clip(S, 0, 255)` (16 KB result) | 4.4 ms | **300–400 ms** |
+| cosine palette → RGB565 pack in ulab | — | 228 ms (never do this; use a Palette) |
+| `uint8[:] = float_array` (dtype conversion) | — | 8 ms |
+| `bitmaptools.arrayblit` | 0.4 ms | 1.6 ms |
+| `display.refresh`, dirty, through `Group(scale)` | 12 ms | 12 ms |
+
+Two consequences:
+
+- **32×32 ×2 when the physics is heavy, 64×64 when it is light.** Gray-Scott
+  (two Laplacians a step) runs at 20 fps only at 32; the wave equation and
+  the separable aurora fit at native 64.
+- **The hot loop must not allocate anything large.** The *same* 22 ms
+  step measured 82 ms inside `code.py` (and 101 ms in a REPL seeded with
+  2,000 live objects): `a + b` allocates a fresh array, and MicroPython's
+  allocator scans its allocation table past every live and dead block ahead
+  of the free run, so the cost of each ulab op depends on heap history, not
+  on the math — and at 16 KB (one 64×64 float array) a single allocation
+  was the whole 300 ms frame of `ripples.py`'s first version (1.3 fps).
+  Three false leads were measured and rejected on the way to that: float32
+  denormals (tiny × tiny costs the same as normal × normal), PSRAM vs SRAM
+  placement (all arrays live in PSRAM; speed still varied 3×), and
+  per-frame `gc.collect()` (1 ms on an empty heap, **40 ms** with code.py's
+  live objects). The rules that came out, all in `ripples.py`'s docstring:
+  in-place operators (`+=`, `-=`, `*=`, `**=`) on scratch arrays allocated
+  once in `start()`, applied to views too (`Li += a[2:, 1:-1]`); **no
+  ndarray on the right of a slice assignment** — `T[:] = a` copies, write
+  `T *= 0.0; T += a`; no `np.clip` — clamp with in-place math (ripples uses
+  `s/√(1+s²)` via `**= -0.5`) or bound the field by construction (aurora);
+  scalar fills `S[:] = 0.0` and dtype conversions `idx[:] = S` are fine but
+  the conversion **range-checks** rather than wraps. Small allocations
+  (64-float rows, slice objects) cost nothing measurable. Also: ndarrays have
+  no `<<`/`|`, and `memoryview[:] = ndarray` is unsupported (`tobytes()`
+  works). And because a flat-out effect starves the VM's background tasks,
+  `run_fx` always sleeps `FX_YIELD_S` (4 ms) a frame — without it the web
+  workflow, this board's only console, stopped answering.
+
+## Ideas that fit this budget
+
+Fields with a handful of in-place ops per step: plasma (`sin` of precomputed
+coordinate grids, ~20 ms at 32×32), fire (shift + blur + decay), cyclic or
+Life-like cellular automata, and palette cycling (rewriting 256 Palette
+entries is free motion on top of a slow field). Anything per-particle in
+Python is out: 4,096 pixels at ~1 µs per ulab element is the ceiling, and a
+Python-level loop is ~100× slower still.

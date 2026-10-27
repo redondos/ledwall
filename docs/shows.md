@@ -1,0 +1,230 @@
+# Shows, scenes and live content
+
+## Shows: one verb, with evidence
+
+Slots, effects, knobs and bakes — everything in [On-board effects](fx.md) and
+[Server mode](server-mode.md) — collapse into two calls
+for anyone driving the panels from outside (hermes, `ledp`, a shortcut on a
+phone): **`GET /p/<panel>/shows`** lists what that panel can show right
+now, **`POST /p/<panel>/show`** puts one of them up and waits for the board
+to prove it.
+
+```sh
+curl -s $S/p/s3/shows | jq '.shows[] | {kind, name, current}'
+curl -s -X POST $S/p/s3/show -d '{"kind":"fx","name":"aurora","knobs":{"PEAK":120,"SPEED":0.6}}'
+# 200 {"landed": true, "queued": ["set aurora PEAK 120","set aurora SPEED 0.6","fx aurora"],
+#      "evidence": {"waited_s": 1.8, "current": {"kind":"fx","name":"aurora",…}, …}}
+curl -s -X POST $S/p/m4/show -d '{"kind":"pattern","name":"text","knobs":{"text":"hi","bg":"sweep"}}'
+# 200 {"landed": true, "etag": "…", "evidence": {"fetched": {"etag": "…", "at": "…"}, …}}
+```
+
+The list is the board's own report (`X-Slots`) joined with what the server
+knows — `fx/`'s `KNOBS` schema and the current overrides for each effect,
+the baked loop's etag, every bake pattern with its parameters as knobs —
+so a panel that has never reported (the M4) lists just `server` and the
+patterns, which is exactly what it can be asked for.
+
+"Landed" is never a timer. For the slot kinds it is the board acting on the
+`CTL` line, dropping its stream and reconnecting with `*` on the requested
+slot; for a `pattern` it is the device's `200` on the new etag. Without
+that within `wait` seconds the answer is a `202` with a `note` — the
+command was sent, the proof hasn't arrived, poll `/status` (`current`,
+`fetched`). A `409` means no board holds the stream (off, on USB). Presets
+(`PUT /presets/<name>` with the same body) make "the calm one" a single
+`{"preset": "calm evening"}`; the knob sheet saves them, each card lists
+them. Step 6 adds the catalog's GIFs as a `catalog` kind, step 7 live
+streaming as `stream` — the verb stays the same.
+
+## Scenes: a slideshow of shows
+
+A **scene** is a named, ordered list of steps, each a `/show` spec plus the
+seconds to hold it, run by one thread per panel that drives the *same*
+`run_show()` the API does — so a slideshow inherits landing evidence, knob
+coercion and every refusal the show path already knows, and there is no second
+way into a panel.
+
+```sh
+curl -X PUT $S/scenes/evening -d '{"steps":[
+  {"kind":"fx","name":"aurora","knobs":{"PEAK":120},"seconds":600},
+  {"kind":"live","name":"caustics","seconds":900},
+  {"kind":"stream","name":"fx:ripples","seconds":600}],"loop":true,"shuffle":false}'
+curl -X POST $S/p/s3/scene -d '{"scene":"evening"}'
+curl -X POST $S/p/s3/scene -d '{"next":true}'     # also pause/resume/previous/stop
+```
+
+`GET /p/<panel>/status` grows a `scene` key — `{name, step, of, playing, loop,
+shuffle, current: {kind,name,seconds}, next_at, last_error}`, `null` when
+nothing is running. `step` is **1-based and names what is on the panel**, never
+what is coming, because it is printed next to a picture someone can see.
+
+Four behaviours, each a decision rather than a default:
+
+- **Bakes are rationed, because flash wear is real and this is exactly where it
+  bites.** Switching an `fx`/`gif`/`black` slot costs one byte of NVM, and only
+  when the index changes; `live`/`stream` steps write nothing at all. A
+  `pattern` or `catalog` step makes the board download the bake and write
+  100–700 KB to its own flash **every time it comes round**. So a baked step is
+  held for `bake_min_seconds` (300) against 5 for everything else, and a scene
+  may hold at most **one** — revisiting the same baked GIF is free (the board
+  still has it as `/server.gif`), but a second one means both are re-downloaded
+  and rewritten on every lap, forever. Over the limits, `PUT /scenes/<name>` is
+  a `400` that explains the arithmetic; `GET /scenes` advertises them under
+  `limits` so the UI can refuse before the round trip.
+- **A manual show or knob cancels the scene.** A slideshow that takes the panel
+  back forty seconds after you chose something is the behaviour everyone hates
+  in televisions. Cancelling leaves whatever is on the panel exactly where it
+  is: stopping a scene is not a command to the board.
+- **A step that will not land does not stop the show.** The error goes to
+  `scene.last_error` (with `last_error_at`, and it is **not** cleared by the
+  next step that works — a failure that erases itself on the following success
+  is a failure nobody can see), the step gets `SCENE_ERROR_HOLD_S` (5 s)
+  instead of its dwell, and the next one runs. A slideshow that halts on one
+  dead script is worse than one that limps. The 5 s is not arbitrary: at 1 s
+  the first real scene machine-gunned through every step while the board was
+  merely reconnecting after a rollout.
+- **It survives a restart.** The scene and position persist to
+  `$DATA_DIR/<panel>/scene.json`, so a pod rollout resumes the wall instead of
+  dropping it to whatever is on flash (measured: step 2 before a restart, back
+  up and running after it).
+
+Deliberately absent: **transitions**. A crossfade is only possible between
+things the *server* renders; there is no way to fade from a flash GIF to a live
+script, because the board owns one and the server owns the other. Faking it
+through a black step is worse than a clean cut. Also absent: **schedules**
+("start `evening` at sunset") — that belongs on top of scenes, not inside them,
+and is one cron away once this exists.
+
+## Live content: streams, effects on the server, live scripts
+
+Everything else either lives on the board (effects, flash GIFs) or is a
+**baked GIF** the board downloads and writes to flash — which is why the
+[flash-wear rule](server-mode.md#flash-wear--the-pattern-to-avoid) says never rebake changing content. Live content is the third
+way and the answer to "I want a clock / a ticker / something that follows
+the real world": the **server renders frames and streams them** to the
+S3's TCP frame port (`:5001`, the same port Chromatik uses from the Mac).
+Nothing is written to flash, ever; the board shows what arrives and hands
+the panel back 3 s after the last frame.
+
+```
+/show {kind: stream|live, name, knobs}
+        │
+        ▼
+  Streamer (one thread per panel, visualsgen/server.py)
+        │   paces at knobs.fps, dims by knobs.cap, packs RGB565 + header, TcpSink → board :5001
+        │
+        ├─ PatternSource   ledwall.gen renderers    stream  plasma|sweep|fire|particles|text
+        ├─ FxSource        fx/*.py under fxsim      stream  fx:aurora|fx:ripples|fx:gray_scott   (every KNOB live)
+        └─ ScriptSource    live/*.py in a worker    live    clock|ticker|<anything hermes writes>
+                            ↑ ledwall/live.py, pipes: {"set": …} / {"frame": t} in, raw RGB out
+```
+
+Three sources, one surface (`ledwall/live.py`): a knob schema, `set()`
+applied while running, `frame(t)`, `close()`. The Streamer owns pacing and
+brightness; **posting the same show again applies knobs in place**, and
+`POST /knob {"live": "ticker", "knob": "MESSAGE", "value": "DINNER"}` changes
+one knob without a restart — so a message, a speed, a colour move under
+the hand (UI sliders, hermes, curl) with no black gap.
+
+| source | what it is for | where the code lives | adding one |
+|---|---|---|---|
+| `stream` *pattern* | the five generators, live instead of baked; `text`/`bg` are knobs | `ledwall/gen/patterns.py` | a new generator = `PATTERNS` + `make_test_renderer` |
+| `stream fx:<name>` | an on-board effect rendered on the server: no allocation budget, full rate, a place to try an effect before it goes to the board | `fx/*.py` via `ledwall/fxsim.py` | drop a file in `fx/` (contract: `fx/README.md`); it appears in both places |
+| `live <id>` | **anything else** — clocks, countdowns, tickers, "what's playing", data pushed in through `str` knobs | `live/*.py` (seed) and `$DATA_DIR/live/` (user) via `ledwall/live.py` | `PUT /live/<id>.py` (hermes does this) or a file in `live/` (contract: `live/README.md`) |
+
+Why a worker process for scripts: a live script is arbitrary Python
+someone just wrote, possibly an agent. It gets its own interpreter, 8 s to
+start and 2 s per frame; past that it is killed and the stream ends with
+the traceback in `status.stream.traceback`. `PUT` runs the script once
+(import, `start`, frame 0) and answers `422` with the traceback instead of
+listing something that cannot render — that is the author's fix loop.
+
+What the UI shows: the **Live** tab — patterns, effects on the server,
+scripts — each with **tune** (text fields for `str` knobs, selects for
+`enum`, sliders for numbers), "show on the S3" when it isn't running,
+live updates when it is, and "Add a live script (.py)" with the traceback
+shown on a 422. The panel caption reads "ticker — live script · 8 fps".
+
+**Each visual carries its own explanation** (0.8.3). A module docstring is
+read as two things: its **first line** is the caption under the picture, and
+**everything after it** is the author's notes — markdown, returned as `notes`
+by `GET /fx`, `GET /live` and `/p/<panel>/shows`, and shown in the tune sheet
+behind a *how it works* disclosure (a disclosure, not a second dialog: a
+dialog over a bottom sheet stacks two scrims on a phone and buries the knobs
+you opened it for). Headings, bullets, fenced code and inline
+`code`/`**bold**`/`*italic*` render; everything is built as DOM text nodes, so
+a docstring can never inject markup. The point is posterity: whoever writes a
+visual — a person or hermes, which is told to do this by the skill and by
+`/docs/live` — explains the maths, what each knob does to the picture, and
+what was tried, *inside the file*, where it cannot drift from the code or get
+lost. The existing effects already read this way (`aurora.py`'s notes end with
+why v1 came out black).
+
+**Pushing an effect onto the board** (0.8.4). A live script dies with its
+stream; an effect lives on the board's flash and keeps playing with this
+server deleted. `PUT /fx/<name>.py` closes the gap that left on-board effects
+undeliverable from outside the repo: it validates the module under the
+simulator — the fx contract plus the rules `tests/test_fx.py` pins (import,
+`SIZE` dividing 64, `palette`/`start`, `KNOBS` shape, frame shape and dtype,
+mean luminance 1..85, peak ≥ 64, ≥ 90 % of frames moving, a true-black palette
+entry, every knob rendering at both ends of its slider) — and then writes it to
+the board over CircuitPython's **web workflow**, reads it back byte for byte,
+and only then records it on the PVC. The board needs nothing: `build_slots()`
+re-scans `/fx` on every carousel lap, so the effect becomes a slot within
+seconds. `422` names the broken rule; `502` means the board refused (USB has
+the disk, most likely) and nothing was recorded.
+
+What the gate *cannot* check is the allocation budget, because numpy allocates
+a temporary for every operation and so the simulator cannot see what ulab would
+do. The board is the only honest test, and it contains its own failure:
+`run_fx` drops an effect that raises and unloads the module, like an
+undecodable gif. The board's password is per panel
+(`WEB_PASSWORD_<ID>`, the `led-board-web` Secret, created out of band and
+**never in git**); without it this one endpoint answers `503` and everything
+else is unaffected — an effect push is the only thing in this system that
+writes to hardware, so it fails closed.
+
+**Where what hermes writes ends up** (0.8.6). An effect or a script authored
+through the API lives on the PVC and, for effects, on the board's flash —
+neither of which is a record: an image rebuild reverts to the seed sets, a
+reflash wipes the board, and no diff exists of what the agent changed between
+attempts. So the server **mirrors the authored files into this repo**: `fx/*.py`,
+`live/*.py` and `catalog/incoming/*` (sources always; a GIF only for a piece
+with no generator script, because git keeps every version of a blob forever),
+pushed to the `fx-inbox` branch with **one pull request left open** against
+`main`. That PR is the review surface: merge to adopt something as a seed,
+close it to reject an experiment — the artefact keeps running on the panel
+either way, since rejecting only declines to adopt it. `POST /mirror
+{"reset": true}` then points the branch back at `main`. A visual deleted at the
+source is **deleted on the branch too** (0.8.8): a pull request claiming a visual
+exists after the server dropped it is a lie about the thing under review. Only
+paths under the mirrored prefixes are ever pruned — the rest of the repository
+on that branch is not the mirror's to touch.
+
+Three deliberate properties. It is **debounced** (`MIRROR_DEBOUNCE_S`, 300 s):
+an author's 422-fix-422 loop collapses into one commit of the version that
+survived, and a flash write never waits on GitHub. It writes **one commit per
+batch** through the git data API (blobs, tree with `base_tree`, commit, ref) —
+no `git` binary in the image, no working copy on the PVC, and it re-reads the
+head immediately before the ref update so it can never clobber a commit pushed
+from the laptop. And the client enforces a **path allowlist** (`fx/`, `live/`,
+`catalog/incoming/`) before the first socket call, so no bug or confused agent
+can write `visualsgen/`, `boards/` or `.github/` into the repo this code came
+from. Token: a fine-grained PAT on this repo only (Contents + Pull requests),
+`GIT_MIRROR_TOKEN` from a sops-managed Secret; absent, mirroring is off and
+everything else is unaffected.
+
+Limits to know: S3 only (the M4 has no frame port); the pod needs its
+Multus leg onto the boards' WiFi (homelab `values/microk8s.yaml`,
+`STREAM_HOST_S3`); the board takes ~8 fps on today's WiFi path (§0b in
+`TODO.md`), so design for ambient motion, not video; the pod has no
+internet — data reaches a script only through knobs, which is deliberate
+(hermes is the thing with the internet, and it pushes).
+
+```sh
+uv run python -m ledwall.live live/clock.py --gif /tmp/c.gif      # run a script the way the server does
+curl -T my.py -H 'Content-Type: text/x-python' $S/live/my.py       # 200 {knobs,…} or 422 {traceback}
+curl -X POST $S/p/s3/show -d '{"kind":"live","name":"my","knobs":{"fps":10}}'
+curl -X POST $S/p/s3/knob -d '{"live":"my","knob":"MESSAGE","value":"hi"}'
+curl -X POST $S/p/s3/show -d '{"kind":"stream","name":"fx:aurora","knobs":{"PEAK":255,"SPEED":2}}'
+curl -X POST $S/p/s3/show -d '{"kind":"stream","name":"stop"}'
+```

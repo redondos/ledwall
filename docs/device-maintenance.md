@@ -1,0 +1,164 @@
+# Device maintenance
+
+- **Update `code.py`**: the repo copy is **not** what goes on a board. The M4
+  compiles `code.py` into the same 192 KB heap its gif decoder needs ~24 KB of,
+  and comments and docstrings are heap: measured 2026-10-25, the 66493-byte
+  build raised `MemoryError: memory allocation failed, allocating 24024 bytes`
+  in `gifio.OnDiskGif` on every slot, hard boot and soft reload alike, and
+  dropped to the REPL — dark, off the network, USB-only recovery. The same
+  source stripped (34400 bytes) plays at 16.7 fps. So strip on the way in:
+  ```sh
+  python3 -m ledwall.firmware boards/matrixportal-m4/code.py > /Volumes/CIRCUITPY/code.py && sync
+  ```
+  `ledwall/firmware.py:strip_source` removes comments and docstrings and
+  nothing else, and compiles the result before returning it. CircuitPython
+  auto-reloads; no reset needed. The S3 can also take `deploy.sh push` over
+  WiFi (native networking, web-workflow HTTP server). The M4 has no server
+  side at all — its ESP32 is a SPI co-processor — so **it updates itself
+  instead**: `fw_check()` asks `GET /firmware/64x32/code.py` with the ETag it
+  installed last, 30 s after its first successful connect and hourly after
+  that, verifies length and Adler-32 over the bytes it wrote, keeps the old
+  file as `/code.py.bak` and hard-resets into the new one. A build that cannot
+  reach a healthy state three boots running is rolled back by `boot.py`.
+  **Rebuilding the image is therefore how the M4 gets new firmware**; the
+  cable is the recovery path, not the delivery path.
+- **Heap layout, not just heap size** (2026-10-26): stripping is not enough on
+  its own. Every 0.16.x M4 build (0.16.0–0.16.6, 35.5–36.3 KB stripped) failed
+  the first `gifio.OnDiskGif` after boot on this board: `MemoryError …
+  allocating 24024 bytes` with 90–101 KB free, so the panel parked on black.
+  Neither moving the first open ahead of the network nor reserving a block at
+  the top of the file fixed it reliably. **0.16.7 serves 0.15.0's `code.py`
+  again** (35,289 B stripped), the last build seen playing on the wall. A
+  firmware change to the M4 is now gated on measuring it on the board first
+  (TODO item 17). The server reads `X-Gif-Error` (`status.gif_error`) if a
+  board sends it, and 0.15.0's firmware does not. **Never add a module-level
+  allocation to the M4's `code.py` without a `try`: a `MemoryError` at import
+  leaves the board at the REPL, and only power cycles reach `boot.py`'s
+  rollback from there.** See
+  `docs/operations/incident-2026-10-26-m4-black-heap-fragmentation.md`.
+- **Serve firmware for a self-update**: `GET /firmware/<panel>/code.py` returns
+  the `boards/` copy baked into the image, stripped as above, with an `ETag`,
+  `X-Firmware-Adler32` and `X-Firmware-Bytes` over **the bytes it sends** (the
+  board verifies its flash against them), and answers `If-None-Match` with a
+  304 — so the image is the firmware's delivery channel, and rebuilding it is
+  how a board gets new code. `GET /firmware` lists what the running image
+  carries.
+- **Restart a board without walking over**: `POST /p/<panel>/reboot` relays a
+  line down the held `/stream`. The default (`{"hard": false}`) is `reload` —
+  `supervisor.reload()`, `code.py` again in place, `boot.py` untouched, back in
+  ~2 s. `{"hard": true}` is `reboot` — `microcontroller.reset()`, the full
+  power-on path, so **this is the one that re-runs `boot.py`** (and exercises
+  the rollback counter) — ~6 s. Either way the server waits for the board's own
+  reconnect before answering `200`; a `202` means it has not come back yet.
+  `GET /p/<panel>/status` carries `firmware: {running, available, current}` —
+  `running` is the ETag the board reports in `X-Firmware` on every connect, so
+  a board still on the previous build is visible rather than assumed.
+  `POST /p/<panel>/firmware {"check": true}` brings its hourly check forward,
+  and answers without relaying anything when it already runs this build.
+- **Update `boot.py`**: requires a hard reset to take effect. `sync`, then
+  **eject the volume** (`diskutil unmount /Volumes/CIRCUITPY`), then press
+  RESET (or run `microcontroller.reset()` from the REPL).
+- **M4 serial console** (logs, `rx N fps` while streaming, `gif: N fps` while
+  looping from flash): first CDC port at 115200,
+  e.g. `screen /dev/cu.usbmodem101 115200`. The data channel enumerates as the
+  second port (`…103`). The S3 intentionally exposes only its data CDC port;
+  see its USB endpoint constraint above.
+- **Change the playlist**: on the S3, `scripts/sync-gifs.sh` (replaces `/gifs/`,
+  keeps the remembered carousel position); on the M4, the server owns `/gifs`
+  — the Slots tab, `POST /p/m4/gifs`, `DELETE /p/m4/gifs/<name>`, and the
+  script refuses that board. The serial console prints
+  `gif: carousel = …` / `gif: playing /gifs/NAME.gif` on every switch.
+- **Force a carousel position without pressing buttons** (handy for testing):
+  on the console port, Ctrl-C into the REPL, then
+  ```python
+  import microcontroller; microcontroller.nvm[2] = 3   # 0=black, 1=server, 2+=gifs
+  ```
+  and Ctrl-D to soft-reload. The console then prints which slot it opened.
+  (Index 1 means the first gif when no `/server.gif` is cached.)
+- **Turn a panel dark.** `POST /p/<panel>/show {"kind": "black"}` on either
+  board now: one CTL line down the held stream, one `nvm` byte, and only when
+  the slot actually changes. Nothing is written to flash, so this is the
+  cheapest thing either panel can be asked to do, and it is how a scene should
+  end a night. The M4 gained it with the firmware that reports `X-Slots`
+  (2026-10-25); before that its line handler knew only `PING`/`NEW`/`BYE` and
+  the server refused the kind outright (400, "no control channel") rather than
+  queueing a line into the void. The **DOWN button** still walks the carousel
+  to slot 0, and `nvm[2] = 0` from the REPL does it over USB.
+- **Point a board at the cluster**: add `MATRIX_LED_SERVER =
+  "http://192.0.2.159:8080"` to `/Volumes/CIRCUITPY/settings.toml` — the
+  bare origin, identical on both boards, because each firmware appends its own
+  `/p/64x32/` or `/p/64x64/` prefix derived from its `WIDTH`/`HEIGHT` (the file
+  that already holds the WiFi credentials; it is gitignored on purpose — the
+  repo carries no copy). Unset means "local playlist only", printed once at
+  startup.
+- **Force a refetch of the server loop**: on the console port, Ctrl-C into the
+  REPL, then
+  ```python
+  import storage, os
+  storage.remount("/", readonly=False)   # only works on wall power
+  os.remove("/server.etag")              # and /server.gif to start from nothing
+  ```
+  and Ctrl-D. The next poll (≤10 s) downloads unconditionally.
+- **Watch server mode**: every `srv:` line on the console — `srv: new gif, N
+  bytes, etag …` on a fresh bake, `srv: http 503` / `srv: fetch failed …` on a
+  bad fetch, `srv: … server off` when it has given up for the session.
+- **`scripts/sync-gifs.sh` on a different mount point**: set `CIRCUITPY=/Volumes/OTHER`.
+- **Flash went read-only** (after an unplug, `cp` fails with `Read-only file
+  system`): see Troubleshooting — replugging does not clear it, a reset does.
+- **Restore the original weather display** (full pre-project snapshot,
+  checksum-verified):
+  ```sh
+  rsync -rt --exclude='.fseventsd' --exclude='.Trashes' \
+      ../backups/CIRCUITPY-20260815/ /Volumes/CIRCUITPY/
+  ```
+
+## Firmware versions — three layers, one deliberate hold (2026-08-25)
+
+| Layer | Running | Latest | How it updates |
+|---|---|---|---|
+| UF2 bootloader | v4.0.0 | v4.0.0 | MATRIXBOOT → drag `firmware/update-bootloader-…uf2` |
+| CircuitPython | 10.2.1 | 10.2.1 | MATRIXBOOT → drag the CP `.uf2` (CIRCUITPY filesystem survives) |
+| NINA (ESP32 WiFi) | **1.2.2** | 3.3.0 | esptool through a passthrough — held, below |
+
+The first two were brought current 2026-08-25 (from `v1.23.1-adafruit.1` and
+9.2.8; MATRIXBOOT is reachable hands-free via
+`microcontroller.on_next_reset(microcontroller.RunMode.UF2)` + `reset()`).
+Rollback set: the 9.2.8 UF2 in `../firmware/`, the 9.x bundle in
+`../bundles/`, and `../backups/CIRCUITPY-20260825-pre10x/` — the
+byte-verified pre-upgrade tree, old bootloader string included. 10.2.1
+freezes the whole client stack, so `/lib` is empty — pinning notes in
+[Server mode](server-mode.md#server-mode-k8s).
+
+**NINA stays on 1.2.2 — a decision, not neglect.** It is the ancient factory
+image (both this board and the 2025 one shipped with it), and everything
+[3.3.0](https://github.com/adafruit/nina-fw/releases) offers misses this
+project's traffic profile:
+
+- TLS/cert modernisation → we speak plain HTTP to a pinned LAN IP;
+- the "no socket available" exhaustion fix (3.3.0's headline, nina-fw#77) →
+  the client holds one socket for life (`socknum 0` on every probe) and
+  already ladders reconnects;
+- hostname/mDNS work → sidestepped by the packed-IP resolve path;
+- possible sustained-UDP robustness → unused; the ArtNet path was abandoned
+  for USB serial because 1.2.2 wedges ([Why this exists](../README.md#why-this-exists)).
+
+Against zero payoff, the risk is real: a ~6-year jump (1.2.2 → 1.7.7 →
+2.0.0+adafruit upstream sync → 3.x) under a stack frozen and characterised
+the same week — every number in `boards/matrixportal-m4/probe_socket.py`'s header and the
+hardware truths below were measured against 1.2.2, on both CP 9.2.8 and
+10.2.1. It is also the most invasive flash of the three layers.
+
+**Upgrade NINA when any of these becomes true** — then it is the right move:
+
+1. the board needs HTTPS or any public-internet fetch (the 1.2.2 cert bundle
+   is hopeless);
+2. WiFi ArtNet gets revived (`../artnet-for-circuitpython/`) — 2.x/3.x is
+   the only candidate fix for the UDP wedge;
+3. `srv:` logs ever show socket exhaustion.
+
+Procedure for that day: flash the SerialESPPassthrough UF2 (Adafruit's
+[Upgrading ESP32 Firmware](https://learn.adafruit.com/upgrading-esp32-firmware)
+guide covers the MatrixPortal M4), `esptool write_flash` the release `.bin`,
+re-flash CircuitPython, then run `boards/matrixportal-m4/probe_socket.py` as `code.py` and
+diff its printed answers against its header — it exists precisely to
+re-answer what a NINA change reopens.

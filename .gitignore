@@ -17,7 +17,7 @@ __pycache__/
 settings.toml
 
 # Pre-change copies of a board's CIRCUITPY volume, made before overwriting
-# code.py (see README "Device maintenance"). Local safety net, not history:
+# code.py (see docs/device-maintenance.md). Local safety net, not history:
 # they contain the filled settings.toml with live credentials in it.
 /backups/
 
