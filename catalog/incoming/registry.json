@@ -18,6 +18,22 @@
       "colors": null
     },
     {
+      "id": "jellyfish-drift",
+      "name": "Jellyfish drift",
+      "description": "Two bioluminescent jellyfish rise slowly through black water, one cyan and one fainter violet half a lap behind. Each bell contracts every two seconds and surges upward on the stroke, then coasts; a bead of light runs down the trailing tentacles after each pulse while faint marine snow sinks past. Twelve-second seamless loop, dark by construction.",
+      "tags": [
+        "ambient",
+        "ocean",
+        "cool",
+        "slow"
+      ],
+      "created": "2026-10-27",
+      "seconds": 12.0,
+      "fps": 20.0,
+      "frames": 240,
+      "colors": null
+    },
+    {
       "id": "sunrise",
       "name": "Sunrise",
       "description": "A slow dawn over a black horizon. A faint deep-red smear on the skyline swells upward into amber and pale gold, the horizon line brightens and the cap of the sun breaks it, two thin cloud bands drift across the glow, then it all sinks back to near black and begins again. Six seconds, seamless, dark by construction.",
