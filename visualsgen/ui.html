@@ -126,6 +126,7 @@
      row would hang the wide panel's caption half a screen below its
      picture. */
   #panels { display: grid; gap: 20px; align-items: start; }
+  #panels > * { min-width: 0; }
   @media (min-width: 900px) { #panels { grid-template-columns: auto auto; justify-content: start; gap: 32px; } }
 
   .panel {
@@ -140,10 +141,10 @@
   .panel:focus-visible { outline-offset: -1px; }
 
   .view {
-    width: 100%;
-    /* 320 px = exactly 5 source pixels per LED on a 64-wide panel; bigger
-       reads as a wall of blur and pushes the library off a laptop screen. */
-    max-width: 320px;
+    width: var(--panel-width, 320px);
+    max-width: 100%;
+    /* Keep one height scale across panel geometries: the 2:1 M4 is twice
+       the S3's width, not the same width with half the height. */
     aspect-ratio: var(--ar);
     background: #000;
     display: block;
@@ -924,6 +925,7 @@
       card.setAttribute("aria-pressed", String(p.id === state.target));
       const view = el("div", "view");
       view.style.setProperty("--ar", p.width + " / " + p.height);
+      view.style.setProperty("--panel-width", (320 * p.width / p.height) + "px");
       const img = el("img");
       img.alt = "live view of " + p.label;
       img.decoding = "async";
