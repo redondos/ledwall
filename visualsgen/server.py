@@ -247,6 +247,8 @@ PREVIEW_CACHE = 64
 
 DEFAULT_FPS = 25          # GIF delays are centisecond-quantized; 25 is exact
 DEFAULT_COLORS = 32       # what the flash playlists are baked with
+PATTERN_DEFAULTS = {"text": "", "bg": "plasma", "seconds": None,
+                    "fps": DEFAULT_FPS, "colors": DEFAULT_COLORS}
 MAX_SECONDS = 30.0
 MAX_TEXT_CHARS = 200
 
@@ -1569,6 +1571,8 @@ class Store:
         self._device_lock = threading.Lock()
         self.change = threading.Condition()  # this panel's /stream waiters
         self.snapshot: Snapshot | None = None
+        # One reusable pattern render, only while its snapshot is current.
+        self._last_bake: tuple[dict, Snapshot] | None = None
         self.device: dict | None = None  # {"flash_free": int, "last_seen": iso}
         self._device_persisted = 0.0
         # Carousel state and the remote-control relay, both under `change`:
@@ -1777,6 +1781,7 @@ class Store:
         )
         with self.change:
             self.snapshot = snap  # single attribute rebind: readers see old or new
+            self._last_bake = None
             self.change.notify_all()  # every held /stream re-checks its etag
         return snap
 
@@ -2052,9 +2057,21 @@ class Store:
         served = len(self.snapshot.data) if self.snapshot else 0
         return max(0, cap - served), f"{bound} minus the served loop"
 
-    def bake(self, params: dict) -> Snapshot:
-        """Render one loop at this panel's geometry and publish it."""
+    def bake(self, params: dict, reuse: bool = False) -> Snapshot:
+        """Render and publish a loop, or reuse the current identical show."""
         with self._bake_lock:
+            cached = self._last_bake
+            snap = (cached[1] if reuse and cached is not None
+                    and cached[0] == params and cached[1] is self.snapshot else None)
+            if snap is not None:
+                cap, bound = self.cap()
+                if len(snap.data) > cap:
+                    raise ApiError(
+                        413, f"baked {len(snap.data)} bytes for {self.panel.id}, over {cap} "
+                        f"— the limit is {bound}; retry with fewer colors, a "
+                        f"lower fps, or fewer seconds",
+                    )
+                return snap
             t0 = time.monotonic()
             try:
                 gen.export_gif(
@@ -2082,6 +2099,7 @@ class Store:
             # Named, so the served loop says which pattern it is (status,
             # the sidecar, and ShowTracker's "last shown").
             snap = self.publish(data, f"pattern:{params['test']}", seconds)
+            self._last_bake = (dict(params), snap)
             log(f"[bake:{self.panel.id}] {params['test']} -> {len(data)} bytes, "
                 f"{frames} frames, {seconds:g}s, etag {snap.etag} in "
                 f"{time.monotonic() - t0:.1f}s")
@@ -2197,10 +2215,10 @@ class Presets:
 
 # Steps that cost a flash write on the board, and what that costs: the board
 # downloads the bake and writes 100-700 KB to its own flash, which is the wear
-# the flash-wear rule in docs/server-mode.md exists to prevent. A scene that cycles two of them
-# rewrites flash every lap, forever, so the two limits below are refusals
-# rather than warnings. Revisiting the *same* baked gif is free — the board
-# already holds it as /server.gif — which is why one is allowed and two are not.
+# the flash-wear rule in docs/server-mode.md exists to prevent. A scene that cycles
+# two distinct bakes rewrites flash every lap, forever, so the two limits below are
+# refusals rather than warnings. Revisiting the *same* baked gif — including the
+# same pattern with the same knobs — is free: the board already holds /server.gif.
 BAKE_KINDS = ("pattern", "catalog")
 BAKE_MIN_SECONDS = 300.0
 STEP_MIN_SECONDS = 5.0
@@ -2819,7 +2837,7 @@ def validate_scene(body, fx_catalog: dict, catalog: Catalog,
     spec for that panel, so an effect the M4 cannot run is refused here rather
     than skipped at 3am. `ctl_ok` is False for a board that holds a stream but
     reports no slots, which can take neither a control line nor a frame — on
-    that panel a scene can only be baked steps, and one of those per scene."""
+    that panel a scene can only be baked steps, and one distinct asset per scene."""
     if not isinstance(body, dict) or not isinstance(body.get("steps"), list):
         raise ApiError(400, 'body wants {"steps": [{"kind","name","seconds"}, …], '
                             '"loop": true, "shuffle": false}')
@@ -2829,7 +2847,7 @@ def validate_scene(body, fx_catalog: dict, catalog: Catalog,
     if len(steps) > SCENE_MAX_STEPS:
         raise ApiError(400, f"a scene holds at most {SCENE_MAX_STEPS} steps")
     out = []
-    bakes = 0
+    bakes = set()
     for i, raw in enumerate(steps):
         if not isinstance(raw, dict):
             raise ApiError(400, f"step {i + 1} is not an object")
@@ -2853,11 +2871,13 @@ def validate_scene(body, fx_catalog: dict, catalog: Catalog,
             raise ApiError(400, f"step {i + 1} ({spec['kind']} {spec['name']!r}): "
                                 f"seconds must be {floor:g}..{STEP_MAX_SECONDS:g}{extra}")
         if spec["kind"] in BAKE_KINDS:
-            bakes += 1
-            if bakes > SCENE_MAX_BAKES:
+            bake = (spec["kind"], spec["name"],
+                    json.dumps(spec["knobs"], sort_keys=True, separators=(",", ":")))
+            bakes.add(bake)
+            if len(bakes) > SCENE_MAX_BAKES:
                 raise ApiError(400, "at most one baked step (pattern or catalog) per "
-                                    "scene: a second one means both are re-downloaded "
-                                    "and rewritten to flash on every lap")
+                                    "scene: a second distinct one means both are "
+                                    "re-downloaded and rewritten to flash on every lap")
         out.append({**spec, "seconds": float(seconds)})
     return {"steps": out, "loop": bool(body.get("loop", True)),
             "shuffle": bool(body.get("shuffle", False))}
@@ -3115,9 +3135,9 @@ def pattern_knob_schema(name: str) -> dict:
         knobs["text"] = {"type": "str", "required": True, "max": MAX_TEXT_CHARS,
                          "help": "the message; both panels are 64 px wide, long "
                                  "strings scroll"}
-        knobs["bg"] = {"type": "enum", "default": "plasma", "options": list(BACKGROUNDS),
+        knobs["bg"] = {"type": "enum", "default": PATTERN_DEFAULTS["bg"], "options": list(BACKGROUNDS),
                        "help": "what runs behind the text"}
-    knobs["seconds"] = {"type": "float", "default": None, "min": 0.2, "max": MAX_SECONDS,
+    knobs["seconds"] = {"type": "float", "default": PATTERN_DEFAULTS["seconds"], "min": 0.2, "max": MAX_SECONDS,
                         "help": "loop length; omit for one exact period (6 s for "
                                 "aperiodic patterns)"}
     knobs["fps"] = {"type": "int", "default": DEFAULT_FPS, "min": 5, "max": 50,
@@ -3149,12 +3169,13 @@ def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
             raise ApiError(400, "targets is not allowed here; this route "
                                 "already names the panel")
         raise ApiError(400, f"unknown field(s): {', '.join(sorted(unknown))}")
+    raw = {**PATTERN_DEFAULTS, **raw}
 
     test = raw.get("test")
     if test not in PATTERNS:
         raise ApiError(400, f"test must be one of {', '.join(PATTERNS)}")
 
-    text = raw.get("text", "")
+    text = raw["text"]
     if not isinstance(text, str):
         raise ApiError(400, "text must be a string")
     text = text.strip()
@@ -3163,11 +3184,11 @@ def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
     if test == "text" and not text:
         raise ApiError(400, "test=text requires a non-empty text")
 
-    bg = raw.get("bg", "plasma")
+    bg = raw["bg"]
     if bg not in BACKGROUNDS:
         raise ApiError(400, f"bg must be one of {', '.join(BACKGROUNDS)}")
 
-    seconds = raw.get("seconds")
+    seconds = raw["seconds"]
     if seconds is not None:
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
             raise ApiError(400, "seconds must be a number")
@@ -3175,13 +3196,17 @@ def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
         if not 0.2 <= seconds <= MAX_SECONDS:
             raise ApiError(400, f"seconds must be between 0.2 and {MAX_SECONDS:g}")
 
-    fps = raw.get("fps", DEFAULT_FPS)
-    if isinstance(fps, bool) or not isinstance(fps, int):
+    fps = raw["fps"]
+    # Older saved shows stored integral fps as floats; normalize them back to
+    # integers here so every caller, including persisted scenes, round-trips.
+    if (isinstance(fps, bool) or not isinstance(fps, (int, float))
+            or isinstance(fps, float) and not fps.is_integer()):
         raise ApiError(400, "fps must be an integer")
     if not 5 <= fps <= 50:
         raise ApiError(400, "fps must be between 5 and 50 (10/20/25/50 are exact)")
+    fps = int(fps)
 
-    colors = raw.get("colors", DEFAULT_COLORS)
+    colors = raw["colors"]
     if isinstance(colors, bool) or not isinstance(colors, int):
         raise ApiError(400, "colors must be an integer")
     if not 2 <= colors <= 256:
@@ -3190,7 +3215,7 @@ def parse_pattern_request(body: bytes, scoped: bool) -> tuple[dict, object]:
     # seconds=None means "one exact loop" for periodic patterns and 6s for the
     # aperiodic ones (fire, marquee text), which export_gif wraps with a crossfade.
     params = {"test": test, "text": text, "bg": bg, "seconds": seconds,
-              "fps": float(fps), "colors": colors}
+              "fps": fps, "colors": colors}
     return params, raw.get("targets")
 
 
@@ -3473,7 +3498,8 @@ def shows_for(store: Store, fx_catalog: dict, catalog: Catalog,
                          seconds=it["seconds"], bytes=a["bytes"],
                          current=bool(on_server and live_id == it["id"])))
     for name in PATTERNS:
-        out.append(entry("pattern", name, knobs=pattern_knob_schema(name)))
+        out.append(entry("pattern", name, knobs=pattern_knob_schema(name),
+                         defaults=dict(PATTERN_DEFAULTS)))
     if store.panel.stream_host:
         run = store.streamer.status()
         if run and (not run.get("connected") or run.get("error")):
@@ -3666,7 +3692,7 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
         if kind == "pattern":
             params = dict(knobs)
             params["test"] = name
-            snap = store.bake(params)
+            snap = store.bake(params, reuse=True)
         else:
             path = catalog.asset(name, store.panel.id)
             if path is None:

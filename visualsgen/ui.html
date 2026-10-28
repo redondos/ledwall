@@ -220,7 +220,7 @@
     display: flex; flex-direction: column; gap: 6px;
     min-width: 0;
   }
-  .tile[data-current="1"] { border-color: var(--sel); }
+  .tile[data-current="1"], .tile[data-in-scene="1"] { border-color: var(--sel); }
   .tile[data-busy="1"] { opacity: .35; }
   .tile:focus-visible { outline-offset: -1px; }
   .tile .thumb {
@@ -1316,6 +1316,7 @@
     const b = el("button", "tile");
     b.type = "button";
     b.dataset.current = opts.current ? "1" : "0";
+    b.dataset.inScene = opts.inScene ? "1" : "0";
     if (state.busy[state.target]) b.dataset.busy = "1";
     const thumb = el("div", "thumb");
     thumb.style.setProperty("--ar", opts.ar || "1");
@@ -1341,9 +1342,14 @@
     b.appendChild(thumb);
     b.appendChild(el("div", "name", opts.title));
     const meta = el("div", "meta");
-    if (opts.current) {
-      meta.appendChild(el("b", null, "showing"));
-      if (opts.meta) meta.append(" \u00b7 " + opts.meta);
+    const marks = [];
+    if (opts.current) marks.push("showing");
+    if (opts.inScene) {
+      marks.push("in scene" + (opts.inScene > 1 ? " ×" + opts.inScene : ""));
+    }
+    if (marks.length) {
+      meta.appendChild(el("b", null, marks.join(" · ")));
+      if (opts.meta) meta.append(" · " + opts.meta);
     } else {
       meta.textContent = opts.meta || "";
     }
@@ -2970,8 +2976,25 @@
     return (state.sceneLimits.bake_kinds || []).indexOf(spec && spec.kind) !== -1;
   }
 
-  function bakeCount(steps) {
-    return (steps || []).filter(isBake).length;
+  /* Saved patterns carry every parsed default, while a new ordinary pick
+     carries none. The advertised defaults also include parser-only fields
+     that are not visible knobs. Never use the board's current tuning. */
+  function showIdentity(spec, id) {
+    const show = showsOf(id).find((s) => s.kind === spec.kind && s.name === spec.name);
+    const defaults = Object.assign({}, knobValues(show && show.knobs),
+      knobValues(show && show.defaults));
+    if (spec.kind === "live" && show && show.fps) defaults.fps = show.fps;
+    const knobs = Object.assign(defaults, knobValues(spec.knobs));
+    const values = Object.keys(knobs).sort().map((k) => [k, knobs[k]]);
+    return JSON.stringify([spec.kind, spec.name, values]);
+  }
+
+  function bakeCount(steps, id) {
+    const distinct = new Set();
+    (steps || []).filter(isBake).forEach((st) => {
+      distinct.add(showIdentity(st, id));
+    });
+    return distinct.size;
   }
 
   /* How many baked shows a scene may hold, as the server advertises it. A
@@ -3348,6 +3371,12 @@
     };
     move("up", i - 1);
     move("down", i + 1);
+    if (st.kind === "fx") {
+      const tune = el("button", "link", "tune");
+      tune.type = "button";
+      tune.addEventListener("click", () => openSheet(id, st, { draft: d, index: i }));
+      row.appendChild(tune);
+    }
     const kill = el("button", "link", "remove");
     kill.type = "button";
     kill.addEventListener("click", () => { d.steps.splice(i, 1); renderLibrary(); });
@@ -3362,10 +3391,23 @@
   function renderPicker(pane, id) {
     const shows = showsOf(id);
     const ar = panelAr(id);
-    /* `text` wants words and a scene step has nowhere to type them; `stop`
-       is a command rather than a show, and the server's own loop is not one
-       of the kinds a scene takes. */
+    const presets = (state.shows[id] && state.shows[id].presets) || {};
+    const presetEntries = Object.keys(presets).filter((name) => {
+      const spec = presets[name] || {};
+      if (spec.panel && spec.panel !== id) return false;
+      if (spec.kind === "server" || (spec.kind === "stream" && spec.name === "stop")) {
+        return false;
+      }
+      if ((spec.kind === "pattern" || spec.kind === "stream") && spec.name === "text"
+          && !(spec.knobs && spec.knobs.text)) return false;
+      return shows.some((s) => s.kind === spec.kind && s.name === spec.name);
+    }).map((name) => Object.assign({}, presets[name], { preset: name }));
+    /* Bare `text` picks want words and this picker has nowhere to type them;
+       configured text presets already carry them. Stream `stop` is a command,
+       and the server's loop is not a scene kind. Presets are expanded to their
+       concrete show and tuning, so a scene does not change when the preset does. */
     const groups = [
+      ["presets", presetEntries],
       ["effects", shows.filter((s) => s.kind === "fx")],
       ["GIFs", shows.filter((s) => s.kind === "catalog")],
       ["on the board", shows.filter((s) => s.kind === "gif" || s.kind === "black")],
@@ -3381,50 +3423,59 @@
       entries.forEach((s) => {
         const square = s.kind === "fx"
           || (s.kind === "stream" && isFxStream(s.name));
+        const identity = s.preset ? showIdentity(s, id) : "";
+        const inScene = state.draft.steps.filter((st) => s.preset
+          ? showIdentity(st, id) === identity
+          : st.kind === s.kind && st.name === s.name).length;
         g.appendChild(tile({
           src: presetThumb(s, id),
-          note: s.kind === "black" ? "black" : "no preview",
+          note: s.preset ? "preset" : (s.kind === "black" ? "black" : "no preview"),
           ar: square ? "1" : ar,
-          title: showTitle(s, id),
-          meta: s.doc || PATTERN_WORDS[s.name] || showWords(s),
-          /* "showing" is about the panel, and this list is about what the
-             scene will do later. */
+          title: s.preset || showTitle(s, id),
+          meta: s.preset ? presetMeta(s) : (s.doc || PATTERN_WORDS[s.name] || showWords(s)),
+          /* "showing" is about the panel; "in scene" is only a reminder.
+             Neither one disables the tile or guards against another copy. */
           current: false,
-          onShow: () => addStep(id, s),
+          inScene: inScene,
+          onShow: s.preset ? () => addStep(id, s, s.knobs)
+            : (s.kind === "fx"
+              ? () => openSheet(id, s, { draft: state.draft, index: -1 })
+              : () => addStep(id, s)),
         }));
       });
       pane.appendChild(sec);
     });
-    if (shows.some((s) => s.name === "text")) {
-      pane.appendChild(el("p", "note", "The text pattern is not offered here: "
-        + "a scene step has nowhere to type the words."));
+    if (shows.some((s) => (s.kind === "pattern" || s.kind === "stream") && s.name === "text")) {
+      pane.appendChild(el("p", "note", "To add text, choose a preset carrying its words; "
+        + "a bare text pattern has nowhere here to type them."));
     }
   }
 
-  function addStep(id, spec) {
+  function addStep(id, spec, values) {
     const d = state.draft;
-    if (!d) return;
+    if (!d) return false;
     const cap = Number(state.sceneLimits.max_steps) || SCENE_LIMITS.max_steps;
     if (d.steps.length >= cap) {
       draftSaid(d, "a scene holds at most " + cap + " shows", true);
-      return;
+      return false;
     }
-    /* The server advertises how many baked shows a scene may hold, and the
-       number it refuses on is the same one, so this never disagrees with
-       it. A server that does not say leaves the question to its own 400. */
-    if (isBake(spec) && bakeCount(d.steps) >= bakeQuota()) {
+    const knobs = values && Object.keys(values).length ? Object.assign({}, values) : null;
+    const step = { kind: spec.kind, name: spec.name, knobs: knobs,
+      seconds: Math.max(DEFAULT_STEP_S, stepMin(spec)) };
+    /* Only distinct bakes consume flash-wear budget. Repeating the exact
+       same asset and tuning is free, and the membership badge never blocks it. */
+    if (bakeCount(d.steps.concat([step]), id) > bakeQuota()) {
       draftSaid(d, bakeRule(), true);
-      return;
+      return false;
     }
-    /* The defaults of the thing itself, not a copy of whatever it is tuned
-       to right now: a scene that silently froze today's knobs would drift
-       from the show it names. A kind that bakes starts at the shortest
-       dwell the server will hold it for, which is minutes. */
-    d.steps.push({ kind: spec.kind, name: spec.name, knobs: null,
-      seconds: Math.max(DEFAULT_STEP_S, stepMin(spec)) });
+    /* Ordinary picks use the thing's future defaults, not whatever the board
+       happens to be tuned to now. A preset or the tuning sheet supplies an
+       explicit snapshot instead. Baked steps start at their minimum dwell. */
+    d.steps.push(step);
     d.said = showTitle(spec, id) + " added as step " + d.steps.length;
     d.bad = false;
     renderLibrary();
+    return true;
   }
 
   async function saveScene(id) {
@@ -3453,7 +3504,7 @@
         true);
       return;
     }
-    if (bakeCount(d.steps) > bakeQuota()) {
+    if (bakeCount(d.steps, id) > bakeQuota()) {
       draftSaid(d, bakeRule(), true);
       return;
     }
@@ -3810,13 +3861,14 @@
     return row;
   }
 
-  function openSheet(id, subject) {
+  function openSheet(id, subject, scene) {
     const specs = knobSpecs(id, subject);
-    if (!specs.length) return;
+    if (!specs.length && !scene) return;
     closeSheet();
     const s = {
       panel: id,
       subject: { kind: subject.kind, name: subject.name },
+      scene: scene || null,
       rows: new Map(), previewTimer: 0, onKey: null,
       origin: document.activeElement,
     };
@@ -3833,7 +3885,9 @@
     if (notes) renderMd(body, notes);
     const host = $("sheet-rows");
     host.textContent = "";
-    const now = subjectValues(id, s.subject);
+    const step = s.scene && s.scene.index >= 0
+      ? s.scene.draft.steps[s.scene.index] : null;
+    const now = s.scene ? ((step && step.knobs) || {}) : subjectValues(id, s.subject);
     specs.forEach(([key, spec]) => {
       const row = buildKnobRow(key, spec);
       setKnobValue(row,
@@ -3843,6 +3897,7 @@
       host.appendChild(row.el);
     });
     closeSaveAs();
+    $("sheet-saveas").hidden = !!s.scene;
     sheetSaid("");
     state.sheet = s;
     $("sheet").hidden = false;
@@ -3879,7 +3934,7 @@
      not yank a control out from under the hand that is moving it. */
   function syncSheet() {
     const s = state.sheet;
-    if (!s) return;
+    if (!s || s.scene) return;
     const now = subjectValues(s.panel, s.subject);
     let moved = false;
     s.rows.forEach((row, key) => {
@@ -3921,7 +3976,13 @@
     if (!s) return;
     const label = panelLabel(s.panel);
     const btn = $("sheet-show");
-    if (sheetIsCurrent()) {
+    if (s.scene) {
+      $("sheet-where").textContent = "scene preview — these values stay in the draft; "
+        + "nothing changes on the " + label + ".";
+      btn.textContent = s.scene.index >= 0
+        ? "apply to step " + (s.scene.index + 1) : "add to scene";
+      btn.disabled = false;
+    } else if (sheetIsCurrent()) {
       $("sheet-where").textContent = "showing on the " + label
         + " \u2014 the controls change it live.";
       btn.textContent = "showing";
@@ -3943,12 +4004,31 @@
      value, so what lands is exactly what the preview showed. */
   async function showFromSheet() {
     const s = state.sheet;
-    if (!s || sheetIsCurrent()) return;
+    if (!s || (!s.scene && sheetIsCurrent())) return;
     const knobs = sheetKnobs(s);
     const kind = s.subject.kind;
     const name = s.subject.name;
+    if (s.scene) {
+      const d = s.scene.draft;
+      if (state.draft !== d) { closeSheet(); return; }
+      if (s.scene.index >= 0) {
+        const step = d.steps[s.scene.index];
+        if (!step || step.kind !== kind || step.name !== name) {
+          sheetSaid("that scene step no longer exists", true);
+          return;
+        }
+        step.knobs = knobs;
+        closeSheet();
+        draftSaid(d, name + " tuning updated in step " + (s.scene.index + 1), false);
+      } else if (addStep(s.panel, s.subject, knobs)) {
+        closeSheet();
+      } else {
+        sheetSaid(d.said, true);
+      }
+      return;
+    }
     $("sheet-show").disabled = true;
-    sheetSaid("sending " + name + " \u2026");
+    sheetSaid("sending " + name + " …");
     if (kind === "fx") {
       await postShow(s.panel, { kind: "fx", name: name, knobs: knobs }, name);
     } else {
@@ -3964,9 +4044,9 @@
   async function sendKnob(row) {
     const s = state.sheet;
     if (!s) return;
-    /* A stream that is not running has nowhere to put a knob: the sheet is
-       a preview then, and the value rides along with the show. */
-    if (s.subject.kind !== "fx" && !sheetIsCurrent()) {
+    /* Scene tuning is local to the draft. A stream that is not running has
+       nowhere to put a knob either: its values ride along with the show. */
+    if (s.scene || (s.subject.kind !== "fx" && !sheetIsCurrent())) {
       row.good = rowValue(row);
       schedulePreview();
       return;
@@ -4021,7 +4101,7 @@
   async function resetKnobs() {
     const s = state.sheet;
     if (!s) return;
-    if (s.subject.kind === "fx") {
+    if (!s.scene && s.subject.kind === "fx") {
       const r = await api("/p/" + encodeURIComponent(s.panel) + "/knob", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -4033,7 +4113,7 @@
     }
     /* A stream keeps no overrides anywhere, so resetting it is putting every
        control back — and telling the running one, knob by knob. */
-    const running = s.subject.kind !== "fx" && sheetIsCurrent();
+    const running = !s.scene && s.subject.kind !== "fx" && sheetIsCurrent();
     s.rows.forEach((row) => {
       clearTimeout(row.timer);
       row.timer = 0;

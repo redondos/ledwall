@@ -43,6 +43,17 @@ seconds to hold it, run by one thread per panel that drives the *same*
 coercion and every refusal the show path already knows, and there is no second
 way into a panel.
 
+The scene editor offers the panel's compatible presets alongside its concrete
+shows. Choosing a preset copies its underlying `{kind, name, knobs}` into the
+step: later preset edits do not rewrite the scene. Configured text presets
+already carry their words and can be selected too. An ordinary show's
+**in scene** badge counts all its tuning variants; a preset's badge counts
+only matching effective tuning, with defaults resolved from `/shows`
+metadata (including a live script's own FPS). Repeats stay selectable.
+Effect options open a scene-local tuning sheet before they are added, and an
+effect step's **tune** action edits those saved values later; neither path
+changes the live panel or its board-side knob overrides.
+
 ```sh
 curl -X PUT $S/scenes/evening -d '{"steps":[
   {"kind":"fx","name":"aurora","knobs":{"PEAK":120},"seconds":600},
@@ -62,14 +73,18 @@ Four behaviours, each a decision rather than a default:
 - **Bakes are rationed, because flash wear is real and this is exactly where it
   bites.** Switching an `fx`/`gif`/`black` slot costs one byte of NVM, and only
   when the index changes; `live`/`stream` steps write nothing at all. A
-  `pattern` or `catalog` step makes the board download the bake and write
-  100–700 KB to its own flash **every time it comes round**. So a baked step is
-  held for `bake_min_seconds` (300) against 5 for everything else, and a scene
-  may hold at most **one** — revisiting the same baked GIF is free (the board
-  still has it as `/server.gif`), but a second one means both are re-downloaded
-  and rewritten on every lap, forever. Over the limits, `PUT /scenes/<name>` is
-  a `400` that explains the arithmetic; `GET /scenes` advertises them under
-  `limits` so the UI can refuse before the round trip.
+  `pattern` or `catalog` step can make the board download a bake and write
+  100–700 KB to its own flash. A baked step is held for `bake_min_seconds`
+  (300) against 5 for everything else, and a scene may hold at most one
+  **distinct** bake. Repeating the same asset with the same tuning is free:
+  pattern shows reuse the current baked bytes, including nondeterministic
+  `fire`, rather than rendering another GIF. Reuse is bounded to the current
+  pattern bake in this server process; a different bake/upload or a restart
+  ends it. Explicit `/pattern` requests still render afresh.
+  A second distinct bake would replace `/server.gif` on every lap, forever,
+  so `PUT /scenes/<name>` refuses it with `400`. `GET /scenes` advertises the
+  limits, and `/shows` includes normalized pattern `defaults` beside its knob
+  schemas so the editor compares a new pick and a saved step consistently.
 - **A manual show or knob cancels the scene.** A slideshow that takes the panel
   back forty seconds after you chose something is the behaviour everyone hates
   in televisions. Cancelling leaves whatever is on the panel exactly where it

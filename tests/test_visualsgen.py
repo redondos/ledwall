@@ -240,6 +240,39 @@ def test_pattern_validation(server):
     assert status == 400  # targets is REQUIRED
 
 
+def test_reused_pattern_show_still_requires_server_landing(server):
+    params = {"test": "fire", "seconds": 0.4, "fps": 10}
+    assert jcall(server, "POST", "/p/s3/pattern", params)[0] == 200
+    store = server.bakery.stores["s3"]
+    snap = store.snapshot
+    assert call(server, "GET", "/p/s3/current.gif",
+                headers={"X-Flash-Free": "2000000"})[0] == 200
+    board = s3_board(server, slots=FX_SLOTS)
+    show = {"kind": "pattern", "name": "fire",
+            "knobs": {"seconds": 0.4, "fps": 10}, "wait": 0}
+    try:
+        status, _, body = jcall(server, "POST", "/p/s3/show", show)
+        assert status == 202 and body["landed"] is False, body
+        assert body["queued"] == ["server"] and board.line() == "CTL server"
+        assert store.snapshot is snap
+        drop(board, server)
+        board = s3_board(server, slots=(
+            "black:0:black *server:1:server gif:2:rain fx:7:aurora fx:8:gray_scott"))
+        status, _, body = jcall(server, "POST", "/p/s3/show", show)
+        assert status == 200 and body["landed"] is True, body
+        assert store.snapshot is snap and "queued" not in body
+    finally:
+        drop(board, server)
+        _drain_ctl(server, "s3")
+
+
+@pytest.mark.parametrize("fps", [True, 10.5, "10", 4, 51])
+def test_pattern_fps_refuses_nonintegral_or_out_of_range_values(server, fps):
+    status, _, body = jcall(server, "POST", "/p/s3/pattern",
+                            {"test": "fire", "fps": fps})
+    assert status == 400 and "fps" in body["error"]
+
+
 def test_upload_rejects_wrong_geometry(server):
     buf = io.BytesIO()
     Image.new("RGB", (64, 32)).save(buf, "GIF")
@@ -256,6 +289,107 @@ def test_upload_accepts_right_geometry(server):
     status, _, body = jcall(server, "PUT", "/p/s3/current.gif", buf.getvalue(),
                             {"Content-Type": "image/gif"})
     assert status == 200 and body["panel"] == "s3", body
+
+
+def test_pattern_shows_reuse_current_fire_asset(server, monkeypatch):
+    """A stochastic show keeps its actual bytes; explicit bakes still render."""
+    store = server.bakery.stores["s3"]
+    renders = []
+    export = server.mod.gen.export_gif
+
+    def observed_export(*args, **kwargs):
+        renders.append((args, kwargs))
+        return export(*args, **kwargs)
+
+    monkeypatch.setattr(server.mod.gen, "export_gif", observed_export)
+    params = {"test": "fire", "seconds": 0.4, "fps": 10}
+    status, _, first = jcall(server, "POST", "/p/s3/pattern", params)
+    assert status == 200, first
+    first_snapshot = store.snapshot
+    status, headers, data = call(server, "GET", "/p/s3/current.gif")
+    assert status == 200 and data == first_snapshot.data
+    show = {"kind": "pattern", "name": "fire",
+            "knobs": {"seconds": 0.4, "fps": 10, "text": "  "}, "wait": 0}
+    try:
+        for _ in range(2):
+            status, _, shown = jcall(server, "POST", "/p/s3/show", show)
+            assert status in (200, 202), shown
+            assert shown["etag"] == headers["ETag"] == first["etag"]
+            assert store.snapshot is first_snapshot
+            assert call(server, "GET", "/p/s3/current.gif")[2] == data
+            assert call(server, "GET", "/p/s3/current.gif",
+                        headers={"If-None-Match": first["etag"]})[0] == 304
+        assert len(renders) == 1
+
+        # A changed device report is authoritative even for an already baked loop.
+        with monkeypatch.context() as capacity:
+            capacity.setattr(store, "device",
+                             {"flash_free": server.mod.FLASH_MARGIN + len(data) - 1})
+            status, _, rejected = jcall(server, "POST", "/p/s3/show", show)
+            assert status == 413 and "installable capacity" in rejected["error"]
+        assert len(renders) == 1 and store.snapshot is first_snapshot
+
+        status, _, refreshed = jcall(server, "POST", "/p/s3/pattern", params)
+        assert status == 200, refreshed
+        refreshed_snapshot = store.snapshot
+        assert len(renders) == 2 and refreshed_snapshot is not first_snapshot
+        assert jcall(server, "POST", "/p/s3/show", show)[0] in (200, 202)
+        assert len(renders) == 2 and store.snapshot is refreshed_snapshot
+    finally:
+        _drain_ctl(server, "s3")
+
+
+@pytest.mark.parametrize("changed", [
+    {"test": "plasma"}, {"text": "hello"}, {"bg": "sweep"},
+    {"seconds": 0.6}, {"fps": 20}, {"colors": 16},
+])
+def test_pattern_show_reuse_invalidates_changed_inputs(server, tmp_path, monkeypatch, changed):
+    mod = server.mod
+    store = mod.Store(mod.PANEL_INDEX["s3"], tmp_path, threading.Lock())
+    store.load()
+    renders = []
+    data = _tiny_gif((64, 64))
+
+    def render(path, *args, **kwargs):
+        renders.append((args, kwargs))
+        Path(path).write_bytes(data)
+
+    monkeypatch.setattr(mod.gen, "export_gif", render)
+    params, _ = mod.parse_pattern_request(
+        json.dumps({"test": "fire", "seconds": 0.4, "fps": 10}).encode(), scoped=True)
+    first = store.bake(params, reuse=True)
+    different = store.bake({**params, **changed}, reuse=True)
+    again = store.bake(params, reuse=True)
+    # Equal renderer output must not hide an incorrect cache-key or stale reuse.
+    assert first.data == different.data == again.data == data
+    assert first is not different and first is not again and different is not again
+    assert len(renders) == 3
+
+
+@pytest.mark.parametrize("publication", ["upload", "publish"])
+def test_pattern_show_reuse_invalidates_intervening_publication(
+        server, tmp_path, monkeypatch, publication):
+    mod = server.mod
+    store = mod.Store(mod.PANEL_INDEX["s3"], tmp_path, threading.Lock())
+    store.load()
+    renders = []
+    data = _tiny_gif((64, 64))
+
+    def render(path, *args, **kwargs):
+        renders.append((args, kwargs))
+        Path(path).write_bytes(data)
+
+    monkeypatch.setattr(mod.gen, "export_gif", render)
+    params, _ = mod.parse_pattern_request(b'{"test":"fire"}', scoped=True)
+    first = store.bake(params, reuse=True)
+    if publication == "upload":
+        intervening = store.upload(data)
+    else:
+        intervening = store.publish(data, "catalog:test", first.seconds)
+    again = store.bake(params, reuse=True)
+    assert again is not first and again is not intervening
+    assert again.data == first.data == intervening.data == data
+    assert again.source == "pattern:fire" and len(renders) == 2
 
 
 # ---- the held stream and the control relay -----------------------------------
@@ -1842,6 +1976,71 @@ def test_docs_are_served_from_the_image(server):
 
 # ---- scenes: the slideshow ---------------------------------------------------
 
+def test_pattern_scene_save_load_and_run_reuses_normalized_asset(
+        server, tmp_path, monkeypatch):
+    """New and older persisted fps values survive scene-start revalidation."""
+    mod = server.mod
+    name = "normalized-fire"
+    scene = {"steps": [
+        {"kind": "pattern", "name": "fire", "seconds": 600,
+         "knobs": {"fps": 10, "seconds": 0.4}},
+        {"kind": "pattern", "name": "fire", "seconds": 600,
+         "knobs": {"fps": 10.0, "seconds": 0.4, "text": "  ",
+                   "bg": "plasma", "colors": 32}},
+    ]}
+    status, _, body = jcall(server, "PUT", f"/scenes/{name}", scene)
+    assert status == 200, body
+    saved = body["scene"]
+    assert all(type(step["knobs"]["fps"]) is int for step in saved["steps"])
+    assert saved["steps"][0]["knobs"] == saved["steps"][1]["knobs"]
+    assert jcall(server, "DELETE", f"/scenes/{name}")[0] == 200
+
+    # Simulate the previous server's on-disk format, not just an incoming body.
+    for step in saved["steps"]:
+        step["knobs"]["fps"] = float(step["knobs"]["fps"])
+    path = tmp_path / "scenes.json"
+    path.write_text(json.dumps({name: saved}))
+    loaded = mod.Scenes(path)
+    loaded.load()
+    monkeypatch.setattr(mod.Handler, "scenes", loaded)
+    store = server.bakery.stores["s3"]
+    store.upload(_tiny_gif((64, 64)))
+    runner = store.scene_runner
+    shows, renders = [], []
+    show, export = runner.show, mod.gen.export_gif
+
+    def observed_show(spec, wait):
+        result = show(spec, wait)
+        shows.append((spec, result))
+        return result
+
+    def observed_export(*args, **kwargs):
+        renders.append((args, kwargs))
+        return export(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "show", observed_show)
+    monkeypatch.setattr(mod.gen, "export_gif", observed_export)
+    try:
+        status, _, body = jcall(server, "POST", "/p/s3/scene", {"scene": name})
+        assert status == 200, body
+        assert wait_for(lambda: len(shows) == 1)
+        first = store.snapshot
+        assert shows[0][1][0] in (200, 202)
+        assert type(shows[0][0]["knobs"]["fps"]) is int
+        assert runner.status()["last_error"] is None
+        assert jcall(server, "POST", "/p/s3/scene", {"next": True})[0] == 200
+        assert wait_for(lambda: len(shows) == 2)
+        assert shows[1][1][0] in (200, 202)
+        assert runner.status()["step"] == 2 and runner.status()["last_error"] is None
+        assert len(renders) == 1 and store.snapshot is first
+        assert call(server, "GET", "/p/s3/current.gif",
+                    headers={"If-None-Match": first.etag})[0] == 304
+    finally:
+        jcall(server, "POST", "/p/s3/scene", {"stop": True})
+        _drain_ctl(server, "s3")
+        assert jcall(server, "DELETE", f"/scenes/{name}")[0] == 200
+
+
 def test_a_scene_runs_in_order_and_can_be_steered(server, frame_port):
     """The runner drives the same show path the API does, reports 1-based
     progress, and holds whatever is on the panel when it stops."""
@@ -1907,7 +2106,7 @@ def test_a_scene_runs_in_order_and_can_be_steered(server, frame_port):
 
 def test_a_scene_refuses_what_would_wear_the_flash(server, frame_port):
     """A baked step writes 100-700 KB to the board's flash every lap, so the
-    dwell floor and the one-bake rule are refusals, not advice."""
+    dwell floor and the one-distinct-bake rule are refusals, not advice."""
     short = {"steps": [{"kind": "fx", "name": "aurora", "seconds": 2}]}
     status, _, body = jcall(server, "PUT", "/scenes/too-fast", short)
     assert status == 400 and "seconds must be 5" in body["error"]
@@ -1921,6 +2120,25 @@ def test_a_scene_refuses_what_would_wear_the_flash(server, frame_port):
     status, _, body = jcall(server, "PUT", "/scenes/hotter", two)
     assert status == 400 and "at most one baked step" in body["error"]
 
+    # Repeating one catalog asset costs no extra flash write.
+    repeated_catalog = {"steps": [{"kind": "catalog", "name": "rain-window", "seconds": 600},
+                                  {"kind": "catalog", "name": "rain-window", "seconds": 600}]}
+    assert jcall(server, "PUT", "/scenes/repeated-catalog", repeated_catalog)[0] == 200
+    assert jcall(server, "DELETE", "/scenes/repeated-catalog")[0] == 200
+
+    # Pattern identity includes normalized knob values.
+    repeated_pattern = {"steps": [{"kind": "pattern", "name": "plasma",
+                                   "knobs": {"fps": 10}, "seconds": 600},
+                                  {"kind": "pattern", "name": "plasma",
+                                   "knobs": {"fps": 10}, "seconds": 600}]}
+    assert jcall(server, "PUT", "/scenes/repeated-pattern", repeated_pattern)[0] == 200
+    assert jcall(server, "DELETE", "/scenes/repeated-pattern")[0] == 200
+    changed_pattern = {"steps": [{"kind": "pattern", "name": "plasma",
+                                  "knobs": {"fps": 10}, "seconds": 600},
+                                 {"kind": "pattern", "name": "plasma",
+                                  "knobs": {"fps": 11}, "seconds": 600}]}
+    status, _, body = jcall(server, "PUT", "/scenes/changed-pattern", changed_pattern)
+    assert status == 400 and "second distinct" in body["error"]
     # one bake held for long enough is fine
     ok = {"steps": [{"kind": "pattern", "name": "plasma", "seconds": 600},
                     {"kind": "fx", "name": "aurora", "seconds": 600}]}
@@ -2902,7 +3120,8 @@ GIF_SLOTS = "black:0:black server:1:server *gif:2:rain fx:7:aurora fx:8:gray_sco
 
 
 def s3_board(server, slots=SLOTS, knobs=None):
-    board = FakeBoard(server, etag=current_etag(server), slots=slots, knobs=knobs)
+    etag = jcall(server, "GET", "/p/s3/status")[2]["etag"]
+    board = FakeBoard(server, etag=etag, slots=slots, knobs=knobs)
     assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] >= 1)
     return board
 
