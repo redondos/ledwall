@@ -1,0 +1,106 @@
+# Cuts a release: pushing tag vX.Y.Z builds the led-visualsgen image from that
+# commit and pushes it as registry.example.home/led-visualsgen:X.Y.Z.
+# Nothing builds on a branch push; see docs/visualsgen-deploy.md "Release".
+#
+# The tag must equal `v` + ledwall.__version__ (the version the server
+# reports in its Server header), and an existing image tag is never
+# overwritten: a published X.Y.Z means one set of bytes.
+#
+# Pools (homelab argocd/arc-runners/):
+#   ledwall-ci     preflight + tests, locked down like every other runner
+#   ledwall-build  the image only: root with the capabilities buildah needs
+#                  (the fleet-builder recipe), so nothing from a PR runs there
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  # Push over the in-cluster Service (plain HTTP). The node pulls the same
+  # storage as registry.example.home, which runners cannot reach.
+  PUSH_REGISTRY: docker-registry.tools.svc.cluster.local:5000
+  IMAGE: led-visualsgen
+
+jobs:
+  preflight:
+    runs-on: ledwall-ci
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+
+      - name: Tag matches ledwall.__version__
+        id: version
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' ledwall/__init__.py)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match ledwall.__version__ ${version:-<none>}; bump ledwall/__init__.py and tag v${version:-X.Y.Z}"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Image tag is not published yet
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -I \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "http://${PUSH_REGISTRY}/v2/${IMAGE}/manifests/${VERSION}")
+          case "$code" in
+            404) echo "${IMAGE}:${VERSION} is free" ;;
+            200) echo "::error::${IMAGE}:${VERSION} is already in the registry; release a new version instead of moving this one"; exit 1 ;;
+            *)   echo "::error::registry answered ${code} for ${IMAGE}:${VERSION}"; exit 1 ;;
+          esac
+
+  test:
+    needs: preflight
+    uses: ./.github/workflows/test.yml
+
+  image:
+    needs: [preflight, test]
+    runs-on: ledwall-build
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+
+      # The runner runs as root on this pool only so buildah can unpack
+      # layers; see homelab docs/infrastructure/arc-self-hosted-runners.md.
+      - name: Install buildah
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends buildah
+
+      # vfs: no /dev/fuse in the pod. chroot: no user namespaces. Native
+      # amd64 on the cluster node, so no --platform/qemu.
+      - name: Build
+        run: |
+          buildah bud --storage-driver vfs --isolation chroot \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            -f visualsgen/Dockerfile -t "${PUSH_REGISTRY}/${IMAGE}:${VERSION}" .
+
+      - name: Push
+        run: |
+          buildah push --storage-driver vfs --tls-verify=false \
+            --digestfile /tmp/digest "${PUSH_REGISTRY}/${IMAGE}:${VERSION}"
+          {
+            echo "### registry.example.home/${IMAGE}:${VERSION}"
+            echo
+            echo "- digest \`$(cat /tmp/digest)\`"
+            echo "- commit \`${GITHUB_SHA}\`"
+            echo
+            echo "Pin it in homelab: argocd/visuals/led-visualsgen/values/microk8s.yaml"
+            echo "and the chart's values.yaml/appVersion."
+          } >> "$GITHUB_STEP_SUMMARY"

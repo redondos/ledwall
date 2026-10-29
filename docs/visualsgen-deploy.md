@@ -1,43 +1,85 @@
 # led-visualsgen: build, deployment, network
 
-## Build and push
+## Release
 
-The image is `linux/amd64` — the cluster node (node1) is amd64, so an
-Apple Silicon Mac cross-builds it under qemu (podman handles this
-transparently; an arm64 build CrashLoops on `exec format error` — 0.1.0 did).
-Build from **this** directory,
-not from `visualsgen/`: the image needs the `ledwall/` package too.
+Nothing builds on a push. Test on this Mac until the change does what it
+should, merge it, then **tag**: the tag is what builds and publishes the
+image. A published version is never rebuilt, so `led-visualsgen:X.Y.Z` names
+one set of bytes.
+
+### 1. Test locally
+
+From the repo root:
 
 ```sh
-cd ledwall
-docker build --platform linux/amd64 -f visualsgen/Dockerfile \
-  -t registry.example.home/led-visualsgen:0.4.0 .
-docker push registry.example.home/led-visualsgen:0.4.0
+uv run pytest                                  # the suite CI runs, ~30 s
+uv run pyflakes ledwall visualsgen fx live catalog tests scripts boards examples
+uv run visualsgen/server.py --port 8080 --data-dir ./data   # http://localhost:8080
 ```
 
-`registry.example.home` resolves to the LAN ingress LoadBalancer
-(192.0.2.154) and serves HTTPS with the `*.homelab.com` cert, so the
-hostname never matches and the push fails until the daemon is told to trust
-it. Per homelab `docs/infrastructure/docker-registry.md`, add to
-`/etc/docker/daemon.json` and restart Docker:
+The local server bakes, previews and serves the UI like the pod; a board only
+talks to it if its `MATRIX_LED_SERVER` points here. To try the image itself
+(a qemu cross-build on Apple Silicon; the node is amd64):
 
-```json
-{ "insecure-registries": ["registry.example.home"] }
+```sh
+podman build --platform linux/amd64 -f visualsgen/Dockerfile -t led-visualsgen:dev .
+podman run --rm -p 8080:8080 led-visualsgen:dev
 ```
 
-With podman the same doc's flow is a flag instead of a config file:
+Every PR runs the same `pytest` and `pyflakes` (`.github/workflows/test.yml`)
+on the cluster's `ledwall-ci` runners. Merge when it is green.
+
+### 2. Cut the release
+
+1. Bump `__version__` in `ledwall/__init__.py`. That is the version the
+   server reports (`Server: led-visualsgen/X.Y.Z`). Do it in the PR that
+   ships, or in a one-line PR, and merge.
+2. Tag the merge commit and push the tag:
+
+   ```sh
+   git fetch origin
+   git tag -a v0.22.1 origin/main -m "led-visualsgen 0.22.1: <what changed>"
+   git push origin v0.22.1
+   gh run watch "$(gh run list -w release -L1 --json databaseId -q '.[0].databaseId')"
+   ```
+
+3. `release.yml` then, in order:
+   - refuses a tag that is not `v` + `__version__`;
+   - refuses a version already in the registry;
+   - reruns the tests on the tagged commit;
+   - builds the image natively on the `ledwall-build` runners (buildah);
+   - pushes `registry.example.home/led-visualsgen:0.22.1` and writes the
+     digest to the run summary.
+4. Deploy from homelab: bump the tag in
+   `argocd/visuals/led-visualsgen/values/microk8s.yaml` and the chart's
+   `values.yaml`/`appVersion` (plus the chart `version`), and open a PR.
+
+A release that fails **before** the push published nothing: fix it on `main`,
+then move the tag (`git push origin :refs/tags/v0.22.1`, re-tag the new
+commit, push). Once the image is in the registry the version is spent; bump
+to the next one.
+
+### Registry addresses
+
+The runners push to `docker-registry.tools.svc.cluster.local:5000` over plain
+HTTP. Workloads always *pull* by `registry.example.home`: both names front
+the same storage, and containerd on the node cannot resolve cluster DNS (see
+homelab `docs/infrastructure/docker-registry.md`).
+
+### If the cluster's CI is down
+
+Build and push the same version from a Mac. `registry.example.home` is the
+LAN ingress (192.0.2.154) with the `*.homelab.com` certificate, so TLS
+verification has to be off:
 
 ```sh
 podman build --platform linux/amd64 -f visualsgen/Dockerfile \
-  -t registry.example.home/led-visualsgen:0.4.0 .
-podman push --tls-verify=false registry.example.home/led-visualsgen:0.4.0
+  -t registry.example.home/led-visualsgen:0.22.1 .
+podman push --tls-verify=false registry.example.home/led-visualsgen:0.22.1
 ```
 
-That LAN path is for pushing from a Mac. Builds that run *inside* the cluster
-push to `docker-registry.tools.svc.cluster.local:5000` over plain HTTP
-(Kaniko) instead; both names front the same storage, and workloads always
-*pull* by the `registry.example.home` name because containerd on the node
-cannot resolve cluster DNS.
+Still tag the commit afterwards, so the version maps to a commit. The release
+workflow will then refuse to rebuild it, which is the point.
 
 ## Deployment
 
@@ -59,7 +101,7 @@ Manifests live in the homelab gitops repo at
 - Storage: PVC `led-visualsgen-data` (`nfs`, 100 Mi) at `/data`.
 
 Bump the tag in `values/microk8s.yaml` and the chart's `values.yaml` together
-after a rebuild.
+to a version the release workflow published ([Release](#release)).
 
 ## Network topology — three subnets, one of them NATed
 

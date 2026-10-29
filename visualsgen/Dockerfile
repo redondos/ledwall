@@ -3,19 +3,21 @@
 # plus a web UI, over one HTTP port. Deployed to the microk8s cluster as
 # `visuals/led-visualsgen` (homelab: argocd/visuals/led-visualsgen/).
 #
-# Build from the repo root, NOT from visualsgen/ — the image needs
-# the ledwall/ package, which server.py imports rather than duplicating:
+# Released images are built by CI, not by hand: pushing tag vX.Y.Z runs
+# .github/workflows/release.yml on the cluster's ledwall-build runners and
+# publishes registry.example.home/led-visualsgen:X.Y.Z. See
+# docs/visualsgen-deploy.md "Release".
 #
-#   cd ledwall
-#   docker build --platform linux/amd64 -f visualsgen/Dockerfile \
-#     -t registry.example.home/led-visualsgen:0.4.0 .
+# A local build, to try the image before tagging, runs from the repo root,
+# NOT from visualsgen/ (the image needs the ledwall/ package, which server.py
+# imports rather than duplicating):
 #
-# The cluster node is linux/amd64 — keep --platform linux/amd64 even on an
-# Apple Silicon Mac (qemu cross-build; an arm64 image dies in-cluster with
-# `exec format error`). See docs/visualsgen-deploy.md "Build and push"
-# for the push flow and homelab docs/infrastructure/docker-registry.md for
-# the registry itself.
-FROM python:3.12-slim
+#   podman build --platform linux/amd64 -f visualsgen/Dockerfile -t led-visualsgen:dev .
+#
+# The cluster node is linux/amd64; on an Apple Silicon Mac --platform makes
+# that a qemu cross-build. The base is fully qualified because buildah on the
+# runners has no short-name search registries.
+FROM docker.io/library/python:3.12-slim
 
 # numpy/pillow ship manylinux wheels, so this is a wheel-only install: no
 # compiler, no build-essential, no cache. Versions are the ones the local

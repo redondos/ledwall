@@ -1,0 +1,43 @@
+# Checks every PR and every push to main; release.yml calls it again on a tag
+# so an image is only ever built from a commit that passes.
+#
+# Runs on the self-hosted `ledwall-ci` ARC pool in the microk8s cluster
+# (homelab argocd/arc-runners/ledwall-ci/): uid 1001, no added
+# capabilities, public internet plus the in-cluster registry only. Nothing
+# is installed with sudo; uv goes to ~/.local/bin and brings its own Python.
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ledwall-ci
+    timeout-minutes: 15
+    env:
+      UV_VERSION: "0.13.1"
+    steps:
+      # Third-party actions are pinned by full commit SHA, as in homelab.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+
+      - name: Install uv
+        run: |
+          curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" \
+            | env UV_INSTALL_DIR="$HOME/.local/bin" UV_NO_MODIFY_PATH=1 sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Sync the locked environment
+        run: uv sync --frozen
+
+      # integrations/td is left out: TouchDesigner injects `op` and `ui`.
+      - name: pyflakes
+        run: uv run --frozen pyflakes ledwall visualsgen fx live catalog tests scripts boards examples
+
+      - name: pytest
+        run: uv run --frozen pytest

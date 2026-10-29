@@ -104,7 +104,7 @@ auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
 | [USB bridge protocol](docs/usb-protocol.md) | Wire framing bridge → device, measured performance |
 | [Server mode](docs/server-mode.md) | Board side of the held `/stream`: arbitration table, configuration, flash wear |
 | [Server (led-visualsgen)](docs/visualsgen.md) | Writers, running locally, the API, limits and failure modes |
-| [led-visualsgen deploy](docs/visualsgen-deploy.md) | Image build and push, gitops deployment, network topology |
+| [led-visualsgen deploy](docs/visualsgen-deploy.md) | Test locally, release by tag (CI builds the image), gitops deployment, network topology |
 | [Device maintenance](docs/device-maintenance.md) | Updating `code.py`, firmware self-update, firmware versions |
 | [Troubleshooting](docs/troubleshooting.md) | Symptom → cause entries from this hardware |
 | [Visual lifecycle](docs/visual-lifecycle.md) | A visual from generation through the library and flash to an Apple Home input |

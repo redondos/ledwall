@@ -3326,7 +3326,6 @@ def examples_for(store: Store, shows: list[dict], scenes: dict, presets: dict,
                 "every effect carries its own KNOBS schema and current values")
              if fx else None])
 
-    pat = first("pattern", name="text") or first("pattern")
     section("Put a library piece or a caption on the panel",
             "This rebakes the served loop, which is a flash write on the board "
             "— the HARD RULE applies: because someone asked for it on that "
@@ -3403,7 +3402,6 @@ def examples_for(store: Store, shows: list[dict], scenes: dict, presets: dict,
 
     rows = slots.get("slots") or []
     pending = [r["name"] for r in rows if not r.get("on_board")]
-    bake = next((n for n in live_names), None)
     if store.panel.takes_slots:
       section("Replace what lives on the board's flash",
               f"**Each install is a flash write of 100–700 KB**, takes 15–60 s, "
@@ -3688,7 +3686,20 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
     # preempting the slot the caller just asked for.
     if store.streamer.status() is not None:
         result["stopped_stream"] = store.streamer.stop()
-    parked = None  # set by the CTL branch: a switch the board answered with black
+
+    def parked():
+        # The M4 out of heap (incident 2026-10-26; again on the sunset
+        # power-on 2026-10-27 and 10-28, homelab #1506): the board took
+        # the line, saved the slot to nvm, could not get the decoder's
+        # 24 KB in one piece after a while on black, parked on black
+        # without saving that, and reconnected saying so. A reload gives
+        # it a fresh heap and boots it into the saved slot — measured
+        # 2026-10-28 23:58: reload, and the M4 came back on `rain`.
+        # gif/server only: those are the switches that open a decoder.
+        cur = store.current()
+        return kind in ("gif", "server") and store.slots_seq > seq0 \
+            and bool(cur) and cur["kind"] == "black"
+
     if kind in ("pattern", "catalog"):
         if kind == "pattern":
             params = dict(knobs)
@@ -3760,23 +3771,10 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
             return store.slots_seq > seq0 and bool(cur) \
                 and cur["kind"] == kind and cur["name"] == name
 
-        def parked():
-            # The M4 out of heap (incident 2026-10-26; again on the sunset
-            # power-on 2026-10-27 and 10-28, homelab #1506): the board took
-            # the line, saved the slot to nvm, could not get the decoder's
-            # 24 KB in one piece after a while on black, parked on black
-            # without saving that, and reconnected saying so. A reload gives
-            # it a fresh heap and boots it into the saved slot — measured
-            # 2026-10-28 23:58: reload, and the M4 came back on `rain`.
-            # gif/server only: those are the switches that open a decoder.
-            cur = store.current()
-            return kind in ("gif", "server") and store.slots_seq > seq0 \
-                and bool(cur) and cur["kind"] == "black"
-
     with store.change:
-        store.change.wait_for(lambda: landed() or (parked is not None and parked()),
+        store.change.wait_for(lambda: landed() or parked(),
                               timeout=max(0.0, wait_s))
-        if not landed() and parked is not None and parked():
+        if not landed() and parked():
             # Once per show: a board that parks again after a fresh boot has a
             # problem a reload loop would only hide.
             seq0 = store.slots_seq  # landed() now wants the report after the reload
@@ -5054,8 +5052,8 @@ class Handler(BaseHTTPRequestHandler):
             result["bytes"] = store.gifs.drop(name)["bytes"]
         if not result["landed"]:
             result["note"] = (f"no X-Slots report without {name} within {wait:g} s; "
-                              + (f"it is gone from the server either way — poll "
-                                 if managed else f"poll ")
+                              + ("it is gone from the server either way — poll "
+                                 if managed else "poll ")
                               + f"GET /p/{store.panel.id}/gifs (on_board)")
         self._json(200 if result["landed"] else 202, result)
 
