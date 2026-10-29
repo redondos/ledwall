@@ -2721,6 +2721,74 @@ def test_a_hard_reboot_relays_the_verb_that_reruns_boot_py(server):
     assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
 
 
+def _m4_reports(server, slots):
+    etag = call(server, "GET", "/p/m4/current.gif")[1].get("ETag")
+    return FakeBoard(server, panel="m4", etag=etag, slots=slots)
+
+
+def test_a_switch_the_m4_answers_with_black_is_reloaded_into_the_slot(server):
+    """Out of heap, the M4 saves the requested slot, fails to open it and
+    reconnects on black. One reload boots it into the saved slot with a fresh
+    heap. Without this the sunset power-on left the M4 dark two evenings
+    running (2026-10-27, 10-28; homelab #1506)."""
+    first = m4_board(server, "rain")
+    out = {}
+
+    def board_acts():
+        out["asked"] = ctl_line(first)
+        first.close()
+        parked = _m4_reports(server, "*black:0:black server:1:server gif:2:rain")
+        try:
+            out["then"] = parked.line(timeout=12)  # a reload, or nothing at all
+        except OSError:
+            out["then"] = None
+        finally:
+            parked.close()
+        if out["then"] == "CTL reload":
+            out["back"] = _m4_reports(server, "black:0:black server:1:server *gif:2:rain")
+
+    t = threading.Thread(target=board_acts)
+    t.start()
+    status, _, body = jcall(server, "POST", "/p/m4/show",
+                            {"kind": "gif", "name": "rain", "wait": 10})
+    t.join()
+    try:
+        assert (out["asked"], out["then"]) == ("CTL gif rain", "CTL reload")
+        assert status == 200, body
+        assert body["landed"] is True and body["queued"] == ["gif rain", "reload"]
+        assert "out of heap" in body["recovery"]
+        assert body["evidence"]["current"]["name"] == "rain"
+    finally:
+        if "back" in out:
+            out["back"].close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_a_switch_that_lands_relays_nothing_else(server):
+    """The reload is for a board that answered black, never a routine extra:
+    a reload is two seconds of dark panel."""
+    first = m4_board(server, "rain")
+    out = {}
+
+    def board_acts():
+        out["asked"] = ctl_line(first)
+        first.close()
+        out["back"] = _m4_reports(server, "black:0:black server:1:server *gif:2:rain")
+
+    t = threading.Thread(target=board_acts)
+    t.start()
+    status, _, body = jcall(server, "POST", "/p/m4/show",
+                            {"kind": "gif", "name": "rain", "wait": 10})
+    t.join()
+    try:
+        assert status == 200, body
+        assert body["queued"] == ["gif rain"] and "recovery" not in body
+        assert list(server.bakery.stores["m4"].ctl_queue) == []
+    finally:
+        out["back"].close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
 def test_a_reboot_needs_a_board_holding_the_stream(server):
     """Nobody listening means the line would fire at an arbitrary later
     moment — restarting the panel in the middle of an evening."""

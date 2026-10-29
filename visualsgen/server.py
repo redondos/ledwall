@@ -3688,6 +3688,7 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
     # preempting the slot the caller just asked for.
     if store.streamer.status() is not None:
         result["stopped_stream"] = store.streamer.stop()
+    parked = None  # set by the CTL branch: a switch the board answered with black
     if kind in ("pattern", "catalog"):
         if kind == "pattern":
             params = dict(knobs)
@@ -3759,8 +3760,35 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
             return store.slots_seq > seq0 and bool(cur) \
                 and cur["kind"] == kind and cur["name"] == name
 
+        def parked():
+            # The M4 out of heap (incident 2026-10-26; again on the sunset
+            # power-on 2026-10-27 and 10-28, homelab #1506): the board took
+            # the line, saved the slot to nvm, could not get the decoder's
+            # 24 KB in one piece after a while on black, parked on black
+            # without saving that, and reconnected saying so. A reload gives
+            # it a fresh heap and boots it into the saved slot — measured
+            # 2026-10-28 23:58: reload, and the M4 came back on `rain`.
+            # gif/server only: those are the switches that open a decoder.
+            cur = store.current()
+            return kind in ("gif", "server") and store.slots_seq > seq0 \
+                and bool(cur) and cur["kind"] == "black"
+
     with store.change:
-        store.change.wait_for(landed, timeout=max(0.0, wait_s))
+        store.change.wait_for(lambda: landed() or (parked is not None and parked()),
+                              timeout=max(0.0, wait_s))
+        if not landed() and parked is not None and parked():
+            # Once per show: a board that parks again after a fresh boot has a
+            # problem a reload loop would only hide.
+            seq0 = store.slots_seq  # landed() now wants the report after the reload
+            store.ctl_queue.append("reload")
+            store.change.notify_all()
+            result["queued"] = result["queued"] + ["reload"]
+            result["recovery"] = (f"{store.panel.id} reported black instead of "
+                                  f"{kind} {name}: out of heap for the decoder; "
+                                  f"reloading it into the slot it saved")
+            log(f"[show:{store.panel.id}] parked on black after `{kind} {name}`; "
+                f"relaying reload")
+            store.change.wait_for(landed, timeout=max(0.0, wait_s - (time.monotonic() - t0)))
         ok = landed()
         result["landed"] = ok
         result["evidence"] = {
