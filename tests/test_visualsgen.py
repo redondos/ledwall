@@ -2648,6 +2648,47 @@ def test_a_file_the_server_never_put_there_can_still_be_dropped(server):
     assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
 
 
+def test_the_s3_drops_a_usb_playlist_file_over_wifi(server):
+    """The S3's /gifs used to be USB-only, and DELETE answered 400 while the
+    UI kept offering the button. Its firmware now takes `drop`, so the S3's
+    own numbered playlist files go the same way as the M4's."""
+    holding = ("*black:0:black server:1:server gif:2:1-lastcall-particles "
+               "gif:3:2-lastcall-sweep fx:4:aurora")
+    etag = call(server, "GET", "/p/s3/current.gif")[1].get("ETag")
+    board = FakeBoard(server, panel="s3", etag=etag, slots=holding)
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] >= 1)
+    out = {}
+
+    def board_acts():
+        while True:
+            line = ctl_line(board)
+            if line.startswith("CTL drop"):
+                out["line"] = line
+                break
+        board.close()
+        time.sleep(0.3)
+        out["second"] = FakeBoard(server, panel="s3", etag=etag, slots=holding.replace(
+            "gif:2:1-lastcall-particles gif:3:2-lastcall-sweep fx:4:aurora",
+            "gif:2:2-lastcall-sweep fx:3:aurora"))
+
+    t = threading.Thread(target=board_acts)
+    t.start()
+    status, _, body = jcall(server, "DELETE", "/p/s3/gifs/1-lastcall-particles?wait=10")
+    if status != 200:
+        board.close()  # no drop is coming: end the board thread's read
+    t.join()
+    assert status == 200, body
+    try:
+        assert out["line"] == "CTL drop 1-lastcall-particles"
+        assert body["landed"] is True and body["managed"] is False
+        unmanaged = jcall(server, "GET", "/p/s3/gifs")[2]["unmanaged"]
+        assert [u["name"] for u in unmanaged] == ["2-lastcall-sweep"]
+    finally:
+        out["second"].close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] == 0)
+
+
+
 def test_a_slot_needs_a_board_holding_the_stream(server):
     """Nothing to relay `pull` to is a 409 — but the file is stored, so the
     same POST once the board is back is all it takes."""
@@ -3113,16 +3154,13 @@ def check_examples_are_honest(server):
         if isinstance(body.get("preset"), str):
             assert body["preset"] in presets, row
 
-    # The S3 cannot take flash slots: its firmware has no pull/drop, so the
-    # examples say so instead of offering an install that would 202 forever.
+    # Both boards take flash slots now, so the S3's examples offer installs
+    # rather than a refusal.
     titles = [sec["title"] for sec in payload["sections"]]
-    assert any("cannot be asked for" in t for t in titles)
-    assert not any("Replace what lives" in t for t in titles)
-    status, _, refused = jcall(server, "POST", "/p/s3/gifs",
-                               {"name": "nope", "pattern": "plasma"})
-    assert status == 400 and "pull/drop" in refused["error"]
+    assert any("Replace what lives" in t for t in titles)
+    assert not any("cannot be asked for" in t for t in titles)
 
-    # And the M4, which can, offers it with its real budget in the note.
+    # And the M4 offers it with its real budget in the note.
     m4 = jcall(server, "GET", "/p/m4/examples")[2]
     slots = next(sec for sec in m4["sections"] if "Replace what lives" in sec["title"])
     assert "of 12 files" in slots["note"] and "flash write" in slots["note"]

@@ -129,8 +129,8 @@ class Panel:
         # = no `stream` kind for this panel. The M4 has no frame port.
         self.stream_host = os.environ.get("STREAM_HOST_" + id.upper()) or None
         # Whether this board's firmware understands `pull`/`drop` — i.e. whether
-        # the server can replace what is on its flash over WiFi. Only the M4
-        # does; the S3's carousel is still filled over USB by scripts/sync-gifs.
+        # the server can replace what is on its flash over WiFi. Both boards
+        # do today (the S3 since its code.py gained slot_pull/slot_drop).
         # Without this the slot API would store a file, relay a line the board
         # ignores, and answer 202 forever: a refusal is the honest answer.
         self.takes_slots = takes_slots
@@ -176,7 +176,7 @@ PANELS = (
            "old", "old screen", "old display", "wall"), takes_slots=True),
     Panel("s3", "MatrixPortal S3", 64, 64, 3 * 1024 * 1024,
           ("64x64", "small", "small screen", "small display",
-           "new", "new screen", "new display")),
+           "new", "new screen", "new display"), takes_slots=True),
 )
 
 # Which panel the unscoped /current.gif and /stream aliases mean. This is the
@@ -3404,8 +3404,9 @@ def examples_for(store: Store, shows: list[dict], scenes: dict, presets: dict,
     pending = [r["name"] for r in rows if not r.get("on_board")]
     if store.panel.takes_slots:
       section("Replace what lives on the board's flash",
-              f"**Each install is a flash write of 100–700 KB**, takes 15–60 s, "
-              f"and restarts the board partway through. "
+              f"**Each install is a flash write of up to "
+              f"{store.panel.cap // 1024} KB** and takes 15–60 s"
+              f"{', and restarts the board partway through' if pid == 'm4' else ''}. "
               f"{slots.get('used_bytes', 0) // 1024} KB used of "
               f"{(slots.get('used_bytes', 0) + slots.get('free_bytes', 0)) // 1024} KB, "
               f"{len(rows)} of {slots.get('max_files', 0)} files. Ask for one "
@@ -3438,8 +3439,7 @@ def examples_for(store: Store, shows: list[dict], scenes: dict, presets: dict,
                 "that says the same thing.",
                 [ex(f"put something permanently on the {label}'s flash",
                     f"POST /p/{pid}/gifs", None,
-                    "refused: this board's firmware has no pull/drop, so its "
-                    "carousel is loaded over USB (scripts/sync-gifs.sh)")])
+                    "refused: this board's firmware has no pull/drop")])
     section("The board itself",
             "Restarting is the user's call, never a repair step taken quietly.",
             [ex(f"is the {label} up to date?", f"GET /p/{pid}/status", None,
@@ -4981,17 +4981,15 @@ class Handler(BaseHTTPRequestHandler):
     def _needs_slots(self, store: Store):
         """Refuse a flash write to a board whose firmware cannot take one.
 
-        Only the M4 understands `pull`/`drop`. Without this the server would
-        render the bake, store it, relay a line the S3 ignores and answer 202
-        forever — the exact "queued, probably fine" non-answer this API is
-        built to avoid. The S3's carousel is still filled over USB
-        (`scripts/sync-gifs.sh`).
+        Only a board whose firmware understands `pull`/`drop` qualifies.
+        Without this the server would render the bake, store it, relay a line
+        the board ignores and answer 202 forever — the exact "queued, probably
+        fine" non-answer this API is built to avoid.
         """
         if not store.panel.takes_slots:
             raise ApiError(400, f"{store.panel.id} cannot take flash slots over "
-                                f"WiFi: its firmware has no pull/drop, so its "
-                                f"carousel is loaded over USB "
-                                f"(scripts/sync-gifs.sh). Flash slots are "
+                                f"WiFi: its firmware has no pull/drop. Flash "
+                                f"slots are "
                                 f"{', '.join(p.id for p in PANELS if p.takes_slots)}")
 
     def _gif_slot(self, store: Store, leaf: str):

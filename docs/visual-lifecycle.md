@@ -22,7 +22,7 @@ sequenceDiagram
   H->>V: render + PUT /catalog/ID (.gif for both sizes, metadata, .py)
   H->>V: POST /p/m4/gifs {name, catalog}  (M4: install as a slot)
   V->>B: "pull name" on the held /stream
-  B->>V: download, reboot, X-Slots report lists it
+  B->>V: download (the M4 then reloads), X-Slots report lists it
   H->>V: PUT /presets/Name {kind: gif, name, panel: m4}
   H-->>Owner: "input on LED M4 in Apple Home in ~5 min"
   HA->>V: GET /presets (every 5 min), GET /status (every 30 s)
@@ -40,7 +40,7 @@ sequenceDiagram
 | `fx` (on-board effect) | `PUT /fx/<name>.py` | the S3's own flash, as a carousel slot | S3; on the M4 only as a baked slot (below) |
 | `live` (script) | `PUT /live/<id>.py` | the server; rendered and streamed to the frame port | S3 (the M4 has no frame port) |
 | catalog piece | `PUT /catalog/<id>.gif` + `PUT /catalog/<id>` + `PUT /catalog/<id>.py` | the server's library, one asset per panel | both; showing one is a bake (one flash write) |
-| M4 slot (`gif`) | `POST /p/m4/gifs` from a catalog piece or a bake of a live script, a pattern or (0.20.0) an effect, fitted to 64×32 | the M4's flash. The server owns it: the budget is the board's own free space, max 12 files | M4 |
+| slot (`gif`) | `POST /p/<panel>/gifs` from a catalog piece or a bake of a live script, a pattern or (0.20.0) an effect, fitted to the panel | that board's flash. The server owns it: the budget is the board's own free space, max 12 files | both |
 | preset | `PUT /presets/<Name>` | the server; a named show spec, optionally pinned to a panel | the panel it's pinned to, or both |
 
 Hermes, the web UI (knob sheet, Slots tab) and the API all write the same
@@ -216,14 +216,15 @@ server answers `200` once the board reports the change.
 
 ## Limits
 
-- **M4 full**: 12 files, or not enough `free_bytes`. Hermes then shows the
+- **Slots full**: 12 files, or not enough `free_bytes`. Hermes then shows the
   piece as a catalog bake (not an input) and asks what to drop. It never
   drops a slot on its own.
 - **Slot names**: an install under an existing name replaces that slot
-  silently. Hermes checks `GET /p/m4/gifs` first.
+  silently. Hermes checks `GET /p/<panel>/gifs` first.
 - **M4 firmware 0.15.0** keeps the slot *number* across a slot change, so
   adding or dropping a file that sorts before the current one moves the
   panel. Keep-by-name returns only after on-board heap measurement (TODO 17).
+  The S3 already keeps its slot by path.
 
 ## When a new visual doesn't show up
 
@@ -233,7 +234,7 @@ Work down the chain; the first step that's wrong is the cause.
 S=http://127.0.0.1:18080   # kubectl port-forward -n visuals svc/led-visualsgen 18080:8080
 curl -s $S/catalog/<id> | jq '{assets}'                     # both "m4" and "s3"?
 curl -s $S/presets | jq '.presets["<Name>"]'                # exists, right kind, right panel?
-curl -s $S/p/m4/gifs | jq '.slots[] | {name, on_board}'     # M4: slot on the board?
+curl -s $S/p/m4/gifs | jq '.slots[] | {name, on_board}'     # slot on the board? (or p/s3)
 curl -s $S/p/s3/status | jq '{current, now: .now.key}'      # what the board says it plays
 ```
 

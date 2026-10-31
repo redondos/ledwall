@@ -75,10 +75,9 @@
   e.g. `screen /dev/cu.usbmodem101 115200`. The data channel enumerates as the
   second port (`…103`). The S3 intentionally exposes only its data CDC port;
   see its USB endpoint constraint above.
-- **Change the playlist**: on the S3, `scripts/sync-gifs.sh` (replaces `/gifs/`,
-  keeps the remembered carousel position); on the M4, the server owns `/gifs`
-  — the Slots tab, `POST /p/m4/gifs`, `DELETE /p/m4/gifs/<name>`, and the
-  script refuses that board. The serial console prints
+- **Change the playlist**: the server owns `/gifs` on both boards — the Slots
+  tab, `POST /p/<panel>/gifs`, `DELETE /p/<panel>/gifs/<name>` (the board must
+  be on wall power and holding its stream). The serial console prints
   `gif: carousel = …` / `gif: playing /gifs/NAME.gif` on every switch.
 - **Force a carousel position without pressing buttons** (handy for testing):
   on the console port, Ctrl-C into the REPL, then
@@ -114,7 +113,6 @@
 - **Watch server mode**: every `srv:` line on the console — `srv: new gif, N
   bytes, etag …` on a fresh bake, `srv: http 503` / `srv: fetch failed …` on a
   bad fetch, `srv: … server off` when it has given up for the session.
-- **`scripts/sync-gifs.sh` on a different mount point**: set `CIRCUITPY=/Volumes/OTHER`.
 - **Flash went read-only** (after an unplug, `cp` fails with `Read-only file
   system`): see Troubleshooting — replugging does not clear it, a reset does.
 - **Restore the original weather display** (full pre-project snapshot,

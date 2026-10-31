@@ -23,12 +23,11 @@ bit-exact with no crossfade and no trail buffer.
 
 ## Switching patterns with the side buttons
 
-```sh
-scripts/sync-gifs.sh          # the S3 only: copy the whole playlist to its /gifs/
-```
-
-Then, with no Mac attached (or attached but not streaming), **UP** = next and
-**DOWN** = previous through a wrapping carousel:
+The S3's flash carries the numbered playlist above; on both boards the server
+owns `/gifs` from there on (Slots tab, `POST /p/<panel>/gifs`,
+`DELETE /p/<panel>/gifs/<name>`; it can also list and drop files it did not
+put there). With no Mac attached (or attached but not streaming), **UP** =
+next and **DOWN** = previous through a wrapping carousel:
 
 | Position | Shows |
 |---|---|
@@ -44,19 +43,15 @@ Then, with no Mac attached (or attached but not streaming), **UP** = next and
 - The position is stored in `microcontroller.nvm[2]`, so it survives
   unplugging — black included: a board you turned "off" comes back off.
   (`nvm[0]` belongs to the weather display, `nvm[1]` to the retired
-  pre-carousel firmware.) It is an *index* into the sorted carousel, so a
-  server `pull`/`drop` that adds or removes a file sorting ahead of the
-  current one leaves the panel on someone else's gif (2026-10-26). A by-name
-  fix shipped in 0.16.0–0.16.6 went back out with the rest of that firmware
-  (see "Heap fragmentation" below). Until it returns, re-`show` the gif after
-  such a change.
+  pre-carousel firmware.) On the M4 it is an *index* into the sorted
+  carousel, so a server `pull`/`drop` that adds or removes a file sorting
+  ahead of the current one leaves the panel on someone else's gif
+  (2026-10-26). A by-name fix shipped in 0.16.0–0.16.6 went back out with the
+  rest of that firmware (see "Heap fragmentation" below); until it returns,
+  re-`show` the gif after such a change. The S3 re-finds its slot by path
+  after every `pull`/`drop`, so it stays put.
 - Buttons do nothing while the bridge is streaming — the host owns the picture
   then. The remembered position returns 3 s after the stream stops.
-- `scripts/sync-gifs.sh catalog/gifs-s3/0-particles.gif …` syncs a subset to the
-  S3. The script refuses to copy more than fits and replaces the previous
-  playlist wholesale — and it refuses the M4 outright, whose `/gifs` the server
-  owns (Slots tab, `POST /p/m4/gifs`, `DELETE /p/m4/gifs/<name>`; it can also
-  list and drop files it did not put there).
 - Single-GIF layout still works: with no `/gifs/` directory the carousel is
   black → server → `/play.gif`.
 

@@ -69,7 +69,7 @@ SERVER_BASE = os.getenv("MATRIX_LED_SERVER")
 # changes WIDTH/HEIGHT can then never leave the board fetching the other
 # display's loop. The server resolves "64x32" as an alias of its `m4` id.
 SERVER_ROOT = "/p/%dx%d" % (WIDTH, HEIGHT)
-SERVER_GIF = "/server.gif"  # deliberately outside /gifs: sync-gifs.sh owns that
+SERVER_GIF = "/server.gif"  # outside /gifs: those are named slots (pull/drop)
 SERVER_TMP = "/server.gif.tmp"
 ETAG_PATH = "/server.etag"
 # Server push: the panel holds GET /stream open and the server writes one

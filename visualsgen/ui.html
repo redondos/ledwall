@@ -2268,8 +2268,9 @@
         row.appendChild(lab);
       });
     }
-    if (chosen.kind === "fx") {
-      /* The effect is square; this panel may not be. Squash keeps the whole
+    const panel = panelOf(id);
+    if (chosen.kind === "fx" && panel.height < panel.width) {
+      /* The effect is square; this panel is not. Squash keeps the whole
          picture at 2:1, crop keeps true proportions and loses the rest. */
       const lab = el("label", null, "fit");
       const fit = el("select", "fit");
@@ -2299,7 +2300,8 @@
     sec.appendChild(row);
     sec.appendChild(el("p", "note",
       "That downloads the file to the board and writes it to flash \u2014 the "
-      + "one expensive action on this page, 100-700 KB a time. It does not "
+      + "one expensive action on this page, up to " + fmtKb(panel.cap_bytes)
+      + " a time. It does not "
       + "change what is showing: play the new slot from the list above once "
       + "the board has it."));
     return sec;

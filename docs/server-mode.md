@@ -23,7 +23,7 @@ Who owns the panel, and the flash, depends only on what is plugged in:
 
 | Situation | Flash owner | What plays | Server link |
 |---|---|---|---|
-| Mac attached (USB data) | the host — `scripts/sync-gifs.sh`, `cp code.py` work | live stream when the bridge runs, otherwise `/gifs/` playlist | **off** for the whole session (one `srv:` line says so) |
+| Mac attached (USB data) | the host — `cp code.py` works | live stream when the bridge runs, otherwise `/gifs/` playlist | **off** for the whole session (one `srv:` line says so) |
 | Wall power (no host) | CircuitPython (`/` remounted writable on the first service) | the selected carousel slot (a fresh bake pulls it to the server gif) | `GET /stream` held open; between frames the panel spends one SPI round trip checking it (every 1 s), and a `NEW` line triggers one conditional GET + install. Association and the first connect happen at boot, before any frame is shown (see the warm-up note in [Troubleshooting](troubleshooting.md#troubleshooting)) |
 | Wall power, server unreachable | CircuitPython | whatever the carousel has selected — the cached `/server.gif` stays playable | reconnects on a failure ladder, 10 → 20 → 40 → 60 s (each attempt freezes the panel for the socket timeout, so a black-holed server must not be hammered); any successful connect resets it, and a stale cache gets its `NEW` immediately on connect |
 
@@ -57,8 +57,8 @@ then renamed over `/server.gif` and the new etag
 persisted. Anything that does not add up deletes the temp file and leaves the
 previous loop playing.
 
-Artifacts the device writes, all outside `/gifs/` so `scripts/sync-gifs.sh` and the
-buttons keep their existing meaning:
+Artifacts the device writes for the served loop, all outside `/gifs/` (the
+named slots `pull`/`drop` manage) so the buttons keep their existing meaning:
 
 | Path | Contents |
 |---|---|

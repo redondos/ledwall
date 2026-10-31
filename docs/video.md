@@ -215,8 +215,10 @@ had one [flash-corruption incident](../HANDOFF.md). Prefer `--video`.
 
 ```sh
 uv run ledwall --video clip.mp4 --video-fit cover --video-punch \
-    --gif catalog/gifs/5-clip.gif --gif-fps 20 --seconds 4 --gif-colors 64
-scripts/sync-gifs.sh
+    --gif clip.gif --gif-fps 20 --seconds 4 --gif-colors 64
+curl -X PUT --data-binary @clip.gif -H 'Content-Type: image/gif' \
+    http://192.0.2.159:8080/catalog/clip.gif
+curl -X POST -d '{"name":"clip","catalog":"clip"}' http://192.0.2.159:8080/p/s3/gifs
 ```
 
 Footage has no natural loop, so the tail crossfades into the opening frames

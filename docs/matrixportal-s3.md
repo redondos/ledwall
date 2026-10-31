@@ -48,9 +48,8 @@ Chromatik project are unchanged. The S3 has parallel assets:
    boards/matrixportal-s3/deploy.sh deploy
    cp boards/matrixportal-s3/settings.toml.example /Volumes/CIRCUITPY/settings.toml
    # edit settings.toml: fill WiFi credentials; MATRIX_LED_SERVER is optional
-   scripts/sync-gifs.sh
    diskutil unmount /Volumes/CIRCUITPY
-   # press RESET once
+   # press RESET once; on wall power, fill /gifs from the web UI's Slots tab
    ```
 
 `boards/matrixportal-s3/code.py` is a separate 64×64 build. It uses the S3's native

@@ -81,7 +81,7 @@ case "$MODE" in
     sync
     echo "[s3] code, boot configuration, fx effects and native-Wi-Fi libraries deployed"
     echo "[s3] copy boards/matrixportal-s3/settings.toml.example to $DEST/settings.toml and fill credentials"
-    echo "[s3] install the board-matched 64x64 loops with: CIRCUITPY=$DEST scripts/sync-gifs.sh"
+    echo "[s3] on wall power, fill /gifs from the web UI's Slots tab (POST /p/s3/gifs)"
     echo "[s3] eject $DEST, then press RESET once (or: $0 restart) so boot.py applies"
     ;;
 

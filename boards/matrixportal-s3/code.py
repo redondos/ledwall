@@ -30,7 +30,9 @@
 #             bytes, server ticks.
 #   Remote switching: TCP MATRIX_CTL_PORT (5002), one line per connection -
 #             list | status | next | prev | slot N | fx NAME | gif NAME |
-#             black | server - replies "ok ..." or "err ...". See ctl_poll.
+#             black | server | pull NAME | drop NAME - replies "ok ..." or
+#             "err ...". See ctl_poll. pull/drop replace /gifs/NAME.gif from
+#             the server's <root>/gifs/NAME.gif (stream_service drains them).
 #
 # Stream protocol (host -> usb_cdc.data, or tcp to MATRIX_STREAM_PORT),
 # 8-byte header + payload:
@@ -104,7 +106,7 @@ SERVER_BASE = os.getenv("MATRIX_LED_SERVER")
 # changes WIDTH/HEIGHT can then never leave the board fetching the other
 # display's loop. The server resolves "64x64" as an alias of its `s3` id.
 SERVER_ROOT = "/p/%dx%d" % (WIDTH, HEIGHT)
-SERVER_GIF = "/server.gif"  # deliberately outside /gifs: sync-gifs.sh owns that
+SERVER_GIF = "/server.gif"  # outside /gifs: those are named slots (pull/drop)
 SERVER_TMP = "/server.gif.tmp"
 ETAG_PATH = "/server.etag"
 # Cloudflare Access service token, for polling the public server name from
@@ -329,6 +331,11 @@ srv_next = 0.0  # next service tick: STREAM_CHECK_S, or the retry ladder
 srv_got_new = False  # a NEW line arrived: a bake waits on /current.gif
 srv_got_ctl = False  # a CTL line set ctl_target: the carousel must move
 srv_got_bye = False  # the server closed its 10-minute cap
+slot_queue = []  # ("pull"|"drop", name) relayed by the server, drained by
+#   stream_service where the open gif can be handed back first
+slot_error = None  # why the last pull or drop did not take, sent on connect
+#   as X-Slot-Error: from the server a refused pull and a lost one look
+#   identical otherwise. Cleared by the next one that works.
 srv_rxbuf = bytearray(256)
 srv_rxmv = memoryview(srv_rxbuf)
 srv_line = bytearray(96)  # current partial event line
@@ -780,6 +787,163 @@ def srv_fetch(release=None, may_install=True):
     return True
 
 
+def slot_name_ok(name):
+    """A slot name the server would accept: lowercase, digits, dashes, <= 24.
+
+    Checked on the board too, because this one becomes a filename under
+    /gifs: a relayed `..` or a slash must never reach open().
+    """
+    if not 1 <= len(name) <= 24:
+        return False
+    for ch in name:
+        if not (("a" <= ch <= "z") or ("0" <= ch <= "9") or ch == "-"):
+            return False
+    return name[0] != "-"
+
+
+def slot_path(name):
+    return "%s/%s.gif" % (GIF_DIR, name)
+
+
+def slot_fail(why):
+    """Record and print why a slot command did not take: printed for a
+    console that may not be attached, kept for the X-Slot-Error header that
+    reaches the server either way."""
+    global slot_error
+    slot_error = why[:96]
+    print("srv: %s" % why)
+
+
+def slot_pull(name, release=None):
+    """Fetch one named slot into /gifs. True when the file changed.
+
+    The same shape as srv_fetch, against <SERVER_ROOT>/gifs/<name>.gif:
+    stream to a .tmp, check the GIF magic and the length, then rename.
+    `release` closes the playing gif first, because replacing a file the
+    decoder is reading is how FAT corruption happens.
+    """
+    global slot_error
+    url = SERVER_BASE.rstrip("/") + SERVER_ROOT + "/gifs/" + name + ".gif"
+    tmp = slot_path(name) + ".tmp"
+    resp = None
+    got = 0
+    length = 0
+    bad = False
+    try:
+        resp = srv_session.get(url, headers={"Accept": "image/gif"},
+                               timeout=SRV_TIMEOUT_S)
+        if resp.status_code != 200:
+            slot_fail("slot %s http %d" % (name, resp.status_code))
+            resp.close()
+            return False
+        length = int(resp.headers.get("content-length") or 0)
+        if not 0 < length <= MAX_GIF_BYTES:
+            slot_fail("refusing %d bytes for slot %s" % (length, name))
+            resp.close()
+            return False
+        fs = srv_flash_state()
+        if fs is not None and length > fs[0] - 8192:
+            slot_fail("slot %s needs %d, only %d free" % (name, length, fs[0]))
+            resp.close()
+            return False
+        if release is not None:
+            release()  # from here on we write
+        try:
+            os.mkdir(GIF_DIR)
+        except OSError:
+            pass  # already there, the normal case
+        head = b""
+        with open(tmp, "wb") as out:
+            for part in resp.iter_content(1024):
+                if len(head) < 6:
+                    head += part[:6 - len(head)]
+                    if len(head) == 6 and head not in (b"GIF87a", b"GIF89a"):
+                        bad = True
+                        break
+                got += len(part)
+                if got > length:
+                    bad = True
+                    break
+                out.write(part)
+        resp.close()
+    except Exception as err:  # noqa: BLE001 - as srv_fetch: a network fault
+        #   may cost one slot install, never the panel
+        if resp is not None:
+            resp.close()
+        slot_fail("slot %s failed (%s)" % (name, err))
+        bad = True
+    finally:
+        gc.collect()
+    if bad or got != length:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        slot_fail("slot %s not installed (%d of %d bytes)" % (name, got, length))
+        return False
+    try:
+        try:
+            os.remove(slot_path(name))
+        except OSError:
+            pass
+        os.rename(tmp, slot_path(name))
+    except OSError as err:
+        slot_fail("cannot install slot %s (%s)" % (name, err))
+        return False
+    slot_error = None  # installed: whatever went wrong before is history
+    print("srv: slot %s installed, %d bytes" % (name, length))
+    return True
+
+
+def slot_drop(name, release=None):
+    """Remove one named slot. True when a file went away."""
+    global slot_error
+    if release is not None:
+        release()
+    try:
+        os.remove(slot_path(name))
+    except OSError:
+        slot_fail("slot %s was not there" % name)
+        return False
+    slot_error = None
+    print("srv: slot %s removed" % name)
+    return True
+
+
+def slot_drain(release=None):
+    """Run the queued pull/drop commands. True when /gifs changed.
+
+    Called from stream_service, where the caller can hand back an open gif.
+    Adding or removing a file shifts every carousel index after it, so the
+    selection follows the slot it was on by path: otherwise a running effect
+    would be reported (X-Slots `*`) and stepped from as its neighbour.
+    """
+    global selected
+    before = build_slots()
+    was = before[selected % len(before)]
+    changed = False
+    while slot_queue:
+        verb, name = slot_queue.pop(0)
+        if verb == "pull":
+            ok = slot_pull(name, release)
+            if not ok and slot_error and "not installed" in slot_error:
+                # A short read is worth exactly one more go: the file is
+                # stored on the server and the carousel is already interrupted.
+                print("srv: slot %s short; one retry" % name)
+                ok = slot_pull(name, release)
+            changed = ok or changed
+        else:
+            changed = slot_drop(name, release) or changed
+    if changed:
+        after = build_slots()
+        if was in after:
+            selected = after.index(was)
+        else:
+            selected %= len(after)  # its file went: the next one takes over
+        remember(selected)
+    return changed
+
+
 def stream_line(line):
     """One event line from /stream. PING is pure liveness (srv_last_rx was
     already fed); NEW means a bake waits on /current.gif; BYE is the server's
@@ -869,6 +1033,10 @@ def stream_connect():
         # Sticky knob overrides (fx/README.md), empty after a reboot: the
         # server's mirror follows this header, not its last relayed click.
         req += "X-Knobs: %s\r\n" % knobs_report()
+        if slot_error:
+            # Why the last pull or drop did not take; cleared by the next
+            # one that works, so it never outlives the problem.
+            req += "X-Slot-Error: %s\r\n" % slot_error
         if srv_etag and srv_gif_present():
             req += "If-None-Match: %s\r\n" % srv_etag
         sk.send(bytes(req + "\r\n", "utf-8"))
@@ -1021,6 +1189,24 @@ def stream_service(release=None):
     elif srv_got_bye:
         srv_got_bye = False
         stream_close("server cap")
+        srv_next = time.monotonic()
+    elif slot_queue:
+        # A pull or a drop. Drained here because the caller can hand back the
+        # open gif; then reconnect so the next X-Slots reports the new set,
+        # which is the server's only evidence the command landed. The M4
+        # reloads afterwards because downloads fragment its 192 KB heap; the
+        # S3 has 2 MB of PSRAM, so it carries on in place.
+        changed = False
+        if may_install:
+            changed = slot_drain(release)
+        else:
+            # Host-owned flash: refuse the batch outright rather than hold
+            # it, so the error reaches the server on the reconnect below.
+            for verb, name in slot_queue:
+                slot_fail("slot %s %s refused: flash is host-owned (USB)"
+                          % (verb, name))
+            slot_queue.clear()
+        stream_close("slots changed" if changed else "slot command")
         srv_next = time.monotonic()
     elif srv_got_ctl:
         # The carousel is about to move (the caller consumes the flag); drop
@@ -1324,6 +1510,19 @@ def ctl_apply(line):
         return knob_unset(words[1], words[2] if len(words) == 3 else None)
     if cmd == "knobs":
         return "ok " + knobs_line()
+    if cmd in ("pull", "drop"):
+        if len(words) != 2:
+            return "err %s wants a slot name" % cmd
+        name = words[1]
+        if not slot_name_ok(name):
+            return "err %s is not a slot name" % name[:24]
+        # Queued, not done here: both touch the flash, and the carousel may
+        # have the very file open through gifio. stream_service drains the
+        # queue where it can hand the file back first, exactly as a NEW bake
+        # does. The carousel is left alone: installing is not showing.
+        if (cmd, name) not in slot_queue:
+            slot_queue.append((cmd, name))
+        return "ok %s %s queued" % (cmd, name)
     if cmd == "next":
         ctl_target = (selected + 1) % len(slots)
     elif cmd == "prev":
@@ -1349,7 +1548,8 @@ def ctl_apply(line):
             return "err no such %s: %s" % (cmd, want)
     else:
         return ("err unknown; try list|status|next|prev|slot N|fx NAME|gif NAME|"
-                "black|server|set FX KEY VALUE|unset FX [KEY]|knobs")
+                "black|server|set FX KEY VALUE|unset FX [KEY]|knobs|"
+                "pull NAME|drop NAME")
     return "ok %d %s" % (ctl_target, slot_name(slots[ctl_target]))
 
 
@@ -1936,7 +2136,7 @@ def gif_mode():
                         break
                     stream_service(release_slot)
                     if open_gif_released:
-                        print("gif: new server gif")
+                        print("gif: released for a flash write")
                         break
                     if srv_ctl_take():
                         step = 3
