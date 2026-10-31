@@ -352,12 +352,13 @@ class FxSource:
         self.sim = fxsim.Sim(name, default_fps=fps, knobs=knobs or {})
         self.sim.clock.dt = 1.0 / fps
         self.knobs = self.sim.knobs
-        self.values = dict(knobs or {})
+        self.values = fxsim.knob_settings(self.knobs, knobs or {})
         self.fps = None
 
     def set(self, key: str, value):
         v = self.sim.set(key, value)
-        self.values[key] = v
+        if self.knobs[key]["type"] != "event":  # a fire is not a setting
+            self.values[key] = v
         return v
 
     def frame(self, t: float) -> np.ndarray:

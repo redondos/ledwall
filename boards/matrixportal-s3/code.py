@@ -365,7 +365,7 @@ fw_error = None  # why the last self-update did not install, sent on connect
 #   the network while the panel kept playing.
 srv_rxbuf = bytearray(256)
 srv_rxmv = memoryview(srv_rxbuf)
-srv_line = bytearray(96)  # current partial event line
+srv_line = bytearray(192)  # current partial event line (a CTL may carry text)
 srv_line_len = 0
 
 
@@ -1539,7 +1539,7 @@ def tcp_listen():
 ctl_state = 0  # 0 = unbound, 1 = listening, -1 = off for this session
 ctl_listener = None
 ctl_target = None  # slot index chosen by the last accepted command
-ctl_buf = bytearray(128)
+ctl_buf = bytearray(192)  # one command line; text knob values ride in it
 
 
 def ctl_listen():
@@ -1594,17 +1594,41 @@ def slot_kind(path):
 # live by `set` while it runs, reported to the server as X-Knobs on every
 # stream connect so its UI mirrors this board rather than the last click.
 # Schema and scopes: fx/README.md "Knobs". fx_live is the running effect's
-# record (see open_fx) or None.
+# record (see open_fx) or None. fx_fire holds `fire` events for an effect
+# that is not running yet, {name: [(KEY, VALUE)]}, fired once when it opens:
+# a scene step sends the event right behind the `fx NAME` that starts it.
 fx_knobs = {}
 fx_live = None
+fx_fire = {}
+FIRE_QUEUE = 4  # per effect; older queued events give way
+
+
+def knob_kind(mod, key):
+    """`num`, `str`, `enum` or `event`, read off the KNOBS row's shape:
+    (min, max, step, scope, help) is a number, (max, "str", help) text,
+    (options, "enum"|"event", help) a choice or a one-shot event. KeyError /
+    AttributeError = no such knob."""
+    row = mod.KNOBS[key]
+    return row[1] if len(row) == 3 else "num"
 
 
 def knob_coerce(mod, key, raw):
     """Clamp into the KNOBS range and cast to the default's type. Snapping
     to the step is the server's job (ledwall.fxsim.knob_coerce): doing it
-    here in float32 turned `set SPEED 3` into 3.000001. KeyError /
-    AttributeError = no such knob; ValueError = not a number."""
-    lo, hi = mod.KNOBS[key][:2]
+    here in float32 turned `set SPEED 3` into 3.000001. Text and choices
+    pass through checked, never altered. KeyError / AttributeError = no such
+    knob; ValueError = a value the row refuses."""
+    row = mod.KNOBS[key]
+    if len(row) == 3:
+        raw = str(raw)
+        if row[1] == "str":
+            if len(raw) > row[0]:
+                raise ValueError("longer than %d" % row[0])
+            return raw
+        if raw not in row[0]:
+            raise ValueError("not one of %s" % " ".join(row[0]))
+        return raw
+    lo, hi = row[:2]
     v = min(hi, max(lo, float(raw)))
     if isinstance(getattr(mod, key), int):
         return int(round(v))
@@ -1612,12 +1636,14 @@ def knob_coerce(mod, key, raw):
 
 
 def knob_apply(fx, key, value):
-    """Set a global on the running effect and do what its scope costs."""
+    """Set a global on the running effect and do what its scope costs.
+    Text and choices are read every frame: frame scope, nothing to redo."""
     mod = fx[4]
     if key not in fx[7]:
         fx[7][key] = getattr(mod, key)  # the default, for unset
     setattr(mod, key, value)
-    scope = mod.KNOBS[key][3]
+    row = mod.KNOBS[key]
+    scope = row[3] if len(row) == 5 else "frame"
     if scope == "palette":
         mod.palette(fx[5])  # the live Palette: next refresh shows it
     elif scope == "start":
@@ -1626,16 +1652,29 @@ def knob_apply(fx, key, value):
         fx[2] = mod.start(fx[6])
 
 
+def fx_names():
+    return [slot_name(p) for p in build_slots() if is_fx(p)]
+
+
 def knob_set(name, key, raw):
-    if name not in [slot_name(p) for p in build_slots() if is_fx(p)]:
+    if name not in fx_names():
         return "err no such fx: %s" % name
     if fx_live is not None and fx_live[0] == name:
+        mod = fx_live[4]
         try:
-            value = knob_coerce(fx_live[4], key, raw)
+            if knob_kind(mod, key) == "event":
+                return "err %s %s is an event; use fire" % (name, key)
+            value = knob_coerce(mod, key, raw)
         except (KeyError, AttributeError):
             return "err %s has no knob %s" % (name, key)
-        except ValueError:
-            return "err %s is not a number" % raw
+        except ValueError as err:
+            return "err %s %s=%s refused: %s" % (name, key, raw[:24], err)
+        if value == getattr(mod, key):
+            # Nothing to redo: a scene step re-sends every knob it carries,
+            # and a start-scope knob would rebuild the state for the same
+            # value (blink_eye: ~15 s with the panel frozen, 2026-10-31).
+            fx_knobs.setdefault(name, {})[key] = value
+            return "ok set %s %s %s (unchanged)" % (name, key, value)
         try:
             knob_apply(fx_live, key, value)
         except Exception as err:  # palette()/start() with this value: stays unset
@@ -1647,6 +1686,37 @@ def knob_set(name, key, raw):
     # if the effect has no such knob).
     fx_knobs.setdefault(name, {})[key] = raw
     return "ok set %s %s %s (applies when it runs)" % (name, key, raw)
+
+
+def knob_fire(name, key, raw):
+    """`fire NAME KEY VALUE`: one event, delivered as state.event(KEY, VALUE)
+    every time, the same value included. Never sticky, never reported."""
+    if name not in fx_names():
+        return "err no such fx: %s" % name
+    if fx_live is None or fx_live[0] != name:
+        q = fx_fire.setdefault(name, [])
+        q.append((key, raw))
+        if len(q) > FIRE_QUEUE:
+            q.pop(0)
+        return "ok fire %s %s %s (when it runs)" % (name, key, raw)
+    return fire_now(fx_live, key, raw)
+
+
+def fire_now(fx, key, raw):
+    mod = fx[4]
+    try:
+        if knob_kind(mod, key) != "event":
+            return "err %s %s is not an event" % (fx[0], key)
+        value = knob_coerce(mod, key, raw)
+    except (KeyError, AttributeError):
+        return "err %s has no event %s" % (fx[0], key)
+    except ValueError as err:
+        return "err %s %s=%s refused: %s" % (fx[0], key, raw[:24], err)
+    try:
+        fx[2].event(key, value)
+    except Exception as err:  # the effect keeps running; the event is lost
+        return "err %s %s %s failed: %r" % (fx[0], key, value, err)
+    return "ok fire %s %s %s" % (fx[0], key, value)
 
 
 def knob_unset(name, key):
@@ -1667,19 +1737,26 @@ def knob_unset(name, key):
 
 
 def knobs_line():
-    """The running effect's knobs as KEY=VALUE words, or `none`."""
+    """The running effect's knobs as KEY=VALUE words, or `none`. Events have
+    no value to show."""
     if fx_live is None:
         return "none running"
     mod = fx_live[4]
-    keys = list(getattr(mod, "KNOBS", {}))
+    keys = [k for k in getattr(mod, "KNOBS", {}) if knob_kind(mod, k) != "event"]
     if not keys:
         return "%s has no knobs" % fx_live[0]
-    return "%s %s" % (fx_live[0], " ".join("%s=%s" % (k, getattr(mod, k)) for k in keys))
+    return "%s %s" % (fx_live[0], " ".join("%s=%s" % (k, knob_word(getattr(mod, k))) for k in keys))
+
+
+def knob_word(v):
+    """A value as one header word: text knobs may hold spaces, so `%` and
+    space are percent-encoded (the server unquotes; numbers pass as is)."""
+    return str(v).replace("%", "%25").replace(" ", "%20")
 
 
 def knobs_report():
     """Every sticky override as `fx.KEY=value` words: the X-Knobs header."""
-    return " ".join("%s.%s=%s" % (n, k, v)
+    return " ".join("%s.%s=%s" % (n, k, knob_word(v))
                     for n in fx_knobs for k, v in fx_knobs[n].items())
 
 
@@ -1709,10 +1786,13 @@ def ctl_apply(line):
     if cmd == "status":
         return "ok slot %d %s | %s | stream %s" % (selected, slot_name(slots[selected % len(slots)]),
                                                     status_line().strip(), stream_report)
-    if cmd == "set":
-        if len(words) != 4:
-            return "err set wants FX KEY VALUE"
-        return knob_set(words[1], words[2], words[3])
+    if cmd in ("set", "fire"):
+        # The value is the rest of the line: a text knob may hold spaces.
+        parts = line.strip().split(None, 3)
+        if len(parts) < 3:
+            return "err %s wants FX KEY VALUE" % cmd
+        return (knob_set if cmd == "set" else knob_fire)(
+            parts[1], parts[2], parts[3] if len(parts) == 4 else "")
     if cmd == "unset":
         if len(words) not in (2, 3):
             return "err unset wants FX [KEY]"
@@ -1768,8 +1848,8 @@ def ctl_apply(line):
             return "err no such %s: %s" % (cmd, want)
     else:
         return ("err unknown; try list|status|next|prev|slot N|fx NAME|gif NAME|"
-                "black|server|set FX KEY VALUE|unset FX [KEY]|knobs|"
-                "pull NAME|drop NAME|reload|reboot|update")
+                "black|server|set FX KEY VALUE|fire FX KEY VALUE|unset FX [KEY]|"
+                "knobs|pull NAME|drop NAME|reload|reboot|update")
     return "ok %d %s" % (ctl_target, slot_name(slots[ctl_target]))
 
 
@@ -2145,6 +2225,8 @@ def open_fx(path):
             # still be raw text, so coerce (and drop what the module rejects).
             for key in list(ov):
                 try:
+                    if knob_kind(mod, key) == "event":
+                        raise ValueError("an event; fire it")
                     ov[key] = knob_coerce(mod, key, ov[key])
                     defaults[key] = getattr(mod, key)
                     setattr(mod, key, ov[key])
@@ -2171,6 +2253,8 @@ def open_fx(path):
     # A list, not a tuple: a start-scope knob replaces [2] while it runs.
     # [7] holds the defaults of knobs `set` has touched, for `unset`.
     fx_live = [name, bmp, state, delay, mod, pal, size, defaults]
+    for key, raw in fx_fire.pop(name, ()):
+        print("fx: queued %s" % fire_now(fx_live, key, raw))
     return fx_live
 
 
@@ -2328,14 +2412,21 @@ def gif_mode():
             else:
                 while True:
                     step = run_fx(fx)
-                    if step != 2:
-                        break
-                    stream_service()
-                    if srv_jump:
-                        break
-                    if srv_ctl_take():
+                    if step == 2:
+                        stream_service()
+                        if srv_jump:
+                            break
+                        if not srv_ctl_take():
+                            continue
                         step = 3
-                        break
+                    if step == 3 and ctl_target == selected:
+                        # Asked for what is already playing (every scene
+                        # step sends `fx NAME`): keep the state rather than
+                        # pay open_fx again. The stream still reconnects, so
+                        # the server sees its fresh X-Slots and calls it landed.
+                        print("fx: %s already playing" % fx[0])
+                        continue
+                    break
                 close_fx(fx)
                 if step == 0:
                     print("fx: stream data arrived")
@@ -2357,15 +2448,18 @@ def gif_mode():
             else:
                 while True:
                     step = run_gif(open_gif_obj)
-                    if step != 2:
-                        break
-                    stream_service(release_slot)
-                    if open_gif_released:
-                        print("gif: released for a flash write")
-                        break
-                    if srv_ctl_take():
+                    if step == 2:
+                        stream_service(release_slot)
+                        if open_gif_released:
+                            print("gif: released for a flash write")
+                            break
+                        if not srv_ctl_take():
+                            continue
                         step = 3
-                        break
+                    if step == 3 and ctl_target == selected:
+                        print("gif: %s already playing" % slot_name(path))
+                        continue
+                    break
                 if open_gif_obj is not None:
                     close_gif(open_gif_obj)
                     open_gif_obj = None

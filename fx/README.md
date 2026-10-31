@@ -115,22 +115,34 @@ v1 squared both the field and the palette and read as black (mean 0.4).
 
 ## Knobs: what the UI exposes
 
-Every tunable the effect wants on a slider is a module-level global with a
-row in `KNOBS`. Nothing else is exposed; the UI, the server, the simulator
-and the board all read this one dict. Types are inferred from the default
-(`int` or `float`; tuples and bools cannot be knobs).
+Every tunable the effect wants in the UI is a row in `KNOBS`. Nothing else
+is exposed; the UI, the server, the simulator and the board all read this
+one dict. Four row shapes, told apart by length and the second field:
 
 ```python
+PEAK = 180
+SEQ = "kiss:2 bite"
+MOOD = "calm"
+
 KNOBS = {
-    # KEY: (min, max, step, scope, help) — the default is the global itself
+    # a number: (min, max, step, scope, help); int or float from the default
     "PEAK":  (40, 255, 5, "palette", "brightest channel value"),
-    "GAMMA": (1.0, 2.5, 0.1, "palette", "level curve; higher = darker floor"),
     "DAMP":  (0.95, 0.999, 0.001, "frame", "energy kept per step"),
-    "SIZE_X": (1, 4, 1, "start", "...needs the state rebuilt"),
+    # text: (max length, "str", help); a str global, read every frame
+    "SEQ":   (80, "str", "gestures in order, NAME[:SECONDS] separated by spaces"),
+    # a choice: (options, "enum", help); a str global, one of the options
+    "MOOD":  (("calm", "busy"), "enum", "how restless it is"),
+    # an event: (options, "event", help); no global, see below
+    "GESTURE": (("kiss", "laugh", "bite"), "event", "play one gesture now"),
 }
 ```
 
-`scope` tells the board what a change costs, and so what it must redo:
+Text is printable ASCII, at most 100 characters (it rides one control line
+to the board), trimmed of surrounding spaces. Options are single words of
+1–24 characters. Bools and tuples cannot be knobs.
+
+`scope` tells the board what a number's change costs, and so what it must
+redo; text and choices are always `frame` scope:
 
 | scope | the global is read… | after `set` the board… |
 |---|---|---|
@@ -138,26 +150,111 @@ KNOBS = {
 | `palette` | inside `palette()` only | calls `palette(pal)` again on the live Palette (one pass over 256 entries) |
 | `start` | inside `start()` / `__init__` | rebuilds the state with `start(SIZE)` (a full reallocation; keep these few) |
 
+A `set` to the value the effect already has does nothing at all, whatever
+the scope: a scene step re-sends every knob it carries.
+
 A knob in `frame` scope must therefore be read from the module global on
 every frame — don't copy it into `self` in `__init__` (that silently makes
 it `start` scope, and the test for it will fail). Keep ranges honest: the
-whole slider should produce something you'd leave on. The test sets each
-knob to its `min` and `max` and requires `frame()` to keep returning valid
-indices, so a range that overflows the palette (`uint8[:] = …` raises on
-values outside 0..255) fails here, not on the panel.
+whole slider should produce something you'd leave on. The tests and the
+server's push check run each knob at its `min` and `max`, every choice, the
+empty text and a full-length run of junk text, and fire every event twice in
+a row; `frame()` has to keep returning valid indices through all of it, so a
+range that overflows the palette (`uint8[:] = …` raises on values outside
+0..255) or a sequence parser that chokes on a typo fails here, not on the
+panel.
 
 Changes are **sticky until the board reboots**: `code.py` keeps the
 overrides per effect and re-applies them each time the slot opens, and
 reports them back to the server (`X-Knobs:` on the stream request) so the
 UI shows the real state. `unset NAME` restores the module's defaults.
 
+### Events: one-shot actions
+
+An event is not a setting. It has no global and no current value; the
+board never remembers it and the UI shows its options as buttons. Each
+`fire` calls the state's `event(KEY, VALUE)` — every time, the same value
+included, so a scene can play the same gesture in two steps running. An
+effect that declares an event must give its state that method (the
+simulator refuses one that does not):
+
+```python
+class State:
+    def event(self, key, value):
+        if key == "GESTURE":
+            self.gesture, self.gesture_t = value, time.monotonic()
+```
+
+Keep `event()` cheap — set a target and a start time, and let `frame()`
+animate towards it. A `fire` for an effect that is not running yet waits
+(the last 4) and is delivered right after its `start()`: a scene step's
+gesture is sent just behind the `fx NAME` that opens it.
+
+### Keeping a knob change cheap
+
+On the board, plain Python costs tens of µs per element touched and a
+whole-grid ulab op costs 1–5 ms (`docs/fx.md`). A `start()` that fills
+grids pixel by pixel therefore takes seconds, and **a `start`-scope knob
+pays it on every change, with the panel frozen**: `blink_eye` (on the
+server) builds its lids and iris in per-pixel loops, ~43,000 element
+writes, and every `PUPIL` change froze the eye for ~15 s. Two steps fix it:
+
+1. **Split what the knob changes from what it does not, and keep the rest.**
+   The iris depends on `PUPIL` only through `t = (r - P) / (R - P)`; the
+   distance `r` and the stripe angle do not. Build those grids once in
+   `start()`, as whole-array ops (coordinate rows and columns broadcast,
+   as aurora does), not pixel loops.
+2. **Rebuild the dependent part with whole-grid ops, lazily, and declare
+   the knob `frame` scope.** `frame()` compares the global with the value
+   it last built for and rebuilds once when it moved: a dozen ulab ops,
+   a few tens of ms on one frame, instead of a full `start()`:
+
+```python
+def iris_grids(self):            # in start(): PUPIL-independent, once
+    dx = np.linspace(0.5 - ccx, w - 0.5 - ccx, w).reshape((1, w))
+    dy = np.linspace(0.5 - ccy, h - 0.5 - ccy, h).reshape((h, 1))
+    X = np.zeros((h, w), dtype=np.float) + dx
+    Y = np.zeros((h, w), dtype=np.float) + dy
+    self.R = np.sqrt(X * X + Y * Y)
+    th = np.arctan2(Y, X)
+    self.A = th * 13.0 + 3.0 * np.sin(th * 5.0)
+    self.INV = np.where(self.R > IRIS_R, 1.0, 0.0)
+
+def build_iris(self):            # the PUPIL-dependent part, whole grids
+    P = float(PUPIL)
+    self.pupil = PUPIL
+    t = (self.R - P) * (1.0 / (IRIS_R - P))
+    st = 0.5 + 0.5 * np.sin(self.A + t * 4.0)
+    lev = (0.55 + 0.45 * (1.0 - t)) * (0.7 + 0.3 * st)
+    lev = lev * np.where(t > 0.78, 0.62, 1.0)
+    self.IR = (64.0 + 63.0 * lev) * np.where(self.R > P, 1.0, 0.0) * (1.0 - self.INV)
+
+def frame(self):
+    if PUPIL != self.pupil:      # declared "frame": rebuilt here, once per change
+        self.build_iris()
+    ...
+```
+
+Under the simulator that version renders frame-for-frame the same indices
+as the loop it replaces. The allocations in `build_iris` are fine: they
+happen once per change, not per frame. Prefer this to `start` scope
+whenever the knob feeds a precomputed table; keep `start` for knobs that
+change array shapes. The same split applies to an effect's open: per-pixel
+loops in `start()` are what make switching *to* it slow.
+
 ## Control grammar (port 5002 and the server's `CTL` relay)
 
 ```
-set NAME KEY VALUE     # clamp to the KNOBS range, apply per scope
+set NAME KEY VALUE     # clamp/check against KNOBS, apply per scope; VALUE is
+                       #   the rest of the line, so text may hold spaces
+fire NAME KEY VALUE    # an event: state.event(KEY, VALUE), every time
 unset NAME [KEY]       # back to defaults, one knob or all
 knobs                  # ok NAME KEY=VALUE ... for the running effect
 ```
+
+`fx NAME` (or `gif NAME`) for the slot that is already playing keeps it
+playing — no reopen, no rebuilt state — and still reconnects the stream so
+the server sees the report it waits for.
 
 ## Working loop
 

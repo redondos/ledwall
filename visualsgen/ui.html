@@ -466,6 +466,10 @@
   .knob input[type="text"]:focus-visible, .knob select:focus-visible {
     border-color: var(--sel); outline: none;
   }
+  /* An event is a row of one-shot buttons, not a value. On a scene step the
+     pressed one is the gesture fired when the step starts. */
+  .knob .opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .knob .opts .btn[aria-pressed="true"] { border-color: var(--sel); background: var(--line); }
 
   .sfoot { display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
            margin-top: 18px; border-top: 1px solid var(--line); padding-top: 12px; }
@@ -1630,8 +1634,17 @@
     return p ? p.width + " / " + p.height : "1";
   }
 
+  /* An event knob is a one-shot action, not a setting: it has no value to
+     render, so it never rides in a preview's query. */
+  function isEventKnob(fxName, key) {
+    const knobs = (state.fx[fxName] || {}).knobs;
+    const spec = knobs && knobs[key];
+    return !!(spec && spec.type === "event");
+  }
+
   function fxPreviewUrl(name, values) {
     const q = Object.keys(values || {})
+      .filter((k) => !isEventKnob(name, k))
       .map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(values[k]));
     return "/fx/" + encodeURIComponent(name) + "/preview.gif"
       + (q.length ? "?" + q.join("&") : "");
@@ -3030,8 +3043,12 @@
     const knobs = (spec && spec.knobs) || {};
     const keys = Object.keys(knobs);
     if (!keys.length) return "";
-    return keys.slice(0, 3).map((k) => k + "=" + knobs[k]).join(" ")
-      + (keys.length > 3 ? " \u2026" : "");
+    /* An event on a step is a gesture fired as it starts, not a tuning, so
+       it reads as one and comes first, ahead of any ellipsis. */
+    const fires = (k) => spec.kind === "fx" && isEventKnob(spec.name, k);
+    keys.sort((a, b) => Number(fires(b)) - Number(fires(a)));
+    return keys.slice(0, 3).map((k) => (fires(k) ? "fires " : k + "=") + knobs[k])
+      .join(" ") + (keys.length > 3 ? " \u2026" : "");
   }
 
   /* One line for the scheduler's status: which scene, where in it, what is
@@ -3165,6 +3182,52 @@
     renderLibrary();
   }
 
+  /* The first free "NAME copy", "NAME copy 2", … The name is cut rather
+     than the suffix, so the copy still fits the server's 48 characters. */
+  function copyName(name) {
+    for (let n = 1; ; n++) {
+      const suffix = n === 1 ? " copy" : " copy " + n;
+      const cand = name.slice(0, 48 - suffix.length).trimEnd() + suffix;
+      if (!state.scenes[cand]) return cand;
+    }
+  }
+
+  /* Saved straight away and opened in the editor, where renaming or
+     tweaking the copy is one field away and the original stays as it was. */
+  async function duplicateScene(id, name) {
+    const scene = state.scenes[name];
+    if (!scene) return;
+    const copy = copyName(name);
+    const body = {
+      steps: (scene.steps || []).map((st) => {
+        const step = { kind: st.kind, name: st.name, seconds: Number(st.seconds) };
+        if (st.knobs && Object.keys(st.knobs).length) step.knobs = st.knobs;
+        return step;
+      }),
+      /* The same reading editScene gives them: absent loop loops. */
+      loop: scene.loop !== false,
+      shuffle: !!scene.shuffle,
+    };
+    said(id, "copying " + name + " \u2026");
+    const r = await api("/scenes/" + encodeURIComponent(copy), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }, LIST_TIMEOUT_MS);
+    await loadScenes();
+    if (!r) {
+      said(id, "no reply from the server; " + name + " may not be copied", true);
+    } else if (!r.ok) {
+      said(id, r.body.error || ("HTTP " + r.status), true);
+    } else {
+      /* Only a copy the list now holds can be opened; if the re-read failed
+         it is still saved, and the list says why it could not be read. */
+      if (state.scenes[copy]) editScene(copy);
+      said(id, "copied " + name + " to " + copy);
+    }
+    renderLibrary();
+  }
+
   function renderScenes(pane, id) {
     /* What the scheduler is doing comes first: this tab is read far more
        often than it is edited. */
@@ -3223,6 +3286,7 @@
     };
     verb("play", () => sceneCommand(id, { scene: name }, name + " is playing"));
     verb("edit", () => editScene(name));
+    verb("duplicate", () => duplicateScene(id, name));
     verb("info", () => openInfo("scene", name));
     verb(state.armed === "scene:" + name ? "delete again to confirm" : "delete",
       () => deleteScene(id, name));
@@ -3739,11 +3803,12 @@
     return dot === -1 ? 0 : s.length - dot - 1;
   }
 
-  /* Three control shapes, taken from the schema's own type: a number is a
-     slider, a string a field, an enum a select. */
+  /* Four shapes, taken from the schema's own type: a number is a slider, a
+     string a field, an enum a select, and an event a row of buttons. */
   function rowType(spec) {
     if (spec.type === "str") return "str";
     if (spec.type === "enum") return "enum";
+    if (spec.type === "event") return "event";
     return "num";
   }
 
@@ -3865,6 +3930,72 @@
     return row;
   }
 
+  /* An event has no value to hold, so it is kept out of the knob rows and
+     everything that reads them. Live, each option is a button that fires
+     now; on a scene step at most one is pressed, to fire when the step
+     starts, and tapping it again un-picks it. */
+  function buildEventRow(key, spec, s, picked) {
+    const opts = (spec.options || []).map(String);
+    const wrap = el("div", "knob");
+    wrap.setAttribute("role", "group");
+    const top = el("div", "top");
+    const label = el("span", "key", key);
+    label.id = "k-" + key;
+    wrap.setAttribute("aria-labelledby", label.id);
+    const out = el("span", "val");
+    top.append(label, out);
+    const ev = {
+      key: key, el: wrap, buttons: [],
+      /* A saved option the effect no longer offers would only 400 the save. */
+      pick: s.scene && opts.indexOf(String(picked)) !== -1 ? String(picked) : null,
+    };
+    ev.set = (v) => {
+      ev.pick = v;
+      ev.buttons.forEach((b) => b.setAttribute("aria-pressed", String(b.value === v)));
+      out.textContent = v === null ? "" : "fires " + v;
+    };
+    const box = el("div", "opts");
+    opts.forEach((opt) => {
+      const b = el("button", "btn", opt);
+      b.type = "button";
+      b.value = opt;
+      b.addEventListener("click", () => {
+        if (s.scene) ev.set(ev.pick === opt ? null : opt);
+        else fireEvent(s, key, opt);
+      });
+      ev.buttons.push(b);
+      box.appendChild(b);
+    });
+    wrap.append(top, box);
+    if (spec.help) {
+      const hint = el("span", "hint", spec.help);
+      hint.id = label.id + "-hint";
+      wrap.setAttribute("aria-describedby", hint.id);
+      wrap.appendChild(hint);
+    }
+    if (s.scene) ev.set(ev.pick);
+    return ev;
+  }
+
+  /* A fire is remembered nowhere — not by the board, not by the server's
+     mirror — so there is no echo to hold in a control, only whether it
+     went. The same option twice fires twice. */
+  async function fireEvent(s, key, option) {
+    const body = { knob: key, value: option };
+    if (s.subject.kind === "fx") body.fx = s.subject.name;
+    else body[s.subject.kind] = s.subject.name;
+    sheetSaid("firing " + option + " \u2026");
+    const r = await api("/p/" + encodeURIComponent(s.panel) + "/knob", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }, 10000);
+    if (state.sheet !== s) return;   // closed mid-flight; nothing to paint
+    if (!r) sheetSaid("no reply from the server; " + option + " may not have fired", true);
+    else if (!r.ok) sheetSaid(r.body.error || ("HTTP " + r.status), true);
+    else sheetSaid("fired " + key + " " + option);
+  }
+
   function openSheet(id, subject, scene) {
     const specs = knobSpecs(id, subject);
     if (!specs.length && !scene) return;
@@ -3873,7 +4004,7 @@
       panel: id,
       subject: { kind: subject.kind, name: subject.name },
       scene: scene || null,
-      rows: new Map(), previewTimer: 0, onKey: null,
+      rows: new Map(), events: new Map(), previewTimer: 0, onKey: null,
       origin: document.activeElement,
     };
     $("sheet-title").textContent = subjectTitle(s.subject);
@@ -3893,6 +4024,12 @@
       ? s.scene.draft.steps[s.scene.index] : null;
     const now = s.scene ? ((step && step.knobs) || {}) : subjectValues(id, s.subject);
     specs.forEach(([key, spec]) => {
+      if (rowType(spec) === "event") {
+        const ev = buildEventRow(key, spec, s, now[key]);
+        s.events.set(key, ev);
+        host.appendChild(ev.el);
+        return;
+      }
       const row = buildKnobRow(key, spec);
       setKnobValue(row,
         now[key] === undefined || now[key] === null ? row.def : now[key]);
@@ -4126,6 +4263,8 @@
       if (running && changed) sendKnob(row);
       else row.good = row.def;
     });
+    /* An event has no default; on a step, "defaults" is firing nothing. */
+    if (s.scene) s.events.forEach((ev) => ev.set(null));
     sheetSaid("defaults restored");
     clearTimeout(s.previewTimer);
     s.previewTimer = 0;
@@ -4186,10 +4325,15 @@
   }
 
   /* Typed: a number knob goes on the wire as a number, a str or enum knob
-     as the string the server coerces. */
+     as the string the server coerces. An event picked on a scene step rides
+     along as the option to fire when it starts; live there is no pick, so
+     no settings object ever carries an event key. */
   function sheetKnobs(s) {
     const knobs = {};
     s.rows.forEach((row, key) => { knobs[key] = rowValue(row); });
+    if (s.scene) {
+      s.events.forEach((ev, key) => { if (ev.pick !== null) knobs[key] = ev.pick; });
+    }
     return knobs;
   }
 

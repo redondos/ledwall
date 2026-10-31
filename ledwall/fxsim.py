@@ -162,20 +162,84 @@ def load(name: str, dirs: list[Path] | None = None):
 
 
 SCOPES = ("frame", "palette", "start")
+# A text knob's value rides one control line to the board (`CTL set NAME KEY
+# VALUE`, code.py reads at most 192 bytes of it), so it is bounded, and kept
+# to printable ASCII: the line is the framing and the board decodes UTF-8 a
+# byte at a time. Choice and event options are single words for the same
+# reason and because the UI puts each one on a button.
+TEXT_MAX = 100
+OPTION_MAX = 24
+OPTIONS_MAX = 32
+
+
+def printable(text: str) -> bool:
+    return all(" " <= c <= "~" for c in text)
+
+
+def _options(mod, key, row) -> list[str]:
+    opts = row[0]
+    if not isinstance(opts, (tuple, list)) or not 1 <= len(opts) <= OPTIONS_MAX \
+            or not all(isinstance(o, str) and 1 <= len(o) <= OPTION_MAX and printable(o)
+                       and " " not in o for o in opts) or len(set(opts)) != len(opts):
+        raise ValueError("%s.KNOBS[%r]: options want 1-%d distinct words of 1-%d "
+                         "printable ASCII characters" % (mod.__name__, key, OPTIONS_MAX,
+                                                         OPTION_MAX))
+    return [str(o) for o in opts]
 
 
 def knob_schema(mod) -> dict:
-    """`KNOBS` as the UI and the server see it: KEY -> {type, default, min,
-    max, step, scope, help}, in declaration order. Validates the dict the
-    way fx/README.md specifies; raises ValueError naming the offending row,
-    so a bad declaration fails in tests, not on the panel."""
+    """`KNOBS` as the UI and the server see it, in declaration order. Validates
+    the dict the way fx/README.md specifies; raises ValueError naming the
+    offending row, so a bad declaration fails in tests, not on the panel.
+
+    Four row shapes, told apart by length and the second field:
+    (min, max, step, scope, help) a number   -> {type int|float, default, min, max, step, scope, help}
+    (max, "str", help)            text       -> {type str, default, max, help}
+    (options, "enum", help)       a choice   -> {type enum, default, options, help}
+    (options, "event", help)      one-shot   -> {type event, options, help}
+    Text and choices are read every frame (frame scope). An event has no
+    global: the board calls the state's `event(KEY, VALUE)` each time one is
+    fired, the same value included."""
     out = {}
     for key, row in getattr(mod, "KNOBS", {}).items():
-        try:
-            lo, hi, step, scope, help_ = row
-        except (TypeError, ValueError):
-            raise ValueError("%s.KNOBS[%r]: want (min, max, step, scope, help)"
-                             % (mod.__name__, key))
+        if not isinstance(row, (tuple, list)) or len(row) not in (3, 5):
+            raise ValueError("%s.KNOBS[%r]: want (min, max, step, scope, help), "
+                             "(max, 'str', help), (options, 'enum', help) or "
+                             "(options, 'event', help)" % (mod.__name__, key))
+        if len(row) == 3:
+            first, kind, help_ = row
+            if kind == "event":
+                out[key] = {"type": "event", "options": _options(mod, key, row),
+                            "help": str(help_)}
+                continue
+            if kind not in ("str", "enum"):
+                raise ValueError("%s.KNOBS[%r]: a 3-field row is (max, 'str', help), "
+                                 "(options, 'enum', help) or (options, 'event', help)"
+                                 % (mod.__name__, key))
+            if not hasattr(mod, key):
+                raise ValueError("%s.KNOBS[%r]: no such global" % (mod.__name__, key))
+            default = getattr(mod, key)
+            if not isinstance(default, str):
+                raise ValueError("%s.%s is %s; a %r knob is a str global"
+                                 % (mod.__name__, key, type(default).__name__, kind))
+            if kind == "str":
+                if type(first) is not int or not 1 <= first <= TEXT_MAX:
+                    raise ValueError("%s.KNOBS[%r]: a text knob's max is 1..%d characters"
+                                     % (mod.__name__, key, TEXT_MAX))
+                if len(default) > first or not printable(default):
+                    raise ValueError("%s.%s: the default must be printable ASCII of at "
+                                     "most %d characters" % (mod.__name__, key, first))
+                out[key] = {"type": "str", "default": default, "max": first,
+                            "help": str(help_)}
+            else:
+                opts = _options(mod, key, row)
+                if default not in opts:
+                    raise ValueError("%s.%s: default %r is not one of its options"
+                                     % (mod.__name__, key, default))
+                out[key] = {"type": "enum", "default": default, "options": opts,
+                            "help": str(help_)}
+            continue
+        lo, hi, step, scope, help_ = row
         if not hasattr(mod, key):
             raise ValueError("%s.KNOBS[%r]: no such global" % (mod.__name__, key))
         default = getattr(mod, key)
@@ -184,8 +248,8 @@ def knob_schema(mod) -> dict:
         elif type(default) is float:
             typ = "float"
         else:
-            raise ValueError("%s.%s is %s; knobs are int or float"
-                             % (mod.__name__, key, type(default).__name__))
+            raise ValueError("%s.%s is %s; a (min, max, step, scope, help) knob is "
+                             "an int or a float" % (mod.__name__, key, type(default).__name__))
         if scope not in SCOPES:
             raise ValueError("%s.KNOBS[%r]: scope %r not in %s"
                              % (mod.__name__, key, scope, SCOPES))
@@ -197,10 +261,31 @@ def knob_schema(mod) -> dict:
     return out
 
 
-def knob_coerce(spec: dict, value) -> int | float:
-    """Clamp into [min, max], snap to the step grid, cast to the knob's type.
-    The board (knob_coerce in code.py) clamps and casts the same way but
-    does not snap — float32 drift — so values reach it already on-grid."""
+def knob_coerce(spec: dict, value) -> int | float | str:
+    """A knob value as the board will hold it. Numbers: clamp into [min, max],
+    snap to the step grid, cast to the knob's type. The board (knob_coerce in
+    code.py) clamps and casts the same way but does not snap — float32 drift —
+    so values reach it already on-grid. Text: trimmed (the board's line
+    parser trims too), bounded, printable ASCII. Choices and events: one of
+    the options. ValueError says what is wrong."""
+    t = spec["type"]
+    if t == "str":
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = repr(value)  # a reported text that looked like a number
+        if not isinstance(value, str):
+            raise ValueError("wants text")
+        value = value.strip()
+        if len(value) > spec["max"]:
+            raise ValueError("longer than %d characters" % spec["max"])
+        if not printable(value):
+            raise ValueError("printable ASCII only: it travels on one control line")
+        return value
+    if t in ("enum", "event"):
+        if value not in spec["options"]:
+            raise ValueError("must be one of %s" % ", ".join(spec["options"]))
+        return value
+    if isinstance(value, bool):
+        raise ValueError("wants a number")
     v = float(value)
     if v != v:  # NaN
         raise ValueError("not a number")
@@ -211,6 +296,24 @@ def knob_coerce(spec: dict, value) -> int | float:
     if spec["type"] == "int":
         return int(round(v))
     return round(v, 6)
+
+
+def knob_settings(schema: dict, knobs: dict) -> dict:
+    """`knobs` without its events: what the board keeps, reports and replays."""
+    return {k: v for k, v in knobs.items() if schema.get(k, {}).get("type") != "event"}
+
+
+def knob_probes(spec: dict) -> list[tuple[str, object]]:
+    """The values a knob must survive, as (label, value): a slider's two
+    ends, every choice and every event, and for text the empty string and a
+    full-length run of separators and digits — an effect that parses its
+    text has to shrug off what it cannot read, since the board will run it."""
+    t = spec["type"]
+    if t == "str":
+        return [("empty", ""), ("full", (":x9-, " * spec["max"])[:spec["max"]].strip())]
+    if t in ("enum", "event"):
+        return [(o, o) for o in spec["options"]]
+    return [("min", spec["min"]), ("max", spec["max"])]
 
 
 def warmup_of(mod) -> float | None:
@@ -310,23 +413,42 @@ class Sim:
             self.mod.time = self.clock
         self.knobs = knob_schema(self.mod)
         # Knobs land before palette()/start() so start-scope values are
-        # built in, like the board re-applying its sticky overrides on open.
+        # built in, like the board re-applying its sticky overrides on open;
+        # events fire once the state exists, as the board fires the ones
+        # queued for an effect that was not running yet.
+        fire = []
         for key, value in (knobs or {}).items():
-            setattr(self.mod, key, knob_coerce(self.knobs[key], value))
+            v = knob_coerce(self.knobs[key], value)
+            if self.knobs[key]["type"] == "event":
+                fire.append((key, v))
+            else:
+                setattr(self.mod, key, v)
         self.pal = Palette(256)
         self.mod.palette(self.pal)
         self.state = self.mod.start(self.size)
+        if any(k["type"] == "event" for k in self.knobs.values()) \
+                and not callable(getattr(self.state, "event", None)):
+            raise ValueError("%s declares event knobs, but what start() returns has "
+                             "no event(KEY, VALUE) method" % name)
+        for key, v in fire:
+            self.state.event(key, v)
         self.frames = 0
 
-    def set(self, key: str, value) -> int | float:
+    def set(self, key: str, value) -> int | float | str:
         """Change a knob on the running effect, doing what the board does
-        for its scope. Returns the coerced value."""
+        for its scope (nothing at all when the value is unchanged, as on the
+        board), or fire an event. Returns the coerced value."""
         spec = self.knobs[key]
         v = knob_coerce(spec, value)
+        if spec["type"] == "event":
+            self.state.event(key, v)
+            return v
+        if v == getattr(self.mod, key):
+            return v
         setattr(self.mod, key, v)
-        if spec["scope"] == "palette":
+        if spec.get("scope") == "palette":
             self.mod.palette(self.pal)
-        elif spec["scope"] == "start":
+        elif spec.get("scope") == "start":
             self.state = self.mod.start(self.size)
         return v
 
@@ -414,9 +536,15 @@ def main(argv=None) -> int:
                 print("%s  %dx%d fps %s  %s" % (name, info["size"], info["size"],
                                                 info["fps"] or "max", info["doc"]))
                 for key, k in info["knobs"].items():
-                    print("  %-14s %-5s %8s  [%s..%s step %s]  %-7s %s"
-                          % (key, k["type"], k["default"], k["min"], k["max"],
-                             k["step"], k["scope"], k["help"]))
+                    if k["type"] in ("int", "float"):
+                        rng = "[%s..%s step %s]  %-7s" % (k["min"], k["max"], k["step"],
+                                                          k["scope"])
+                    elif k["type"] == "str":
+                        rng = "text of at most %d" % k["max"]
+                    else:
+                        rng = "one of %s" % "|".join(k["options"])
+                    print("  %-14s %-5s %8s  %s %s" % (key, k["type"], k.get("default", ""),
+                                                     rng, k["help"]))
         return 0
     if args.set and len(names) != 1:
         ap.error("--set needs an fx name")

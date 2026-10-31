@@ -104,7 +104,8 @@ def server(tmp_path_factory):
             store, data / panel.id / "scene.json",
             lambda spec, wait, _s=store: srv.run_show(_s, spec, wait,
                                                       srv.Handler.catalog,
-                                                      srv.Handler.scripts))
+                                                      srv.Handler.scripts,
+                                                      srv.Handler.fx))
         bakery.runners[panel.id] = runner
         store.scene_runner = runner
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
@@ -712,6 +713,72 @@ def test_board_without_x_knobs_leaves_the_mirror_alone(server):
         assert st()["knobs"] == {"ripples": {"RAIN": 2}}
     finally:
         board.close()
+
+
+# GOOD_FX with a text knob, a choice and an event: what lips needs to be
+# sequenced (a gesture fired by name, a sequence typed as text).
+GESTURE_FX = GOOD_FX.replace(
+    b'WIDTH = 6\nKNOBS = {"WIDTH": (2, 16, 1, "frame", "band thickness in cells")}',
+    b'WIDTH = 6\nWORDS = "kiss:2"\nMOOD = "calm"\n'
+    b'KNOBS = {"WIDTH": (2, 16, 1, "frame", "band thickness in cells"),\n'
+    b'         "WORDS": (24, "str", "a sequence"),\n'
+    b'         "MOOD": (("calm", "wild"), "enum", "how it moves"),\n'
+    b'         "WAVE": (("left", "right"), "event", "wave once")}'
+).replace(
+    b"        self.t = 0\n",
+    b"        self.t = 0\n        self.fired = 0\n\n"
+    b"    def event(self, key, value):\n        self.fired += 1\n        self.t = 0\n",
+)
+
+
+def test_text_choice_and_event_knobs_travel_as_set_and_fire(server):
+    """Text rides as the rest of a `set` line and comes back percent-encoded
+    in X-Knobs; an event goes out as `fire` every time, the same value
+    included, and never enters the mirror; a show sends it after the switch."""
+    status, _, body = call(server, "PUT", "/fx/gesture.py", GESTURE_FX,
+                           {"Content-Type": "text/x-python"})
+    assert status == 200, body
+    etag = current_etag(server)
+    board = FakeBoard(server, etag=etag, slots=SLOTS + " fx:9:gesture",
+                      knobs="gesture.WORDS=hi%20there%25 gesture.MOOD=wild gesture.N=007")
+    st = lambda: jcall(server, "GET", "/p/s3/status")[2]  # noqa: E731
+    try:
+        assert wait_for(lambda: st()["streams"] == 1)
+        assert st()["knobs"]["gesture"] == {"WORDS": "hi there%", "MOOD": "wild", "N": "007"}
+
+        status, _, body = jcall(server, "POST", "/p/s3/knob",
+                                {"fx": "gesture", "knob": "WORDS", "value": "  kiss:2 bite  "})
+        assert status == 202, body
+        assert body["value"] == "kiss:2 bite"
+        assert board.line() == "CTL set gesture WORDS kiss:2 bite"
+        assert st()["knobs"]["gesture"]["WORDS"] == "kiss:2 bite"
+
+        for _ in range(2):
+            status, _, body = jcall(server, "POST", "/p/s3/knob",
+                                    {"fx": "gesture", "knob": "WAVE", "value": "left"})
+            assert status == 202 and body["fired"] is True, body
+            assert board.line() == "CTL fire gesture WAVE left"
+        assert "WAVE" not in st()["knobs"]["gesture"]
+
+        for bad in ({"fx": "gesture", "knob": "WORDS", "value": "h\u00e9llo"},
+                    {"fx": "gesture", "knob": "WORDS", "value": "x" * 25},
+                    {"fx": "gesture", "knob": "MOOD", "value": "sleepy"},
+                    {"fx": "gesture", "knob": "WAVE", "value": "up"}):
+            status, _, body = jcall(server, "POST", "/p/s3/knob", bad)
+            assert status == 400, (bad, body)
+
+        status, _, body = jcall(server, "POST", "/p/s3/show",
+                                {"kind": "fx", "name": "gesture", "wait": 0,
+                                 "knobs": {"WAVE": "right", "WORDS": "a b", "MOOD": "calm"}})
+        assert status == 202, body
+        assert body["queued"] == ["set gesture WORDS a b", "set gesture MOOD calm",
+                                  "fx gesture", "fire gesture WAVE right"]
+        assert [board.line() for _ in range(4)] == ["CTL " + q for q in body["queued"]]
+        assert "WAVE" not in st()["knobs"]["gesture"]
+    finally:
+        board.close()
+        assert jcall(server, "DELETE", "/fx/gesture")[0] == 200
+    assert wait_for(lambda: st()["streams"] == 0)
 
 
 # ---- /shows, /show with landing evidence, presets -----------------------------

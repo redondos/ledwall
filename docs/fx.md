@@ -65,25 +65,34 @@ with the 409. The port stays the right tool with the cable in.
 
 ## Knobs: tuning a running effect
 
-Each effect declares what it wants on a slider — `KNOBS = {KEY: (min,
-max, step, scope, help)}` over its module globals, see
+Each effect declares what it wants in the UI — sliders `(min, max, step,
+scope, help)`, text `(max, "str", help)`, choices `(options, "enum", help)`
+and one-shot events `(options, "event", help)` in its `KNOBS` dict, see
 [`fx/README.md`](../fx/README.md) — and nothing else knows anything about
 it: the board, the server, the simulator and the UI all read that one
-dict, so a new effect with a `KNOBS` block gets its sliders for free.
+dict, so a new effect with a `KNOBS` block gets its controls for free.
 
 ```sh
 echo "set aurora PEAK 220"  | nc 198.51.100.195 5002   # ok set aurora PEAK 220
 echo "set ripples RAIN 2.5" | nc 198.51.100.195 5002   # ok … (applies when it runs)
 echo "knobs"                | nc 198.51.100.195 5002   # ok aurora PEAK=220 GAMMA=1.6 …
+echo "set lips SEQ kiss:2 bite" | nc 198.51.100.195 5002  # text: the rest of the line
+echo "fire lips GESTURE kiss"   | nc 198.51.100.195 5002  # an event, every time it is sent
 echo "unset aurora"         | nc 198.51.100.195 5002   # back to the module's defaults
 ```
 
 `scope` says what a change costs the board: `frame` globals are read every
 frame (nothing to do), `palette` ones re-run `palette()` on the live
-Palette, `start` ones rebuild the state. Overrides are sticky until reboot
-(`fx_knobs` in `code.py`; re-applied each time the slot opens) and ride
-the next `/stream` connect as `X-Knobs: aurora.PEAK=220 …`, so the server's
-mirror follows the board, not the last click. Over HTTP (server 0.5.0):
+Palette, `start` ones rebuild the state; text and choices are `frame`. A
+`set` to the value already held does nothing (0.23.0: a scene step re-sends
+its knobs, and a `start` knob re-sent froze `blink_eye` for ~15 s each
+step). Overrides are sticky until reboot (`fx_knobs` in `code.py`;
+re-applied each time the slot opens) and ride the next `/stream` connect as
+`X-Knobs: aurora.PEAK=220 lips.SEQ=kiss:2%20bite …` (values percent-encoded:
+text may hold spaces), so the server's mirror follows the board, not the
+last click. Events are never sticky and never reported: `fire` calls the
+effect's `state.event(KEY, VALUE)`, or waits for its `start()` when it is
+not running yet. Over HTTP (server 0.5.0; text and events 0.23.0):
 
 ```sh
 curl http://192.0.2.159:8080/fx                       # every effect's schema, in slider order
@@ -91,6 +100,8 @@ curl -X POST http://192.0.2.159:8080/p/s3/knob -d '{"fx":"aurora","knob":"PEAK",
 # 202 {"fx":"aurora","knob":"PEAK","value":205,"queued":"set aurora PEAK 205",…}
 curl -X POST http://192.0.2.159:8080/p/s3/knob -d '{"fx":"aurora","reset":true}'
 curl -o a.gif "http://192.0.2.159:8080/fx/aurora/preview.gif?PEAK=255&SPEED=2"
+curl -X POST http://192.0.2.159:8080/p/s3/knob -d '{"fx":"lips","knob":"GESTURE","value":"kiss"}'
+# 202 {…,"queued":"fire lips GESTURE kiss","fired":true} — does not stop a running scene
 ```
 
 The server clamps, snaps to the step and casts before relaying (the
@@ -98,8 +109,12 @@ board only clamps and casts — step snapping in float32 produced
 `3.000001`), so the `202` reports exactly what the panel runs. The
 preview is the numpy simulator rendering 4 s of the effect with those
 values, panel-sized; the UI's "tune" button beside each effect opens a
-bottom sheet with one slider per knob, the preview above them, and
-"Reset to defaults".
+bottom sheet with one slider per number, a field per text, a select per
+choice and a row of buttons per event, the preview above them, and
+"Reset to defaults". In a scene step's sheet an event's button picks the
+gesture fired when the step starts: `/show` sends settings as `set`, then
+`fx NAME`, then events as `fire`; `fx NAME` for the effect already playing
+keeps it playing (no reopen) and still reconnects for the landing report.
 
 ## Module contract
 

@@ -224,3 +224,100 @@ def test_knob_coerce_clamps_snaps_and_types():
         fxsim.knob_coerce(f, "nan")
     with pytest.raises(ValueError):
         fxsim.knob_coerce(f, "abc")
+
+
+KINDS_FX = '''"""Kinds: one of each knob row."""
+from ulab import numpy as np
+SIZE = 16
+FPS = 10
+LEVEL = 3
+WORDS = "kiss:2"
+MOOD = "calm"
+KNOBS = {%s}
+
+def palette(pal):
+    for i in range(256):
+        pal[i] = i
+
+class State:
+    def __init__(self, size):
+        self.idx = np.zeros((size, size), dtype=np.uint8)
+        self.events = []
+%s
+    def frame(self):
+        return self.idx
+
+def start(size):
+    return State(size)
+'''
+GOOD_ROWS = ('"LEVEL": (1, 9, 1, "start", "rebuilds"), "WORDS": (12, "str", "text"), '
+             '"MOOD": (("calm", "wild"), "enum", "a choice"), '
+             '"WAVE": (("left", "right"), "event", "one-shot")')
+EVENT_METHOD = '''
+    def event(self, key, value):
+        self.events.append((key, value))
+'''
+
+
+def _kinds(tmp_path, rows=GOOD_ROWS, method=EVENT_METHOD, name="kinds"):
+    (tmp_path / f"{name}.py").write_text(KINDS_FX % (rows, method))
+    return fxsim.load(name, [tmp_path])
+
+
+def test_text_choice_and_event_rows_parse(tmp_path):
+    schema = fxsim.knob_schema(_kinds(tmp_path))
+    assert schema["WORDS"] == {"type": "str", "default": "kiss:2", "max": 12, "help": "text"}
+    assert schema["MOOD"] == {"type": "enum", "default": "calm",
+                              "options": ["calm", "wild"], "help": "a choice"}
+    assert schema["WAVE"] == {"type": "event", "options": ["left", "right"],
+                              "help": "one-shot"}
+
+
+@pytest.mark.parametrize("rows", [
+    '"WORDS": (3, "str", "default longer than max")',
+    '"WORDS": (500, "str", "longer than a control line carries")',
+    '"MOOD": (("wild", "calmer"), "enum", "default not an option")',
+    '"LEVEL": (("a", "b"), "enum", "a choice on an int global")',
+    '"WAVE": (("two words",), "event", "options are single words")',
+    '"WAVE": (("a", "a"), "event", "options are distinct")',
+    '"WAVE": (("a",), "toggle", "no such kind")',
+    '"LEVEL": (1, 9, 1, "start")',
+])
+def test_malformed_rows_are_refused(tmp_path, rows):
+    with pytest.raises(ValueError):
+        fxsim.knob_schema(_kinds(tmp_path, rows))
+
+
+def test_text_and_choice_coerce():
+    text = {"type": "str", "max": 8}
+    assert fxsim.knob_coerce(text, "  a b  ") == "a b"   # the board's line parser trims too
+    assert fxsim.knob_coerce(text, 12) == "12"           # X-Knobs typed it as a number
+    for bad in ("x" * 9, "caf\u00e9", "a\nb", None):
+        with pytest.raises(ValueError):
+            fxsim.knob_coerce(text, bad)
+    choice = {"type": "event", "options": ["left", "right"]}
+    assert fxsim.knob_coerce(choice, "left") == "left"
+    with pytest.raises(ValueError):
+        fxsim.knob_coerce(choice, "up")
+
+
+def test_events_fire_every_time_and_unchanged_settings_cost_nothing(tmp_path):
+    _kinds(tmp_path)
+    s = fxsim.Sim("kinds", dirs=[tmp_path], knobs={"WAVE": "left", "LEVEL": 5})
+    assert s.state.events == [("WAVE", "left")] and s.mod.LEVEL == 5
+    s.set("WAVE", "left")
+    s.set("WAVE", "left")
+    assert s.state.events == [("WAVE", "left")] * 3
+    built = s.state
+    s.set("LEVEL", 5)                  # same value: no rebuild (the board's blink_eye freeze)
+    assert s.state is built
+    s.set("LEVEL", 6)
+    assert s.state is not built and s.state.events == []
+    s.set("WORDS", "bite:1")
+    assert s.mod.WORDS == "bite:1"
+
+
+def test_event_rows_need_an_event_method(tmp_path):
+    _kinds(tmp_path, method="", name="deaf")
+    with pytest.raises(ValueError, match="event"):
+        fxsim.Sim("deaf", dirs=[tmp_path])

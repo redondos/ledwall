@@ -267,8 +267,25 @@ def _etag(data: bytes) -> str:
 
 
 def fmt_knob(value) -> str:
-    """A knob value as the control grammar carries it: `200`, `0.988`."""
+    """A knob value as the control grammar carries it: `200`, `0.988`, or the
+    text itself (the rest of the line; fxsim.knob_coerce kept it to one)."""
+    if isinstance(value, str):
+        return value
     return str(value) if isinstance(value, int) else repr(float(value))
+
+
+def knob_from_word(raw: str):
+    """A reported value back to its type: `200` and `0.988` (written the way
+    Python writes them back) are numbers, anything else is text. `007` or
+    `1.50` stay text, so a text knob that happens to look like a number
+    round-trips intact (fxsim.knob_coerce turns a number back into text)."""
+    if re.fullmatch(r"-?(0|[1-9]\d*)", raw):
+        return int(raw)
+    try:
+        v = float(raw)
+    except ValueError:
+        return raw
+    return v if repr(v) == raw else raw
 
 
 class Previewer:
@@ -290,8 +307,8 @@ class Previewer:
                                     f"{', '.join(schema) or 'none'}")
             try:
                 out[key] = fxsim.knob_coerce(schema[key], raw)
-            except ValueError:
-                raise ApiError(400, f"{key}: {raw!r} is not a number")
+            except ValueError as exc:
+                raise ApiError(400, f"{key}={raw!r}: {exc}")
         return out
 
     def render(self, name: str, knobs: dict) -> bytes:
@@ -1060,14 +1077,26 @@ def validate_fx(name: str, scratch: Path) -> dict:
                             f"'nothing here' index glows")
     knobs = fxsim.knob_schema(mod)
     for key, k in knobs.items():
-        for end in ("min", "max"):
+        for label, value in fxsim.knob_probes(k):
             try:
-                ends = fxsim.Sim(name, dirs=[scratch], seed=1, knobs={key: k[end]})
+                probe = fxsim.Sim(name, dirs=[scratch], seed=1,
+                                  knobs={} if k["type"] == "event" else {key: value})
                 for _ in range(12):
-                    ends.frame()
+                    probe.frame()
+                if k["type"] == "event":
+                    # Fired mid-run, then again on top of itself: a scene
+                    # can send the same event while the last one still plays.
+                    probe.set(key, value)
+                    for _ in range(6):
+                        probe.frame()
+                    probe.set(key, value)
+                    for _ in range(48):
+                        probe.frame()
             except Exception as exc:
-                raise ApiError(422, f"{name}: {key}={k[end]} ({end}) breaks it: {exc}. "
-                                    f"Every point on a slider has to render.",
+                what = f"firing {key} {value}" if k["type"] == "event" else f"{key}={value!r}"
+                raise ApiError(422, f"{name}: {what} ({label}) breaks it: {exc}. Every "
+                                    f"point on a slider, every choice and every event "
+                                    f"has to render.",
                                detail=traceback.format_exc()) from exc
     return {"size": sim.size, "fps": int(mod.FPS), "knobs": len(knobs),
             "mean_lum": round(stats["mean_lum"], 1), "peak": int(stats["peak"]),
@@ -1950,31 +1979,33 @@ class Store:
 
     def note_knobs(self, header: str):
         """Parse the device's X-Knobs header: one `fx.KEY=value` word per
-        override it holds (`aurora.PEAK=200 ripples.DAMP=0.99`). It is sent
-        on every connect, empty when the board runs defaults (fresh boot),
-        so the mirror follows the board rather than the last click."""
+        override it holds (`aurora.PEAK=200 lips.SEQ=kiss:2%20bite`). It is
+        sent on every connect, empty when the board runs defaults (fresh
+        boot), so the mirror follows the board rather than the last click.
+        Values are percent-encoded (text may hold spaces); a canonical number
+        becomes one, anything else stays text."""
         knobs: dict[str, dict] = {}
         for word in header.split():
             left, eq, raw = word.partition("=")
             name, dot, key = left.partition(".")
             if not (eq and dot and name and key):
                 continue
-            try:
-                value = int(raw) if re.fullmatch(r"-?\d+", raw) else float(raw)
-            except ValueError:
-                continue
-            knobs.setdefault(name, {})[key] = value
+            knobs.setdefault(name, {})[key] = knob_from_word(unquote(raw))
         with self.change:
             self.knobs = knobs
 
-    def set_knob(self, name: str, key: str, value) -> dict:
+    def set_knob(self, name: str, key: str, value, event: bool = False) -> dict:
         """Relay `set NAME KEY VALUE` and mirror it. The board applies
         without reconnecting (no X-Knobs refresh follows), so the mirror is
-        updated here on the strength of the shared coercion."""
-        out = self.control(f"set {name} {key} {fmt_knob(value)}")
-        with self.change:
-            self.knobs.setdefault(name, {})[key] = value
+        updated here on the strength of the shared coercion. An event goes
+        as `fire NAME KEY VALUE`: a one-shot, not a setting, so no mirror."""
+        out = self.control(f"{'fire' if event else 'set'} {name} {key} {fmt_knob(value)}")
+        if not event:
+            with self.change:
+                self.knobs.setdefault(name, {})[key] = value
         out.update({"fx": name, "knob": key, "value": value})
+        if event:
+            out["fired"] = True
         return out
 
     def reset_knobs(self, name: str) -> dict:
@@ -3603,7 +3634,7 @@ def validate_show_spec(spec, fx_catalog: dict, catalog: Catalog,
 
 
 def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
-             scripts: "LiveLibrary") -> tuple[int, dict]:
+             scripts: "LiveLibrary", fx_catalog: dict) -> tuple[int, dict]:
     """Put one thing on the panel and wait up to wait_s for evidence that it
     landed. `spec` comes from validate_show_spec.
 
@@ -3753,16 +3784,24 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
         if kind in ("gif", "fx") and store.slots is not None and (kind, name) not in reported:
             raise ApiError(400, f"{store.panel.id} reports no {kind} named {name!r}; "
                                 f"GET /p/{store.panel.id}/shows lists what it has")
-        lines = [f"set {name} {k} {fmt_knob(v)}" for k, v in knobs.items()]
+        # Settings first, so the effect opens with them; events after the
+        # switch, so they reach the effect the switch starts (the board
+        # queues a fire for an effect that is not running yet, and plays it
+        # at once when it already is). Only settings are mirrored.
+        schema = fx_catalog.get(name, {}).get("knobs", {}) if kind == "fx" else {}
+        settings = fxsim.knob_settings(schema, knobs)
+        lines = [f"set {name} {k} {fmt_knob(v)}" for k, v in settings.items()]
         lines.append(f"{kind} {name}" if kind in ("gif", "fx") else kind)
+        lines += [f"fire {name} {k} {fmt_knob(v)}" for k, v in knobs.items()
+                  if k not in settings]
         with store.change:
             if store.streams == 0:
                 raise ApiError(409, f"{store.panel.id} holds no /stream right now "
                                     f"(off, on USB, or reconnecting); nothing to "
                                     f"relay the command to")
             store.ctl_queue.extend(lines)
-            if knobs:
-                store.knobs.setdefault(name, {}).update(knobs)
+            if settings:
+                store.knobs.setdefault(name, {}).update(settings)
             store.change.notify_all()
         result["queued"] = lines
 
@@ -4492,7 +4531,8 @@ class Handler(BaseHTTPRequestHandler):
         {"fx": "aurora", "reset": true}. The value is coerced here with the
         same clamp/step/type rule the board applies (fxsim.knob_coerce), so
         the 202 reports what the panel will actually run, and /status's
-        mirror can be updated without a round trip. 400 names the fault;
+        mirror can be updated without a round trip. An event knob is fired
+        (`fire`), every time, and is not mirrored. 400 names the fault;
         409 as /ctl: no stream held."""
         try:
             body = json.loads(self._read_body(MAX_JSON_BYTES))
@@ -4502,9 +4542,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, 'body wants {"fx": NAME, "knob": KEY, "value": V}')
         # Turning a knob is taking the panel by hand, same as choosing a show:
         # the slideshow stops rather than overwriting the adjustment seconds
-        # later. Done before the change so a 400 below leaves it alone.
+        # later. Firing an event is not: it changes no setting, so a gesture
+        # can be thrown in while a scene runs.
+        fx_spec = self.fx.get(body.get("fx")) if isinstance(body.get("fx"), str) else None
+        is_event = bool(fx_spec) and \
+            fx_spec["knobs"].get(body.get("knob"), {}).get("type") == "event"
         runner = self.bakery.runners.get(store.panel.id)
-        if runner is not None:
+        if runner is not None and not is_event:
             runner.cancel("a knob was turned")
         if "fx" not in body and ("stream" in body or "live" in body):
             # The running stream's knobs, in place: {"stream": "fx:aurora" | "live": "ticker",
@@ -4533,12 +4577,12 @@ class Handler(BaseHTTPRequestHandler):
                                 f"{', '.join(schema) or 'none'}")
         value = body.get("value")
         if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-            raise ApiError(400, "value must be a number")
+            raise ApiError(400, "value must be a number or text")
         try:
             value = fxsim.knob_coerce(schema[key], value)
         except ValueError as exc:
             raise ApiError(400, f"value: {exc}") from exc
-        self._json(202, store.set_knob(name, key, value))
+        self._json(202, store.set_knob(name, key, value, event=is_event))
 
     def _shows_all(self):
         self._json(200, {"panels": {p.id: shows_for(self.bakery.stores[p.id], self.fx, self.catalog, self.scripts)
@@ -4586,7 +4630,7 @@ class Handler(BaseHTTPRequestHandler):
         runner = self.bakery.runners.get(store.panel.id)
         if runner is not None:
             runner.cancel("a manual show")
-        status, result = run_show(store, spec, wait, self.catalog, self.scripts)
+        status, result = run_show(store, spec, wait, self.catalog, self.scripts, self.fx)
         if target is not None and status in (200, 202):
             store.save_power(target)
         if "preset" in body:
@@ -4622,7 +4666,7 @@ class Handler(BaseHTTPRequestHandler):
         runner = self.bakery.runners.get(store.panel.id)
         if runner is not None:
             runner.cancel("the panel was turned off")
-        status, result = run_show(store, spec, wait, self.catalog, self.scripts)
+        status, result = run_show(store, spec, wait, self.catalog, self.scripts, self.fx)
         # Only a black that landed (or at least went out) replaces the memory:
         # a refused off must leave the last real one alone, and a panel that
         # was already black has nothing worth remembering.
@@ -4675,7 +4719,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 spec = validate_show_spec(target, self.fx, self.catalog, self.scripts)
                 status, result = run_show(store, spec, wait, self.catalog,
-                                          self.scripts)
+                                          self.scripts, self.fx)
             except ApiError as exc:
                 # A 400 is the board or the library saying the saved thing is
                 # no longer there (an effect dropped from flash, a script
@@ -4693,7 +4737,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
         spec = validate_show_spec({"kind": "server"}, self.fx, self.catalog,
                                   self.scripts)
-        status, result = run_show(store, spec, wait, self.catalog, self.scripts)
+        status, result = run_show(store, spec, wait, self.catalog, self.scripts, self.fx)
         result.update({"resumed": spec, "fallback": fallback,
                        "power": store.power_status()})
         self._json(status, result)
@@ -5727,8 +5771,8 @@ def main():
         store = bakery.stores[panel.id]
         runner = SceneRunner(
             store, data_dir / panel.id / "scene.json",
-            lambda spec, wait, _s=store: run_show(_s, spec, wait,
-                                                  Handler.catalog, Handler.scripts))
+            lambda spec, wait, _s=store: run_show(_s, spec, wait, Handler.catalog,
+                                                  Handler.scripts, Handler.fx))
         bakery.runners[panel.id] = runner
         store.scene_runner = runner
         runner.resume_saved()
