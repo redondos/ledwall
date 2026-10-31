@@ -80,6 +80,10 @@ CTL_PORT = int(os.getenv("MATRIX_CTL_PORT") or "5002")  # remote carousel
 #   switching, see ctl_poll. 0 disables it.
 CTL_TIMEOUT_S = 0.5  # a connected control client may hold a frame this long
 NVM_SLOT = 2  # dedicated carousel slot; preserved across power loss
+NVM_FW_TRIES = 3  # nvm[3]: boots since a self-update, cleared once this
+#   code.py has run long enough to be called healthy. boot.py restores
+#   /code.py.bak when it reaches its FW_TRIES, which is what stands between
+#   a bad over-the-air write and a deploy.sh push by hand.
 IDLE_S = 3.0  # stream silence before falling back to gif
 # Loading-progress bar colour, RGB565. The M4 build draws this full-scale
 # white (0xFFFF); on this panel that is genuinely painful - same 64 lit
@@ -146,6 +150,20 @@ POLL_ON_USB = bool(os.getenv("MATRIX_LED_POLL_ON_USB"))  # diagnostics: run
 #   the server stream while the Mac is attached (so the console is readable)
 #   but never install — host-owned flash stays untouched. Off unless the key
 #   is in settings.toml.
+
+# Self-update, as on the M4: the image that serves the loops also serves
+# this board's own code.py (GET /firmware/64x64/code.py, comment-stripped by
+# the server). Checked FW_FIRST_CHECK_S after the first stream connect, never
+# at boot, then every FW_CHECK_S; `update` over the stream pulls it forward.
+FW_ROOT = "/firmware/%dx%d" % (WIDTH, HEIGHT)
+FW_PATH = "/code.py"
+FW_TMP = "/code.py.tmp"
+FW_BAK = "/code.py.bak"  # the copy boot.py restores after FW_TRIES boots
+FW_ETAG_PATH = "/code.etag"
+FW_CHECK_S = 3600.0
+FW_FIRST_CHECK_S = 30.0  # after the first connect, not at boot
+MAX_FW_BYTES = 256 * 1024  # code.py is ~90 KB with comments, about half
+#   that as served; a sanity bound, and the rollback copy fits beside it
 
 displayio.release_displays()
 matrix = rgbmatrix.RGBMatrix(
@@ -336,6 +354,15 @@ slot_queue = []  # ("pull"|"drop", name) relayed by the server, drained by
 slot_error = None  # why the last pull or drop did not take, sent on connect
 #   as X-Slot-Error: from the server a refused pull and a lost one look
 #   identical otherwise. Cleared by the next one that works.
+reset_mode = None  # "reload" or "reboot" asked for over the stream, performed
+#   by stream_service once the socket is closed cleanly
+fw_etag = None  # last firmware etag installed, from /code.etag
+fw_next = 0.0  # monotonic of the next self-update check (0 = not scheduled)
+fw_healthy = False  # this code.py has run long enough to clear nvm[3]
+fw_error = None  # why the last self-update did not install, sent on connect
+#   as X-Firmware-Error. Initialised here because stream_connect reads it on
+#   every connect: missing on the M4 (0.11.3-0.12.0) it took the board off
+#   the network while the panel kept playing.
 srv_rxbuf = bytearray(256)
 srv_rxmv = memoryview(srv_rxbuf)
 srv_line = bytearray(96)  # current partial event line
@@ -944,6 +971,156 @@ def slot_drain(release=None):
     return changed
 
 
+def fw_fail(why):
+    """Record and print why an update did not install: printed for a console
+    that may not be attached, kept for the X-Firmware-Error header."""
+    global fw_error
+    fw_error = why[:96]
+    print("srv: firmware %s" % why)
+
+
+def fw_load_etag():
+    """The firmware etag this code.py was installed with, if any."""
+    global fw_etag
+    try:
+        with open(FW_ETAG_PATH) as f:
+            fw_etag = f.read().strip() or None
+    except OSError:
+        fw_etag = None
+
+
+def fw_adler32(data, value=1):
+    """Rolling Adler-32, the integrity check for a firmware download: a
+    truncated or mangled transfer must never become a code.py that does not
+    import. Not a hash; this build has no zlib.adler32 to lean on."""
+    a = value & 0xFFFF
+    b = (value >> 16) & 0xFFFF
+    for byte in data:
+        a = (a + byte) % 65521
+        b = (b + a) % 65521
+    return (b << 16) | a
+
+
+def fw_install(resp, length, want_adler, etag):
+    """Stream a firmware body to FW_TMP, verify length and Adler-32 over
+    exactly the bytes written, keep the running file as FW_BAK, swap.
+    boot.py restores FW_BAK if the new one cannot get through its FW_TRIES
+    boots without fw_mark_healthy()."""
+    got = 0
+    adler = 1
+    with open(FW_TMP, "wb") as out:
+        for part in resp.iter_content(1024):
+            got += len(part)
+            if got > length:
+                fw_fail("oversold its length")
+                return False
+            adler = fw_adler32(part, adler)
+            out.write(part)
+    if got != length:
+        fw_fail("short: %d of %d bytes" % (got, length))
+        return False
+    if want_adler is not None and adler != want_adler:
+        fw_fail("adler32 %d != %d" % (adler, want_adler))
+        return False
+    try:
+        try:
+            os.remove(FW_BAK)
+        except OSError:
+            pass
+        # Copy, not rename: the running code.py must stay in place until the
+        # new one is ready, or a power cut mid-swap leaves no code.py at all.
+        with open(FW_PATH, "rb") as src, open(FW_BAK, "wb") as dst:
+            while True:
+                part = src.read(1024)
+                if not part:
+                    break
+                dst.write(part)
+        os.remove(FW_PATH)
+        os.rename(FW_TMP, FW_PATH)
+    except OSError as err:
+        fw_fail("cannot install (%s)" % err)
+        return False
+    if nvm is not None:
+        nvm[NVM_FW_TRIES] = 0  # boot.py counts from here
+    try:
+        with open(FW_ETAG_PATH, "w") as f:
+            f.write(etag or "")
+    except OSError:
+        pass
+    print("srv: firmware %d bytes installed (etag %s); resetting" % (length, etag))
+    return True
+
+
+def fw_check():
+    """One conditional GET for this board's own code.py. A 304 is the normal
+    answer; a 200 is installed and the board hard-resets into it. Every
+    failure path leaves the panel as it was."""
+    global fw_next, fw_error
+    fw_next = time.monotonic() + FW_CHECK_S
+    if not flash_writable():
+        return
+    resp = None
+    ok = False
+    try:
+        headers = {"Accept": "text/x-python"}
+        if fw_etag:
+            headers["If-None-Match"] = fw_etag
+        resp = srv_session.get(SERVER_BASE.rstrip("/") + FW_ROOT + "/code.py",
+                               headers=headers, timeout=SRV_TIMEOUT_S)
+        if resp.status_code == 304:
+            resp.close()
+            fw_error = None  # current: whatever went wrong before is history
+            return
+        if resp.status_code != 200:
+            fw_fail("http %d" % resp.status_code)
+            resp.close()
+            return
+        length = int(resp.headers.get("content-length") or 0)
+        if not 0 < length <= MAX_FW_BYTES:
+            fw_fail("refusing %d bytes" % length)
+            resp.close()
+            return
+        want = resp.headers.get("x-firmware-adler32")
+        ok = fw_install(resp, length, int(want) if want else None,
+                        resp.headers.get("etag"))
+        resp.close()
+    except Exception as err:  # noqa: BLE001 - see srv_fetch: nothing here may
+        #   cost more than one skipped check
+        if resp is not None:
+            resp.close()
+        fw_fail("check failed (%s)" % err)
+        ok = False
+    finally:
+        gc.collect()
+    if not ok:
+        try:
+            os.remove(FW_TMP)
+        except OSError:
+            pass
+        return
+    # A hard reset, NOT supervisor.reload(): boot.py holds the rollback, and
+    # reload() does not run it. A new code.py that raised on import would sit
+    # at the REPL with nvm[3] at 0 and the three-strikes restore never firing.
+    stream_close("firmware installed")
+    microcontroller.reset()
+
+
+def fw_mark_healthy():
+    """Clear boot.py's rollback counter once this code.py has proved it runs:
+    FW_FIRST_CHECK_S of putting frames on the panel. Called from the frame
+    report (gif and fx), black_hold's idle and the service tick; one global
+    read once the mark is in."""
+    global fw_healthy
+    if fw_healthy or nvm is None:
+        return
+    if time.monotonic() < FW_FIRST_CHECK_S:
+        return
+    fw_healthy = True
+    if nvm[NVM_FW_TRIES] != 0:
+        nvm[NVM_FW_TRIES] = 0
+        print("srv: this firmware is healthy; rollback counter cleared")
+
+
 def stream_line(line):
     """One event line from /stream. PING is pure liveness (srv_last_rx was
     already fed); NEW means a bake waits on /current.gif; BYE is the server's
@@ -1033,6 +1210,12 @@ def stream_connect():
         # Sticky knob overrides (fx/README.md), empty after a reboot: the
         # server's mirror follows this header, not its last relayed click.
         req += "X-Knobs: %s\r\n" % knobs_report()
+        # Which code.py is running (absent until the first self-update) and
+        # why the last update did not take, if one did not.
+        if fw_etag:
+            req += "X-Firmware: %s\r\n" % fw_etag
+        if fw_error:
+            req += "X-Firmware-Error: %s\r\n" % fw_error
         if slot_error:
             # Why the last pull or drop did not take; cleared by the next
             # one that works, so it never outlives the problem.
@@ -1094,7 +1277,7 @@ def stream_service(release=None):
 
     `release` is forwarded to srv_fetch: see there for why it matters.
     """
-    global srv_next, srv_fails, srv_got_new, srv_got_bye, srv_last_rx
+    global srv_next, srv_fails, srv_got_new, srv_got_bye, srv_last_rx, fw_next
     srv_next = time.monotonic() + STREAM_CHECK_S  # rescheduled again below on
     #   failure paths; this covers the early returns
     if srv_state < 0 or srv_url is None:
@@ -1137,6 +1320,11 @@ def stream_service(release=None):
             return
         srv_fails = 0
         print("srv: stream open, %d ms" % int((time.monotonic() - t0) * 1000))
+        if fw_next == 0.0:
+            # First successful connect: schedule the self-update check a
+            # little later, never at boot. A panel must come up and play
+            # before it is allowed to rewrite its own code.
+            fw_next = time.monotonic() + FW_FIRST_CHECK_S
     while srv_sock is not None:
         try:
             n = srv_sock.recv_into(srv_rxmv)
@@ -1216,6 +1404,23 @@ def stream_service(release=None):
     elif time.monotonic() - srv_last_rx > STREAM_SILENCE_S:
         stream_close("silent %ds" % STREAM_SILENCE_S)
         srv_next = time.monotonic()
+    if reset_mode is not None:
+        # Close first so the server sees a clean disconnect and can time the
+        # reconnect, its only evidence the board came back. `reload` re-runs
+        # code.py; `reboot` is a hard reset that re-runs boot.py (and its
+        # rollback). Neither returns.
+        stream_close("%s requested" % reset_mode)
+        print("srv: %s now" % reset_mode)
+        if reset_mode == "reload":
+            supervisor.reload()
+        else:
+            microcontroller.reset()
+    fw_mark_healthy()
+    # Last, and only with the stream settled: an install resets the board, so
+    # nothing after it would run.
+    if fw_next and time.monotonic() >= fw_next and srv_sock is not None \
+            and may_install:
+        fw_check()
 
 
 def srv_due():
@@ -1252,6 +1457,10 @@ else:
         srv_etag = None
     print("srv: %s, cached gif %s, etag %s"
           % (srv_url, "yes" if srv_gif_present() else "no", srv_etag))
+fw_load_etag()
+print("srv: firmware %s, etag %s, boot tries %s"
+      % (FW_ROOT + "/code.py", fw_etag,
+         nvm[NVM_FW_TRIES] if nvm is not None else "n/a"))
 
 
 # ------------------------------------------------------------- tcp transport
@@ -1487,7 +1696,7 @@ def slots_report():
 def ctl_apply(line):
     """Resolve one command against the current slots. Returns the reply
     text; sets ctl_target when the carousel should move."""
-    global ctl_target
+    global ctl_target, reset_mode, fw_next
     words = line.strip().split()
     if not words:
         return "err empty"
@@ -1510,6 +1719,17 @@ def ctl_apply(line):
         return knob_unset(words[1], words[2] if len(words) == 3 else None)
     if cmd == "knobs":
         return "ok " + knobs_line()
+    if cmd in ("reload", "reboot"):
+        # Queued, as pull is: this runs inside the stream read loop, and
+        # resetting here would drop the socket mid-line. stream_service closes
+        # the stream first, so the server sees a clean disconnect.
+        reset_mode = cmd
+        return "ok %s queued" % cmd
+    if cmd == "update":
+        # Pull the hourly self-update check forward: a 304 when the image has
+        # not changed, which is the normal answer.
+        fw_next = time.monotonic()
+        return "ok firmware check queued"
     if cmd in ("pull", "drop"):
         if len(words) != 2:
             return "err %s wants a slot name" % cmd
@@ -1549,7 +1769,7 @@ def ctl_apply(line):
     else:
         return ("err unknown; try list|status|next|prev|slot N|fx NAME|gif NAME|"
                 "black|server|set FX KEY VALUE|unset FX [KEY]|knobs|"
-                "pull NAME|drop NAME")
+                "pull NAME|drop NAME|reload|reboot|update")
     return "ok %d %s" % (ctl_target, slot_name(slots[ctl_target]))
 
 
@@ -1762,6 +1982,7 @@ def stream_until_idle():
             frames = 0
             t_hdr = t_body = t_blit = 0.0
             t0 = now
+            fw_mark_healthy()  # streamed frames on the panel count too
     # Hand the panel back to the carousel with no client attached: the next
     # connect then starts from a clean frame boundary instead of inheriting
     # a half-sent frame. tcp_close is a no-op on the USB path.
@@ -1889,6 +2110,9 @@ def frame_account(label, work_t, now, delay):
         fps_shown = 0
         fps_worst = fps_late = 0.0
         fps_t = now
+        # Playing frames is the proof boot.py's rollback counter wants; this
+        # report runs for gifs and effects alike, server or no server.
+        fw_mark_healthy()
 
 
 # On-board effects. An fx slot is a module in /fx (see fx/gray_scott.py for
@@ -2027,6 +2251,7 @@ def black_hold():
             if srv_ctl_take():
                 return 3
             continue
+        fw_mark_healthy()
         time.sleep(0.05)
 
 

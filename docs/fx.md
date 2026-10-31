@@ -23,7 +23,10 @@ boards/matrixportal-s3/deploy.sh push fx/aurora.py # one file
 ```
 
 `code.py` auto-reloads on either write. The two paths are exclusive by the
-flash-ownership rule: `push` with the cable in gets HTTP 409 and says so.
+flash-ownership rule: `push` with the cable in gets HTTP 409 and says so. A
+pushed `code.py` does not stick: the board updates itself from the server
+image, so about 30 s after it reconnects it installs the image's build over
+it (see Device maintenance). Effects in `fx/` are not touched by that.
 
 ## Switching remotely: the control port, and the server relay
 

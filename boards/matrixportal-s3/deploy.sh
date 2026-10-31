@@ -15,6 +15,10 @@
 # and again 2026-10-23), so with the cable in use 'deploy'; with the board on
 # wall power the web workflow's PUT /fs/<path> is the only way in, and it is
 # followed by a byte-for-byte readback. code.py auto-reloads on the write.
+# The board also updates itself from the server image (fw_check), so a pushed
+# code.py is a bootstrap or a recovery, not a release: push drops /code.etag
+# first, the board then reports no X-Firmware, and its first check (~30 s
+# after it reconnects) installs the image's build over the pushed one.
 # Needs S3_HOST plus the settings.toml web API password:
 #   export S3_HOST=198.51.100.195 S3_WEB_PASSWORD=...
 set -eu
@@ -96,6 +100,18 @@ case "$MODE" in
       echo "error: $S3_HOST reports writable=${WRITABLE:-unreachable}; a USB host owns the flash (use: $0 deploy)" >&2
       exit 1
     }
+    for SRC in "$@"; do
+      if [ "$SRC" = boards/matrixportal-s3/code.py ]; then
+        # Before the write: code.py reloads the moment it lands and reads
+        # /code.etag at start-up. 404 = never self-updated, also fine.
+        CODE=$(curl -s -o /dev/null -w '%{http_code}' -u ":$S3_WEB_PASSWORD" \
+               -X DELETE "http://$S3_HOST/fs/code.etag")
+        case "$CODE" in
+          200|204|404) ;;
+          *) echo "error: DELETE /fs/code.etag -> HTTP $CODE" >&2; exit 1 ;;
+        esac
+      fi
+    done
     for SRC in "$@"; do
       [ -f "$SRC" ] || { echo "error: $SRC is not a file" >&2; exit 1; }
       case "$SRC" in

@@ -12,16 +12,19 @@
   ```
   `ledwall/firmware.py:strip_source` removes comments and docstrings and
   nothing else, and compiles the result before returning it. CircuitPython
-  auto-reloads; no reset needed. The S3 can also take `deploy.sh push` over
-  WiFi (native networking, web-workflow HTTP server). The M4 has no server
-  side at all — its ESP32 is a SPI co-processor — so **it updates itself
-  instead**: `fw_check()` asks `GET /firmware/64x32/code.py` with the ETag it
-  installed last, 30 s after its first successful connect and hourly after
-  that, verifies length and Adler-32 over the bytes it wrote, keeps the old
-  file as `/code.py.bak` and hard-resets into the new one. A build that cannot
-  reach a healthy state three boots running is rolled back by `boot.py`.
-  **Rebuilding the image is therefore how the M4 gets new firmware**; the
-  cable is the recovery path, not the delivery path.
+  auto-reloads; no reset needed. **Both boards update themselves** (the S3
+  since 0.22.3): `fw_check()` asks `GET /firmware/<geometry>/code.py` with
+  the ETag it installed last, 30 s after its first successful connect and
+  hourly after that, verifies length and Adler-32 over the bytes it wrote,
+  keeps the old file as `/code.py.bak` and hard-resets into the new one. A
+  build that cannot reach a healthy state (30 s of frames on the panel) three
+  boots running is rolled back by `boot.py` (`nvm[3]` on both boards).
+  **Rebuilding the image is therefore how a board gets new firmware**; the
+  cable is the M4's recovery path. The S3's is `deploy.sh push` over its web
+  workflow, which also outlives a `code.py` that dies at import: push drops
+  `/code.etag` first, so the board's next check puts the image's build back
+  over whatever was pushed. `boot.py` itself is never served — changing it is
+  a `push boards/matrixportal-s3/boot.py` (it runs on the next hard reset).
 - **Heap layout, not just heap size** (2026-10-26): stripping is not enough on
   its own. Every 0.16.x M4 build (0.16.0–0.16.6, 35.5–36.3 KB stripped) failed
   the first `gifio.OnDiskGif` after boot on this board: `MemoryError …
