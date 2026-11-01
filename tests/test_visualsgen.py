@@ -174,6 +174,18 @@ class FakeBoard:
             pass
 
     def line(self, timeout=10):
+        """The next event line, skipping `PING` as the firmware does: the
+        hold pings every STREAM_PING_S of idle (0.5 s here), so any wait
+        longer than that would otherwise read a keep-alive first. `timeout`
+        bounds the whole wait; "" is the server closing."""
+        deadline = time.monotonic() + timeout
+        while True:
+            line = self.raw_line(max(0.01, deadline - time.monotonic()))
+            if line != "PING":
+                return line
+
+    def raw_line(self, timeout=10):
+        """The next line as sent, keep-alives included."""
         self.sock.settimeout(timeout)
         return self.rf.readline().decode().rstrip("\n")
 
@@ -466,7 +478,7 @@ def test_bake_pushes_new_to_a_held_stream(server):
 def test_idle_stream_pings(server):
     board = FakeBoard(server, etag=current_etag(server))
     try:
-        assert board.line(timeout=3) == "PING"
+        assert board.raw_line(timeout=3) == "PING"
     finally:
         board.close()
 
@@ -2338,14 +2350,6 @@ def m4_board(server, *names):
     return board
 
 
-def ctl_line(board):
-    """The next control line, skipping the keep-alives."""
-    while True:
-        line = board.line()
-        if line != "PING":
-            return line
-
-
 def slot_rows(server, panel="m4"):
     return {s["name"]: s for s in jcall(server, "GET", f"/p/{panel}/gifs")[2]["slots"]}
 
@@ -2358,7 +2362,7 @@ def test_installing_a_catalog_piece_tells_the_board_to_pull_it(server):
     out = {}
 
     def board_acts():
-        out["line"] = ctl_line(board)
+        out["line"] = board.line()
         board.close()
         time.sleep(0.3)
         out["second"] = m4_board(server, "rain")
@@ -2407,7 +2411,7 @@ def test_a_live_script_bakes_into_a_slot_as_a_loop_at_panel_geometry(server):
         assert status == 202, body
         assert body["landed"] is False and body["queued"] == ["pull crawl"]
         assert body["source"] == {"kind": "live", "name": "ticker"}
-        assert ctl_line(board) == "CTL pull crawl"
+        assert board.line() == "CTL pull crawl"
 
         raw = call(server, "GET", "/p/m4/gifs/crawl.gif")[2]
         im = Image.open(io.BytesIO(raw))
@@ -2471,7 +2475,7 @@ def test_an_effect_bakes_into_a_slot_fitted_to_the_panel(server):
                                      "knobs": {"PEAK": 201}, "wait": 0})
             assert status == 202, body
             made.append(name)
-            assert ctl_line(board) == f"CTL pull {name}"
+            assert board.line() == f"CTL pull {name}"
             # PEAK 201 snaps to the knob's step of 5; no WARMUP_S on aurora
             assert body["source"] == {"kind": "fx", "name": "aurora",
                                       "knobs": {"PEAK": 200}, "fit": fit,
@@ -2491,13 +2495,13 @@ def test_an_effect_bakes_into_a_slot_fitted_to_the_panel(server):
                                  "fps": 2, "colors": 16, "wait": 0})
         assert status == 202, body
         made.append("ripples")
-        assert ctl_line(board) == "CTL pull ripples"
+        assert board.line() == "CTL pull ripples"
         assert body["source"]["warmup_s"] == 15.0 and body["source"]["fit"] == "squash"
         status, _, body = jcall(server, "POST", "/p/m4/gifs",
                                 {"name": "ripples", "fx": "ripples", "seconds": 2,
                                  "fps": 2, "colors": 16, "warmup": 0, "wait": 0})
         assert status == 202 and body["source"]["warmup_s"] == 0.0, body
-        assert ctl_line(board) == "CTL pull ripples"
+        assert board.line() == "CTL pull ripples"
 
         for bad in ({"name": "nope", "fx": "no-such-effect"},
                     {"name": "nope", "fx": "aurora", "knobs": {"NOPE": 1}},
@@ -2595,7 +2599,7 @@ def test_deleting_a_slot_queues_drop_and_takes_the_file_with_it(server):
     out = {}
 
     def board_acts():
-        out["line"] = ctl_line(board)
+        out["line"] = board.line()
         board.close()
         time.sleep(0.3)
         out["second"] = m4_board(server, "crawl")
@@ -2690,7 +2694,7 @@ def test_a_file_the_server_never_put_there_can_still_be_dropped(server):
 
     def board_acts():
         while True:
-            line = ctl_line(board)
+            line = board.line()
             if line.startswith("CTL drop"):
                 out["line"] = line
                 break
@@ -2728,7 +2732,7 @@ def test_the_s3_drops_a_usb_playlist_file_over_wifi(server):
 
     def board_acts():
         while True:
-            line = ctl_line(board)
+            line = board.line()
             if line.startswith("CTL drop"):
                 out["line"] = line
                 break
@@ -2787,7 +2791,7 @@ def test_a_reboot_lands_when_the_board_comes_back(server):
     out = {}
 
     def board_acts():
-        out["line"] = ctl_line(board)
+        out["line"] = board.line()
         board.close()
         time.sleep(0.3)
         out["second"] = m4_board(server)
@@ -2818,7 +2822,7 @@ def test_a_hard_reboot_relays_the_verb_that_reruns_boot_py(server):
         status, _, body = jcall(server, "POST", "/p/m4/reboot",
                                 {"hard": True, "wait": 0})
         assert status == 202, body
-        assert ctl_line(board) == "CTL reboot"
+        assert board.line() == "CTL reboot"
         assert body["command"] == "reboot" and body["hard"] is True
         assert body["landed"] is False and "booting" in body["note"]
         assert "boot.py" in body["note"]
@@ -2843,7 +2847,7 @@ def test_a_switch_the_m4_answers_with_black_is_reloaded_into_the_slot(server):
     out = {}
 
     def board_acts():
-        out["asked"] = ctl_line(first)
+        out["asked"] = first.line()
         first.close()
         parked = _m4_reports(server, "*black:0:black server:1:server gif:2:rain")
         try:
@@ -2879,7 +2883,7 @@ def test_a_switch_that_lands_relays_nothing_else(server):
     out = {}
 
     def board_acts():
-        out["asked"] = ctl_line(first)
+        out["asked"] = first.line()
         first.close()
         out["back"] = _m4_reports(server, "black:0:black server:1:server *gif:2:rain")
 
@@ -2986,7 +2990,7 @@ def test_a_firmware_check_is_not_relayed_to_a_board_already_on_this_build(server
         status, _, body = jcall(server, "POST", "/p/m4/firmware", {"check": True})
         assert status == 202, body
         assert body["relayed"] is True and body["queued"] == "update"
-        assert ctl_line(board) == "CTL update"
+        assert board.line() == "CTL update"
     finally:
         board.close()
     assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
@@ -3325,7 +3329,7 @@ def test_power_off_remembers_the_effect_and_on_puts_it_back_with_its_knobs(serve
         status, _, body = power(server, "s3", False)
         assert status == 202, body          # queued; this board never re-reports
         assert body["kind"] == "black" and body["queued"] == ["black"]
-        assert ctl_line(board) == "CTL black"
+        assert board.line() == "CTL black"
         assert body["power"]["resume"] == {"kind": "fx", "name": "aurora",
                                            "knobs": {"PEAK": 205}}
     finally:
@@ -3343,7 +3347,7 @@ def test_power_off_remembers_the_effect_and_on_puts_it_back_with_its_knobs(serve
                                    "knobs": {"PEAK": 205}}
         assert body["fallback"] is None
         assert body["queued"] == ["set aurora PEAK 205", "fx aurora"]
-        assert [ctl_line(board) for _ in range(2)] == ["CTL set aurora PEAK 205",
+        assert [board.line() for _ in range(2)] == ["CTL set aurora PEAK 205",
                                                        "CTL fx aurora"]
     finally:
         drop(board, server)
@@ -3360,7 +3364,7 @@ def test_power_on_a_panel_that_is_already_on_sends_nothing(server):
         assert "queued" not in body
         # Nothing was relayed: the next thing down the held stream is a
         # keep-alive, not a control line.
-        assert board.line(timeout=3) == "PING"
+        assert board.raw_line(timeout=3) == "PING"
     finally:
         drop(board, server)
 
@@ -3380,7 +3384,7 @@ def test_power_on_with_nothing_remembered_falls_back_to_the_server_loop(server):
         assert status == 202, body
         assert body["resumed"]["kind"] == "server"
         assert "nothing was saved" in body["fallback"]
-        assert ctl_line(board) == "CTL server"
+        assert board.line() == "CTL server"
     finally:
         drop(board, server, "m4")
 
@@ -3393,7 +3397,7 @@ def test_a_plain_black_show_remembers_too(server):
         status, _, body = jcall(server, "POST", "/p/s3/show",
                                 {"kind": "black", "wait": 0})
         assert status == 202, body
-        assert ctl_line(board) == "CTL black"
+        assert board.line() == "CTL black"
         assert power_of(server)["resume"] == {"kind": "gif", "name": "rain",
                                               "knobs": {}}
     finally:
@@ -3436,7 +3440,7 @@ def test_what_on_means_outlives_the_process(server):
     board = s3_board(server, slots=GIF_SLOTS)
     try:
         assert power(server, "s3", False)[0] == 202
-        assert ctl_line(board) == "CTL black"
+        assert board.line() == "CTL black"
     finally:
         drop(board, server)
     store = server.bakery.stores["s3"]
