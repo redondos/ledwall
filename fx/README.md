@@ -9,12 +9,15 @@ enforces the checkable parts of it on every file here.
 
 **You can deploy one of these from outside the repo** (0.8.4):
 `PUT /fx/<name>.py` validates the module under the simulator and then writes
-it to the board's flash over CircuitPython's web workflow. The board re-scans
-`/fx` on every carousel lap, so it appears as a slot within seconds, with no
-reboot and no USB. That is the path hermes uses, and the reason to prefer an
-effect over a live script: **an effect is on the board**, so it keeps playing
-with the server deleted, the pod rescheduled or the WiFi down. A live script
-dies with its stream.
+it to the board's flash over CircuitPython's web workflow. No USB, but not
+free: like any write to CIRCUITPY, it makes CircuitPython **reload
+`code.py`**. The panel goes dark, sticky knob overrides are lost (they last
+until the board restarts), and the board reopens the slot it saved, which
+takes as long as that effect's `start()` (~45 s for `blink_eye`). The new
+effect is a slot once it is back. That is the path hermes uses, and the
+reason to prefer an effect over a live script: **an effect is on the
+board**, so it keeps playing with the server deleted, the pod rescheduled
+or the WiFi down. A live script dies with its stream.
 
 What the validator refuses, before anything is written (`422`, naming the
 rule): a module that will not import; `SIZE` that does not divide 64; a
@@ -197,7 +200,7 @@ whole-grid ulab op costs 1–5 ms (`docs/fx.md`). A `start()` that fills
 grids pixel by pixel therefore takes seconds, and **a `start`-scope knob
 pays it on every change, with the panel frozen**: `blink_eye` (on the
 server) builds its lids and iris in per-pixel loops, ~43,000 element
-writes, and every `PUPIL` change froze the eye for ~15 s. Two steps fix it:
+writes, and every `PUPIL` change froze the eye for 15–23 s. Two steps fix it:
 
 1. **Split what the knob changes from what it does not, and keep the rest.**
    The iris depends on `PUPIL` only through `t = (r - P) / (R - P)`; the
@@ -206,8 +209,8 @@ writes, and every `PUPIL` change froze the eye for ~15 s. Two steps fix it:
    as aurora does), not pixel loops.
 2. **Rebuild the dependent part with whole-grid ops, lazily, and declare
    the knob `frame` scope.** `frame()` compares the global with the value
-   it last built for and rebuilds once when it moved: a dozen ulab ops,
-   a few tens of ms on one frame, instead of a full `start()`:
+   it last built for and rebuilds once when it moved: a dozen ulab ops on
+   one frame, instead of a full `start()`:
 
 ```python
 def iris_grids(self):            # in start(): PUPIL-independent, once
@@ -236,17 +239,21 @@ def frame(self):
 ```
 
 Under the simulator that version renders frame-for-frame the same indices
-as the loop it replaces. The allocations in `build_iris` are fine: they
-happen once per change, not per frame. Prefer this to `start` scope
-whenever the knob feeds a precomputed table; keep `start` for knobs that
-change array shapes. The same split applies to an effect's open: per-pixel
-loops in `start()` are what make switching *to* it slow.
+as the loop it replaces. On the S3 (2026-10-31, a copy of `blink_eye` with
+only the iris changed) a `PUPIL` change answered in 0.16 s; the worst frame
+in that 5 s window was 176 ms, at 14.3 fps, against a ~23 s freeze before.
+The allocations in `build_iris` are fine: they happen once per change, not
+per frame. Prefer this to `start` scope whenever the knob feeds a
+precomputed table; keep `start` for knobs that change array shapes. The
+same split applies to an effect's open: the copy, still with per-pixel
+lids, opened in 36 s against 45 s, so the lids are the rest of that cost.
 
 ## Control grammar (port 5002 and the server's `CTL` relay)
 
 ```
 set NAME KEY VALUE     # clamp/check against KNOBS, apply per scope; VALUE is
-                       #   the rest of the line, so text may hold spaces
+                       #   the rest of the line, so text may hold spaces;
+                       #   the value it already has: "ok … (unchanged)", no apply
 fire NAME KEY VALUE    # an event: state.event(KEY, VALUE), every time
 unset NAME [KEY]       # back to defaults, one knob or all
 knobs                  # ok NAME KEY=VALUE ... for the running effect
@@ -279,8 +286,9 @@ curl -s -X POST $S/p/s3/show -d '{"kind":"fx","name":"NAME","wait":8}'
 The `200` carries `checks`: the measured `mean_lum`, `peak` and `moving` the
 validator saw, plus `board: "created" | "replaced"` — the board's own answer,
 after the source was read back and compared byte for byte. `DELETE /fx/<name>`
-removes it from the board and the server; the effects baked into the image are
-`409` (change them in the repo and rebuild).
+removes it from the board and the server, and reloads `code.py` the same
+way; the effects baked into the image are `409` (change them in the repo and
+rebuild).
 
 Then watch the board's `fx: NAME …` frame-time line on the console: that is
 the only measurement of the budget that counts. `CIRCUITPY/bench_fx.py`
