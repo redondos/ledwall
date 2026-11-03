@@ -113,10 +113,11 @@ class Panel:
     """One physical display: routing id, geometry, and its own size budget."""
 
     __slots__ = ("id", "label", "width", "height", "cap", "aliases", "geo",
-                 "stream_host", "takes_slots")
+                 "stream_host", "takes_slots", "model", "runs_fx")
 
     def __init__(self, id: str, label: str, width: int, height: int, cap: int,
-                 aliases: tuple[str, ...], takes_slots: bool = False):
+                 aliases: tuple[str, ...], takes_slots: bool = False,
+                 model: str | None = None, runs_fx: bool = False):
         self.id = id
         self.label = label
         self.width = width
@@ -134,6 +135,15 @@ class Panel:
         # Without this the slot API would store a file, relay a line the board
         # ignores, and answer 202 forever: a refusal is the honest answer.
         self.takes_slots = takes_slots
+        # The hardware model, which is what a scene belongs to: every board of
+        # one model has the same geometry and the same firmware abilities, so
+        # a scene written for one plays on all of them. One board per model
+        # today, so the id doubles as the model; a second S3 gets its own id
+        # and model "s3".
+        self.model = model or id
+        # Whether the firmware runs Python effects itself (`fx NAME`). The M4
+        # has no effect engine: an fx step there could only fail at play time.
+        self.runs_fx = runs_fx
 
     @property
     def geometry(self) -> str:
@@ -151,6 +161,8 @@ class Panel:
             "aliases": list(self.aliases),
             "stream": self.stream_host is not None,
             "slots": self.takes_slots,
+            "model": self.model,
+            "fx": self.runs_fx,
         }
 
 
@@ -176,7 +188,7 @@ PANELS = (
            "old", "old screen", "old display", "wall"), takes_slots=True),
     Panel("s3", "MatrixPortal S3", 64, 64, 3 * 1024 * 1024,
           ("64x64", "small", "small screen", "small display",
-           "new", "new screen", "new display"), takes_slots=True),
+           "new", "new screen", "new display"), takes_slots=True, runs_fx=True),
 )
 
 # Which panel the unscoped /current.gif and /stream aliases mean. This is the
@@ -401,6 +413,7 @@ class Previewer:
 # filesystem can carry; the byte budget is enforced per panel against cap().
 SLOT_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,23}")
 SLOT_MAX_FILES = 12
+BOARD_NAME_MAX = 32
 # Bake bounds for the two generative sources. Narrower than a /pattern bake
 # on purpose: a slot is written to flash and then played for hours, so the
 # honest knobs are "how long a loop" and "how big a palette", and 20 fps is
@@ -1588,6 +1601,155 @@ class GifSlots:
         return dict(row)
 
 
+# What the flash on both boards is rated for, and how the wear estimate is
+# made. Both chips (the M4's GD25Q16-class QSPI part, the S3 module's 8 MB
+# flash) are rated for at least 100,000 erase cycles per 4 KB sector, and
+# CircuitPython does no wear levelling on either: CIRCUITPY is one FAT volume
+# written straight onto raw sectors. File data spreads itself across the free
+# space, but the FAT and the directory sit in a few fixed sectors that are
+# erased on every file the board creates, rewrites or deletes. Those sectors
+# wear out first, so the number worth showing is an estimate of *their* erase
+# count, not bytes written divided by capacity, which would flatter the chip
+# by orders of magnitude. ~4-8 erases of the hottest sector per installed
+# file was worked out from FatFs's write pattern (FAT window, directory entry
+# on create and close, the old file's entries on replace); 10 is the
+# deliberately pessimistic round number. A firmware update writes two files
+# (the new code.py and the copy kept as code.py.bak) plus an ETag sidecar; a
+# drop rewrites only the metadata. The board cannot report sector wear, so
+# all of this is counted from the writes this server caused, nothing more.
+FLASH_ENDURANCE_CYCLES = 100_000
+WEAR_ERASES = {"slot": 10, "server": 10, "fx": 10, "firmware": 20, "drop": 4}
+WEAR_CAUTION = 0.5
+WEAR_BAD = 0.9
+WEAR_LOG_MAX = 200
+
+
+class WearLedger:
+    """Every flash write this server caused on one board, kept in
+    `<panel>/wear.json` so a rollout does not reset the count to zero.
+
+    Kinds: `slot` (a gif install the board's report confirmed), `server` (a
+    200 on /server.gif to the board itself), `fx` (an effect pushed over the
+    web workflow), `firmware` (the board reporting a new code.py ETag), `drop`
+    (a slot delete the board confirmed). Writes the server did not cause —
+    USB copies, code.py edits by hand, CircuitPython's own files — are not
+    here, and the report says so rather than pretending to be the chip.
+    """
+
+    def __init__(self, panel: Panel, data_dir: Path):
+        self.panel = panel
+        self.path = data_dir / "wear.json"
+        self._lock = threading.Lock()
+        self.data: dict | None = None
+
+    def load(self):
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text())
+        except ValueError:
+            log(f"[wear:{self.panel.id}] {self.path} is not JSON; counting afresh")
+            return
+        if isinstance(data, dict) and isinstance(data.get("by_kind"), dict):
+            self.data = data
+
+    def _fresh(self) -> dict:
+        return {"since": _now_iso(), "seeded": None, "writes": 0, "bytes": 0,
+                "erases": 0, "by_kind": {}, "log": [], "firmware_etag": None}
+
+    def _add(self, kind: str, name: str, nbytes: int, at: str, seeded: bool):
+        d = self.data
+        erases = WEAR_ERASES[kind]
+        d["writes"] += 1
+        d["bytes"] += nbytes
+        d["erases"] += erases
+        k = d["by_kind"].setdefault(kind, {"writes": 0, "bytes": 0})
+        k["writes"] += 1
+        k["bytes"] += nbytes
+        row = {"at": at, "kind": kind, "name": name, "bytes": nbytes}
+        if seeded:
+            row["seeded"] = True
+        d["log"].append(row)
+        d["log"].sort(key=lambda r: r["at"])
+        del d["log"][:-WEAR_LOG_MAX]
+
+    def _save(self):
+        try:
+            _write_atomic(self.path, json.dumps(self.data, indent=1).encode() + b"\n")
+        except OSError as exc:   # the write happened either way; say so and go on
+            log(f"[wear:{self.panel.id}] cannot persist {self.path}: {exc}")
+
+    def seed(self, rows: list[dict], note: str):
+        """Start a ledger that has never existed from what the server still
+        remembers: rows of {at, kind, name, bytes}. A lower bound, labelled
+        as one; a ledger that already exists is never re-seeded."""
+        with self._lock:
+            if self.data is not None:
+                return
+            self.data = self._fresh()
+            self.data["seeded"] = {"at": self.data["since"], "writes": len(rows),
+                                   "note": note}
+            for r in rows:
+                self._add(r["kind"], r["name"], int(r["bytes"]),
+                          r.get("at") or self.data["since"], True)
+            self._save()
+        log(f"[wear:{self.panel.id}] new ledger, seeded with {len(rows)} write(s)")
+
+    def record(self, kind: str, name: str, nbytes: int):
+        with self._lock:
+            if self.data is None:
+                self.data = self._fresh()
+            self._add(kind, name, int(nbytes), _now_iso(), False)
+            self._save()
+
+    def note_firmware(self, etag: str, nbytes: int):
+        """The board named the code.py it runs. A tag different from the last
+        one it named is a self-update that installed: the new file plus the
+        backup copy of the old one, both about this size."""
+        if not etag:
+            return
+        with self._lock:
+            if self.data is None:
+                self.data = self._fresh()
+            prev = self.data.get("firmware_etag")
+            if prev == etag:
+                return
+            self.data["firmware_etag"] = etag
+            if prev is not None:
+                self._add("firmware", etag, 2 * nbytes, _now_iso(), False)
+            self._save()
+
+    def summary(self) -> dict:
+        """Badge-sized: what a board card shows."""
+        with self._lock:
+            d = self.data or self._fresh()
+            used = d["erases"] / FLASH_ENDURANCE_CYCLES
+            return {"status": "bad" if used >= WEAR_BAD else
+                              "caution" if used >= WEAR_CAUTION else "good",
+                    "used": round(used, 6), "erases": d["erases"],
+                    "endurance": FLASH_ENDURANCE_CYCLES,
+                    "writes": d["writes"], "bytes": d["bytes"], "since": d["since"]}
+
+    def report(self) -> dict:
+        out = self.summary()
+        with self._lock:
+            d = copy.deepcopy(self.data or self._fresh())
+        per = WEAR_ERASES["slot"]
+        out.update({
+            "installs_left": max(0, (FLASH_ENDURANCE_CYCLES - d["erases"]) // per),
+            "by_kind": d["by_kind"], "seeded": d["seeded"],
+            "log": d["log"][::-1],
+            "model": {"erases_per_write": WEAR_ERASES,
+                      "caution_at": WEAR_CAUTION, "bad_at": WEAR_BAD,
+                      "note": "estimated erase cycles on the most-worn 4 KB "
+                              "sector (the FAT and directory, rewritten on "
+                              "every file write; CircuitPython does no wear "
+                              "levelling), counted from the writes this server "
+                              "caused, worst case. USB copies, hand edits and "
+                              "CircuitPython's own files are not counted."}})
+        return out
+
+
 class Store:
     """One panel's slice of $DATA_DIR: its GIF, sidecars, and stream waiters."""
 
@@ -1655,7 +1817,13 @@ class Store:
         # The replaceable carousel files this panel carries, as opposed to
         # `slots` above, which is what the board says it is actually holding.
         self.gifs = GifSlots(panel, data_dir)
+        # Every flash write this server caused on the board: the wear estimate.
+        self.wear = WearLedger(panel, data_dir)
         self.streamer = Streamer(panel)
+        # What people call this board ("kitchen S3"); None = its id. Display
+        # only, so a write button can name its target once a model has two.
+        self.name_file = data_dir / "name.json"
+        self.name: str | None = None
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -1663,6 +1831,13 @@ class Store:
         """Adopt existing state on startup (pod restart, PVC reuse)."""
         self.dir.mkdir(parents=True, exist_ok=True)
         self.gifs.load()
+        self.wear.load()
+        if self.name_file.exists():
+            try:
+                saved = json.loads(self.name_file.read_text()).get("name")
+                self.name = saved if isinstance(saved, str) and saved else None
+            except (ValueError, AttributeError):
+                pass
         if self.device_file.exists():
             try:
                 dev = json.loads(self.device_file.read_text())
@@ -1712,6 +1887,16 @@ class Store:
         log(f"[store:{self.panel.id}] adopted current.gif: {len(data)} bytes, "
             f"{frames} frames, etag {etag}, source {source}")
 
+    def set_name(self, name):
+        if name is not None and not isinstance(name, str):
+            raise ApiError(400, "name is a string, or null to forget it")
+        name = " ".join((name or "").split())
+        if len(name) > BOARD_NAME_MAX or not name.isprintable():
+            raise ApiError(400, f"a board name is at most {BOARD_NAME_MAX} printable "
+                                f"characters")
+        self.name = name or None
+        _write_atomic(self.name_file, json.dumps({"name": self.name}).encode() + b"\n")
+
     # ---- reads -------------------------------------------------------------
 
     def status(self) -> dict:
@@ -1722,7 +1907,9 @@ class Store:
             "etag": None, "bytes": 0, "seconds": None,
             "updated_at": None, "source": None,
         })
+        out["name"] = self.name
         out["device"] = self.device
+        out["wear"] = self.wear.summary()
         out["slots"] = self.slots
         out["slots_at"] = self.slots_at
         out["streams"] = self.streams
@@ -1882,6 +2069,13 @@ class Store:
                     self.firmware["error"] = why
             else:
                 self.firmware = None
+        if tag and not why:
+            try:
+                nbytes = len(firmware_file(self.panel)[0]) \
+                    if tag == firmware_etag(self.panel) else 0
+            except ApiError:
+                nbytes = 0
+            self.wear.note_firmware(tag, nbytes)
 
     def note_slot_error(self, error: str):
         """The board's X-Slot-Error: one line saying why its last pull or drop
@@ -1905,13 +2099,14 @@ class Store:
                 if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", why):
                     del self.pending_pulls[name]
                 elif name in names:
-                    installed.append(self.pending_pulls.pop(name))
+                    installed.append((name, self.pending_pulls.pop(name)))
                 elif self.slots_seq - p["seq"] > 3:
                     # A batch where another pull succeeded reloads the board
                     # and wipes this one's error: three reports without it
                     # is a pull that did not take.
                     del self.pending_pulls[name]
-        for p in installed:
+        for name, p in installed:
+            self.wear.record("slot", name, p["bytes"])
             if self.on_installed:
                 self.on_installed(self, p["source"], p["bytes"])
 
@@ -2247,19 +2442,13 @@ class Presets:
             self._save()
 
 
-
-# Steps that cost a flash write on the board, and what that costs: the board
-# downloads the bake and writes 100-700 KB to its own flash, which is the wear
-# the flash-wear rule in docs/server-mode.md exists to prevent. A scene that cycles
-# two distinct bakes rewrites flash every lap, forever, so the two limits below are
-# refusals rather than warnings. Revisiting the *same* baked gif — including the
-# same pattern with the same knobs — is free: the board already holds /server.gif.
+# Kinds a /show bakes into /server.gif (the board downloads and writes it to
+# flash). Scenes no longer use them that way — a scene step plays content
+# from a slot (resolve_step) — so they matter only to a one-off /show.
 BAKE_KINDS = ("pattern", "catalog")
-BAKE_MIN_SECONDS = 300.0
 STEP_MIN_SECONDS = 5.0
 STEP_MAX_SECONDS = 86400.0
 SCENE_MAX_STEPS = 64
-SCENE_MAX_BAKES = 1
 # How long a step that would not land is left before moving on. Short enough
 # that a dead script does not hold the wall, long enough that a board which is
 # merely reconnecting does not make the runner machine-gun through every step:
@@ -2275,20 +2464,31 @@ SCENE_ERROR_HOLD_S = 5.0
 SCENE_LAND_WAIT_S = 8.0
 
 
+# The model every scene saved before scenes had one belongs to. They were all
+# validated against the S3 (the only board with a frame port and an effect
+# engine) and all of them were written for it; the M4 merely listed them and
+# failed every fx step at play time.
+SCENE_LEGACY_MODEL = "s3"
+
+
 class Scenes:
     """Named slideshows, one JSON file under $DATA_DIR beside presets.json.
 
     A scene is an ordered list of steps, each a `/show` spec plus the seconds
     to hold it: {"steps": [{"kind","name","knobs","seconds"}, …],
-    "loop": true, "shuffle": false}. A step is validated exactly as a show
-    request is, so a scene cannot hold anything `/show` would refuse."""
+    "loop": true, "shuffle": false, "model": "s3"}. A step is validated
+    exactly as a show request is, so a scene cannot hold anything `/show`
+    would refuse. `model` is the hardware model it is written for (0.25.0):
+    it plays on every board of that model and is refused on any other."""
 
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.Lock()
         self.items: dict[str, dict] = {}
 
-    def load(self):
+    def load(self, infer=None):
+        """`infer(scene) -> model` names the model of a scene saved before
+        scenes had one; without it they are all SCENE_LEGACY_MODEL."""
         if not self.path.exists():
             return
         try:
@@ -2299,15 +2499,24 @@ class Scenes:
         if isinstance(data, dict):
             self.items = {k: v for k, v in data.items()
                           if isinstance(v, dict) and isinstance(v.get("steps"), list)}
+            legacy = [k for k, v in self.items.items() if not v.get("model")]
+            for k in legacy:
+                self.items[k]["model"] = (infer(self.items[k]) if infer
+                                          else SCENE_LEGACY_MODEL)
+            if legacy:
+                self._save()
+                log(f"[scenes] {len(legacy)} scene(s) had no model; now "
+                    + ", ".join(f"{k}: {self.items[k]['model']}" for k in sorted(legacy)))
             log(f"[scenes] loaded {len(self.items)}: {', '.join(sorted(self.items)) or 'none'}")
 
     def _save(self):
         _write_atomic(self.path, json.dumps(self.items, indent=2, sort_keys=True)
                       .encode() + b"\n")
 
-    def list(self) -> dict:
+    def list(self, model: str | None = None) -> dict:
         with self._lock:
-            return {k: copy.deepcopy(v) for k, v in sorted(self.items.items())}
+            return {k: copy.deepcopy(v) for k, v in sorted(self.items.items())
+                    if model is None or v.get("model") == model}
 
     def get(self, name: str) -> dict:
         with self._lock:
@@ -2317,9 +2526,9 @@ class Scenes:
                                 f"{', '.join(sorted(self.items)) or 'none'}")
         return copy.deepcopy(item)
 
-    def put(self, name: str, body: dict) -> dict:
+    def put(self, name: str, body: dict, model: str) -> dict:
         scene = {"steps": body["steps"], "loop": body["loop"],
-                 "shuffle": body["shuffle"], "saved_at": _now_iso()}
+                 "shuffle": body["shuffle"], "model": model, "saved_at": _now_iso()}
         with self._lock:
             self.items[name] = scene
             self._save()
@@ -2331,6 +2540,31 @@ class Scenes:
                 raise ApiError(404, f"no scene {name!r}")
             del self.items[name]
             self._save()
+
+
+def infer_scene_model(scene: dict, stores: dict) -> str:
+    """The model a scene that names none was written for, read off its steps:
+    every scene saved before 0.25.0, and a new one PUT by a client that
+    predates models.
+
+    An effect or a streamed step can only have been meant for the S3. A scene
+    of nothing but gif slots (and black) was built from one board's own
+    carousel — on 2026-11-03 an "M4-slots" scene of the M4's slot names
+    already existed — so it belongs to the model whose boards hold every one
+    of those names (in the slot manifest or the board's last report), when
+    exactly one model's do. Anything else keeps the old meaning."""
+    steps = scene.get("steps") if isinstance(scene.get("steps"), list) else []
+    steps = [s for s in steps if isinstance(s, dict)]
+    if any(s.get("kind") in ("fx",) + STREAMED_KINDS for s in steps):
+        return SCENE_LEGACY_MODEL
+    gifs = {s.get("name") for s in steps if s.get("kind") == "gif"}
+    if gifs:
+        holders = {st.panel.model for st in stores.values()
+                   if gifs <= set(st.gifs.list())
+                   | {s["name"] for s in st.slots or () if s["kind"] == "gif"}}
+        if len(holders) == 1:
+            return holders.pop()
+    return SCENE_LEGACY_MODEL
 
 
 # ---- where a visual came from -------------------------------------------------
@@ -2617,6 +2851,12 @@ class Provenance:
             f["last"] = {"at": _now_iso(), "panel": panel, "bytes": nbytes}
             self._dirty = True
 
+    def flash_records(self) -> dict:
+        """{"<kind>/<id>": flash} for every visual a board has downloaded."""
+        with self._lock:
+            return {k: copy.deepcopy(v["flash"]) for k, v in self.items.items()
+                    if isinstance(v, dict) and v.get("flash")}
+
     def get(self, kind: str, ident: str) -> dict | None:
         with self._lock:
             rec = self.items.get(f"{kind}/{ident}")
@@ -2857,6 +3097,39 @@ class ShowTracker:
         threading.Thread(target=loop, daemon=True, name="shown").start()
 
 
+def wear_seed(store: "Store", provenance: Provenance) -> tuple[list[dict], str]:
+    """What a board's first ledger starts from: the writes the server can
+    still reconstruct. Two sources, neither complete: the history's per-visual
+    flash counters (kept only since 2026-10, attributed to the board that
+    took the visual last), and the slot manifest (every managed slot was
+    written at least once). A slot whose source the history already counts on
+    this board is not counted twice."""
+    rows, counted = [], set()
+    slot_of = {(r["source"].get("kind"), r["source"].get("name")): name
+               for name, r in store.gifs.list().items()}
+    for key, f in provenance.flash_records().items():
+        last = f.get("last") or {}
+        if last.get("panel") != store.panel.id or not f.get("writes"):
+            continue
+        kind, _, ident = key.partition("/")
+        counted.add((kind, ident))
+        wkind = "fx" if kind == "fx" else \
+            "slot" if (kind, ident) in slot_of else "server"
+        label = slot_of[(kind, ident)] if wkind == "slot" else key
+        n = int(f["writes"])
+        for _ in range(n):
+            rows.append({"at": last.get("at"), "kind": wkind, "name": label,
+                         "bytes": int(f["bytes"]) // n})
+    for name, r in store.gifs.list().items():
+        src = (r["source"].get("kind"), r["source"].get("name"))
+        if src not in counted:
+            rows.append({"at": r.get("at"), "kind": "slot", "name": name,
+                         "bytes": int(r.get("bytes", 0))})
+    return rows, ("a lower bound reconstructed from the per-visual flash history "
+                  "(kept since 2026-10) and the slot manifest; every write since "
+                  "is counted as it happens")
+
+
 def wire_history(stores: dict, catalog: Catalog, fx: dict, scripts: "LiveLibrary",
                  provenance: Provenance) -> ShowTracker:
     """Connect the boards' stores to the history: slot installs count as
@@ -2870,26 +3143,41 @@ def wire_history(stores: dict, catalog: Catalog, fx: dict, scripts: "LiveLibrary
 
     for store in stores.values():
         store.on_installed = installed
+        store.wear.seed(*wear_seed(store, provenance))
     return ShowTracker(stores, catalog, provenance, exists)
 
 
 def validate_scene(body, fx_catalog: dict, catalog: Catalog,
                    scripts: "LiveLibrary", panel: Panel, ctl_ok: bool = True) -> dict:
-    """Shape-check a scene against one panel. Every step is validated as a show
-    spec for that panel, so an effect the M4 cannot run is refused here rather
-    than skipped at 3am. `ctl_ok` is False for a board that holds a stream but
-    reports no slots, which can take neither a control line nor a frame — on
-    that panel a scene can only be baked steps, and one distinct asset per scene."""
+    """Shape-check a scene against one panel of its model.
+
+    Since 0.25.0 a step names *content*, and each board resolves it at play
+    time (resolve_step): an effect runs natively where the firmware has an
+    engine, a live script or stream goes over the frame port where there is
+    one, and everything else — a catalog piece, a pattern, an effect or live
+    script on a board that can do neither — plays from whichever of the
+    board's slots holds that content. Nothing in a scene bakes to
+    /server.gif any more, so the old flash-wear rules for baked steps (a
+    five-minute floor, one distinct bake per scene) have nothing left to
+    guard: a scene costs flash only when something is installed, and that is
+    asked for, priced and confirmed separately.
+
+    `ctl_ok` is False for a board that holds a stream but reports no slots:
+    it can be told nothing, so only streamed steps are left to it."""
     if not isinstance(body, dict) or not isinstance(body.get("steps"), list):
         raise ApiError(400, 'body wants {"steps": [{"kind","name","seconds"}, …], '
                             '"loop": true, "shuffle": false}')
+    model = body.get("model")
+    if model is not None and model != panel.model:
+        raise ApiError(400, f"this scene is written for model {model!r} and "
+                            f"{panel.id} is model {panel.model!r}: a scene plays "
+                            f"only on boards of the model it was written for")
     steps = body["steps"]
     if not steps:
         raise ApiError(400, "a scene needs at least one step")
     if len(steps) > SCENE_MAX_STEPS:
         raise ApiError(400, f"a scene holds at most {SCENE_MAX_STEPS} steps")
     out = []
-    bakes = set()
     for i, raw in enumerate(steps):
         if not isinstance(raw, dict):
             raise ApiError(400, f"step {i + 1} is not an object")
@@ -2898,31 +3186,105 @@ def validate_scene(body, fx_catalog: dict, catalog: Catalog,
             raise ApiError(400, f"step {i + 1}: seconds must be a number")
         spec = validate_show_spec({k: v for k, v in raw.items() if k != "seconds"},
                                   fx_catalog, catalog, scripts)
-        if spec["kind"] in STREAMED_KINDS and panel.stream_host is None:
+        kind = spec["kind"]
+        if kind == "stream" and panel.stream_host is None:
             raise ApiError(400, f"step {i + 1}: {panel.id} has no frame port, so it "
-                                f"cannot show {spec['kind']} {spec['name']!r}")
-        if spec["kind"] in CTL_KINDS and not ctl_ok:
+                                f"cannot show stream {spec['name']!r}")
+        streamed = kind in STREAMED_KINDS and panel.stream_host is not None
+        if not ctl_ok and not streamed:
             raise ApiError(400, f"step {i + 1}: {panel.id} has no control channel, so "
-                                f"it cannot be told to show {spec['kind']} "
-                                f"{spec['name']!r} — it takes pattern and catalog only")
-        floor = BAKE_MIN_SECONDS if spec["kind"] in BAKE_KINDS else STEP_MIN_SECONDS
-        if not floor <= float(seconds) <= STEP_MAX_SECONDS:
-            extra = (" — a bake writes 100-700 KB to the board's flash every time "
-                     "it comes round, so it is held for minutes, not seconds"
-                     if spec["kind"] in BAKE_KINDS else "")
-            raise ApiError(400, f"step {i + 1} ({spec['kind']} {spec['name']!r}): "
-                                f"seconds must be {floor:g}..{STEP_MAX_SECONDS:g}{extra}")
-        if spec["kind"] in BAKE_KINDS:
-            bake = (spec["kind"], spec["name"],
-                    json.dumps(spec["knobs"], sort_keys=True, separators=(",", ":")))
-            bakes.add(bake)
-            if len(bakes) > SCENE_MAX_BAKES:
-                raise ApiError(400, "at most one baked step (pattern or catalog) per "
-                                    "scene: a second distinct one means both are "
-                                    "re-downloaded and rewritten to flash on every lap")
+                                f"it cannot be told to show {kind} {spec['name']!r} — "
+                                f"its firmware takes only streamed frames")
+        if not STEP_MIN_SECONDS <= float(seconds) <= STEP_MAX_SECONDS:
+            raise ApiError(400, f"step {i + 1} ({kind} {spec['name']!r}): seconds "
+                                f"must be {STEP_MIN_SECONDS:g}..{STEP_MAX_SECONDS:g}")
         out.append({**spec, "seconds": float(seconds)})
     return {"steps": out, "loop": bool(body.get("loop", True)),
             "shuffle": bool(body.get("shuffle", False))}
+
+
+def step_content(spec: dict) -> tuple[str, str] | None:
+    """The library item a step stands for, as a slot's `source` names it:
+    (kind, name). None for steps that are not content (black, server) or
+    that name a slot directly (gif)."""
+    kind, name = spec.get("kind"), spec.get("name")
+    if kind in ("catalog", "pattern", "fx", "live"):
+        return kind, name
+    if kind == "stream":
+        return ("fx", name[3:]) if name.startswith("fx:") else ("pattern", name)
+    return None
+
+
+# How a step reaches one board, cheapest first. `slot` and the three before it
+# cost nothing to play; `pending` is installed on the server and not yet
+# pulled; `install` is content the board does not hold; `missing` names a
+# slot that neither the board nor this server knows, which nothing here can
+# install.
+STEP_PLAYABLE = ("instant", "native", "stream", "slot")
+
+
+def resolve_step(store: "Store", spec: dict, catalog: Catalog) -> dict:
+    """Where one scene step comes from on this board, right now.
+
+    A slot counts once the board's own report lists it; the manifest alone
+    is a promise. Content is matched on the slot's recorded source, kind and
+    name — a step's knobs do not pick between two bakes of one effect, and a
+    slot plays with the knobs it was baked with."""
+    panel = store.panel
+    kind, name = spec["kind"], spec["name"]
+    if kind in ("black", "server"):
+        return {"how": "instant", "slot": None, "source": None, "bytes": None}
+    on_board = {s["name"] for s in store.slots or () if s["kind"] == "gif"}
+    rows = store.gifs.list()
+    if kind == "gif":
+        how = ("slot" if name in on_board else "pending" if name in rows else "missing")
+        row = rows.get(name) or {}
+        return {"how": how, "slot": name, "source": row.get("source"),
+                "bytes": row.get("bytes")}
+    if kind == "fx" and panel.runs_fx:
+        return {"how": "native", "slot": None, "source": None, "bytes": None}
+    if kind in STREAMED_KINDS and panel.stream_host is not None:
+        return {"how": "stream", "slot": None, "source": None, "bytes": None}
+    ckind, cname = step_content(spec)
+    holders = sorted(n for n, r in rows.items()
+                     if (r.get("source") or {}).get("kind") == ckind
+                     and (r.get("source") or {}).get("name") == cname)
+    source = {"kind": ckind, "name": cname}
+    for n in holders:
+        if n in on_board:
+            return {"how": "slot", "slot": n, "source": source, "bytes": rows[n]["bytes"]}
+    if holders:
+        return {"how": "pending", "slot": holders[0], "source": source,
+                "bytes": rows[holders[0]]["bytes"]}
+    nbytes = None
+    if ckind == "catalog":
+        path = catalog.asset(cname, panel.id)
+        nbytes = path.stat().st_size if path is not None else None
+    return {"how": "install", "slot": None, "source": source, "bytes": nbytes}
+
+
+def scene_plan(store: "Store", scene: dict, catalog: Catalog) -> dict:
+    """Every step of a scene resolved on one board, and what it would take to
+    play all of it: the distinct content to install and its known size.
+    Sizes are null for content that is rendered on install (an effect, a live
+    script or a pattern on a board that cannot run it); POST /p/<panel>/gifs
+    with `dry_run` prices one exactly."""
+    steps = [resolve_step(store, s, catalog) for s in scene["steps"]]
+    installs, seen = [], set()
+    for st in steps:
+        if st["how"] == "install":
+            key = (st["source"]["kind"], st["source"]["name"])
+            if key not in seen:
+                seen.add(key)
+                installs.append({"source": st["source"], "bytes": st["bytes"]})
+    playable = sum(st["how"] in STEP_PLAYABLE for st in steps)
+    return {"panel": store.panel.id, "steps": steps,
+            "ready": playable == len(steps), "playable": playable,
+            "pending": sum(st["how"] == "pending" for st in steps),
+            "missing": sum(st["how"] == "missing" for st in steps),
+            "installs": installs,
+            "install_bytes": sum(i["bytes"] or 0 for i in installs),
+            "unknown_sizes": sum(i["bytes"] is None for i in installs)}
 
 
 class SceneRunner:
@@ -2950,10 +3312,11 @@ class SceneRunner:
       of dropping it to whatever is on flash.
     """
 
-    def __init__(self, store: "Store", path: Path, show):
+    def __init__(self, store: "Store", path: Path, show, resolve):
         self.store = store
         self.path = path          # $DATA_DIR/<panel>/scene.json
         self.show = show          # (spec, wait, stop) -> (status, result)
+        self.resolve = resolve    # spec -> resolve_step(store, spec, catalog)
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._state: dict | None = None   # None = nothing running
@@ -2968,7 +3331,7 @@ class SceneRunner:
                 return None
             step = st["order"][st["at"]] if st["order"] else None
             current = st["scene"]["steps"][step] if step is not None else None
-            return {
+            out = {
                 "name": st["name"],
                 "step": st["at"] + 1,            # 1-based: what the UI prints
                 "of": len(st["order"]),
@@ -2981,6 +3344,13 @@ class SceneRunner:
                 "last_error": st["last_error"],
                 "last_error_at": st["last_error_at"],
             }
+            steps = list(st["scene"]["steps"])
+        # Steps this board cannot play right now and the runner passes over
+        # (the "play without them" choice), worked out fresh: an install
+        # finishing mid-scene puts its step back without a restart.
+        out["skipping"] = [f"{s['kind']} {s['name']}" for s in steps
+                           if self.resolve(s)["how"] not in STEP_PLAYABLE]
+        return out
 
     def _persist(self):
         st = self._state
@@ -3129,6 +3499,7 @@ class SceneRunner:
                 spec = dict(st["scene"]["steps"][st["order"][st["at"]]])
                 dwell = float(spec.pop("seconds"))
                 generation = (st["at"], st["order"][st["at"]])
+                steps = list(st["scene"]["steps"])
                 # Marked before the call: a show that takes a second must not
                 # be started twice by a status poll waking this loop.
                 st["shown"] = True
@@ -3141,18 +3512,30 @@ class SceneRunner:
                     st = self._state
                     return st is not st0 or (st["at"], st["order"][st["at"]]) != generation
 
-            # Outside the lock: a bake takes hundreds of milliseconds, a
-            # stream start and a landing wait on the board, and none of them
-            # may block `status` or `cancel`.
-            error = None
-            try:
-                status, _ = self.show(spec, min(SCENE_LAND_WAIT_S, dwell), moved)
-                if status >= 400:
-                    error = f"{spec['kind']} {spec['name']}: show answered {status}"
-            except ApiError as exc:
-                error = f"{spec['kind']} {spec['name']}: {exc.message}"
-            except Exception as exc:               # never kill the thread
-                error = f"{spec['kind']} {spec['name']}: {exc}"
+            # Outside the lock: a stream start and a landing wait on the
+            # board take seconds, and neither may block `status` or `cancel`.
+            error, skipped = None, False
+            where = self.resolve(spec)
+            if where["how"] == "slot" and spec["kind"] != "gif":
+                # Content this board holds in a slot: play the slot. Its
+                # knobs are the ones it was baked with.
+                spec = {"kind": "gif", "name": where["slot"], "knobs": {}}
+            if where["how"] not in STEP_PLAYABLE:
+                # Not on this board (yet): passed over without a write and
+                # without its dwell — the "play without them" choice, or an
+                # install still on its way. Not an error: it is expected.
+                skipped = True
+                log(f"[scene] {self.store.panel.id}: {spec['kind']} {spec['name']} "
+                    f"is not on the board ({where['how']}); skipping")
+            else:
+                try:
+                    status, _ = self.show(spec, min(SCENE_LAND_WAIT_S, dwell), moved)
+                    if status >= 400:
+                        error = f"{spec['kind']} {spec['name']}: show answered {status}"
+                except ApiError as exc:
+                    error = f"{spec['kind']} {spec['name']}: {exc.message}"
+                except Exception as exc:               # never kill the thread
+                    error = f"{spec['kind']} {spec['name']}: {exc}"
             if error:
                 log(f"[scene] {self.store.panel.id}: {error}; moving on")
             with self._lock:
@@ -3169,7 +3552,14 @@ class SceneRunner:
                 # pause during the landing wait schedules nothing: resume
                 # gives the step a full dwell.
                 if st["playing"]:
-                    hold = dwell if not error else SCENE_ERROR_HOLD_S
+                    if skipped:
+                        # Straight on to the next step, unless nothing in
+                        # the scene can play: then wait as for an error
+                        # rather than spin through steps that all skip.
+                        hold = 0.0 if any(self.resolve(s)["how"] in STEP_PLAYABLE
+                                          for s in steps) else SCENE_ERROR_HOLD_S
+                    else:
+                        hold = dwell if not error else SCENE_ERROR_HOLD_S
                     st["due"] = time.monotonic() + hold
                     st["next_at"] = _in_s(hold)
                 self._persist()
@@ -4184,6 +4574,8 @@ class Handler(BaseHTTPRequestHandler):
                 "shows": self._shows_one,
                 "now.gif": self._now_gif,
                 "gifs": self._gifs,
+                "health": self._health,
+                "scenes": self._scenes_one,
                 "examples": self._examples_one,
             },
         )
@@ -4198,7 +4590,8 @@ class Handler(BaseHTTPRequestHandler):
                         "power": self._post_power,
                         "gifs": self._post_gifs,
                         "reboot": self._post_reboot,
-                        "firmware": self._post_firmware})
+                        "firmware": self._post_firmware,
+                        "name": self._post_name})
 
     def do_PUT(self):
         self._dispatch({}, {"current.gif": self._put_gif})
@@ -4222,7 +4615,22 @@ class Handler(BaseHTTPRequestHandler):
         self._respond(200, self.ui_body, "text/html; charset=utf-8", headers)
 
     def _panels(self):
-        self._json(200, {"panels": [p.info() for p in PANELS]})
+        self._json(200, {"panels": [{**p.info(), "name": self.bakery.stores[p.id].name}
+                                    for p in PANELS]})
+
+    def _post_name(self, store: Store):
+        """POST /p/<panel>/name {"name": "kitchen S3"}: what people call this
+        board, so a write button can say which board it writes to once there
+        are two of a model. `null` or "" forgets it (the UI falls back to the
+        id). Display only: routes, aliases and scenes never use it."""
+        try:
+            body = json.loads(self._read_body(MAX_JSON_BYTES))
+        except ValueError as exc:
+            raise ApiError(400, "body is not JSON") from exc
+        if not isinstance(body, dict) or "name" not in body:
+            raise ApiError(400, 'body wants {"name": "kitchen S3"} (or null to forget it)')
+        store.set_name(body["name"])
+        self._json(200, {"panel": store.panel.id, "name": store.name})
 
     def _status_all(self):
         self._json(200, {"panels": {p.id: self.bakery.stores[p.id].status()
@@ -4552,9 +4960,9 @@ class Handler(BaseHTTPRequestHandler):
                     info = self.effects.put(name, self._read_body(FX_MAX_BYTES))
                 self._made("fx", name)
                 # The push is itself the flash write: read back byte for byte.
-                self.provenance.flashed("fx", name,
-                                        next((p.id for p in PANELS if p.stream_host), "s3"),
-                                        info["bytes"])
+                pid = next((p.id for p in PANELS if p.stream_host), "s3")
+                self.provenance.flashed("fx", name, pid, info["bytes"])
+                self.bakery.stores[pid].wear.record("fx", name, info["bytes"])
                 self._json(200, info)
             else:
                 raise ApiError(405, "effect sources take GET and PUT")
@@ -4566,6 +4974,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"name": leaf, **info})
             elif self.command == "DELETE":
                 self.effects.delete(leaf)
+                pid = next((p.id for p in PANELS if p.stream_host), "s3")
+                self.bakery.stores[pid].wear.record("drop", f"fx/{leaf}", 0)
                 self.provenance.forget("fx", leaf)
                 self._json(200, {"name": leaf, "deleted": True})
             else:
@@ -4752,6 +5162,7 @@ class Handler(BaseHTTPRequestHandler):
                 scene = validate_scene(self.scenes.get(name), self.fx,
                                        self.catalog, self.scripts, store.panel,
                                        ctl_ok=store.slots is not None)
+                self._refuse_unplayable(store, scene, name)
             except ApiError as exc:
                 if exc.status not in (400, 404):
                     raise
@@ -4808,18 +5219,36 @@ class Handler(BaseHTTPRequestHandler):
         holds that this server never put there is `unmanaged`: it is eating
         the flash the budget is computed from, so it is named rather than
         hidden, and DELETE can drop it. Shared with the examples, which quote
-        the real budget rather than describing one."""
+        the real budget rather than describing one.
+
+        Each slot also says whether it is `playing` (the board's report) and
+        when this board `last_played` its content (the show history, so a
+        native or streamed showing of the same piece counts too; null when it
+        never has, or the history predates it). That is what a full board's
+        "replace which one?" offers first: the least recently played."""
         rows = store.gifs.list()
         used = sum(row["bytes"] for row in rows.values())
         budget, _ = store.slot_budget()
         board = [s for s in (store.slots or ()) if s["kind"] == "gif"]
         on_board = {s["name"] for s in board}
+        playing = {s["name"] for s in board if s["current"]}
+        now = _now_iso()
+
+        def last_played(row: dict) -> str | None:
+            src = row.get("source") or {}
+            rec = self.provenance.get(src.get("kind") or "", src.get("name") or "") or {}
+            p = ((rec.get("shown") or {}).get("panels") or {}).get(store.panel.id)
+            if not p:
+                return None
+            return now if p.get("until") is None else p["until"]
+
         payload = {
             "panel": store.panel.id,
             "max_files": SLOT_MAX_FILES,
             "free_bytes": max(0, budget - used),
             "used_bytes": used,
-            "slots": [{"name": name, **row, "on_board": name in on_board}
+            "slots": [{"name": name, **row, "on_board": name in on_board,
+                       "playing": name in playing, "last_played": last_played(row)}
                       for name, row in rows.items()],
             "unmanaged": [{"name": s["name"], "index": s["index"],
                            "current": s["current"]}
@@ -4834,6 +5263,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def _gifs(self, store: Store):
         self._json(200, self._slot_view(store))
+
+    def _health(self, store: Store):
+        """GET /p/<panel>/health: how full the board's flash is and how worn.
+
+        Two separate numbers on purpose. Full is about the next install
+        fitting; worn is about the chip, and nothing a delete does gives
+        erase cycles back."""
+        view = self._slot_view(store)
+        used, free = view["used_bytes"], view["free_bytes"]
+        self._json(200, {
+            "panel": store.panel.id,
+            "wear": store.wear.report(),
+            "storage": {"slot_bytes": used, "free_bytes": free,
+                        "full": round(used / (used + free), 4) if used + free else None,
+                        "slots": len(view["slots"]), "max_files": SLOT_MAX_FILES,
+                        "unmanaged": len(view["unmanaged"]),
+                        "device": store.device}})
 
     def _examples_one(self, store: Store):
         """GET /p/<panel>/examples: how to ask this panel for things.
@@ -4929,6 +5375,12 @@ class Handler(BaseHTTPRequestHandler):
         upload: a slot is something the library can reproduce, so the
         source row records what a rebake needs.
         200 landed / 202 queued, the evidence rule of /show.
+
+        `"dry_run": true` answers what the install would cost instead —
+        bytes, whether it fits, room and slots after, the wear it adds — and
+        writes nothing anywhere. A bake is rendered for the answer (the bytes
+        are the only honest size) and kept, so the install that follows
+        sends exactly what was quoted without rendering it twice.
         """
         self._needs_slots(store)
         try:
@@ -4939,75 +5391,22 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, 'body wants {"name": ..., '
                                 '"catalog"|"live"|"pattern"|"fx": ...}')
         unknown = set(body) - {"name", "catalog", "live", "pattern", "fx", "seconds",
-                               "fps", "colors", "knobs", "fit", "warmup", "wait"}
+                               "fps", "colors", "knobs", "fit", "warmup", "wait",
+                               "dry_run"}
         if unknown:
             raise ApiError(400, f"unknown field(s): {', '.join(sorted(unknown))}")
-        name = body.get("name")
-        if not isinstance(name, str) or not SLOT_NAME.fullmatch(name):
-            raise ApiError(400, "name must match ^[a-z0-9][a-z0-9-]{0,23}$: it is "
-                                "the filename the board keeps on its flash")
-        sources = [k for k in ("catalog", "live", "pattern", "fx") if k in body]
-        if len(sources) != 1:
-            raise ApiError(400, f"body wants exactly one source — catalog, live, "
-                                f"pattern or fx (got {', '.join(sources) or 'none'})")
-        kind = sources[0]
-        ref = body[kind]
-        if not isinstance(ref, str) or not ref:
-            raise ApiError(400, f"{kind} must name one")
         wait = body.get("wait", SLOT_WAIT_DEFAULT_S)
         if isinstance(wait, bool) or not isinstance(wait, (int, float)) \
                 or not 0 <= wait <= SLOT_WAIT_MAX_S:
             raise ApiError(400, f"wait must be a number of seconds, "
                                 f"0..{SLOT_WAIT_MAX_S:g}")
-        # The count limit is checked before anything is rendered for a name
-        # that cannot be stored; GifSlots.put re-checks it under its lock.
-        store.gifs.room(name)
+        if not isinstance(body.get("dry_run", False), bool):
+            raise ApiError(400, "dry_run is true or false")
+        name, source, data = self._slot_source(store, body)
         cap, bound = store.cap()
-        source = {"kind": kind, "name": ref}
-        if kind == "catalog":
-            for field in ("seconds", "fps", "colors", "knobs", "fit", "warmup"):
-                if field in body:
-                    raise ApiError(400, f"{field} is for live, pattern and fx bakes; "
-                                        f"a catalog slot is the stored asset verbatim")
-            path = self.catalog.asset(ref, store.panel.id)
-            if path is None:
-                if self.catalog.get(ref) is None:
-                    raise ApiError(400, f"no catalog entry {ref!r}; GET /catalog "
-                                        f"lists them")
-                raise ApiError(400, f"catalog entry {ref!r} has no "
-                                    f"{store.panel.geometry} asset for {store.panel.id}")
-            data = path.read_bytes()
-        else:
-            for field in ("fit", "warmup"):
-                if field in body and kind != "fx":
-                    raise ApiError(400, f"{field} is for fx bakes: how an effect's "
-                                        f"square frame meets this panel, and how long "
-                                        f"it runs first")
-            knobs = body.get("knobs") or {}
-            if not isinstance(knobs, dict):
-                raise ApiError(400, "knobs must be an object")
-            knobs = self._slot_knobs(kind, ref, knobs)
-            seconds = slot_number(body, "seconds", SLOT_SECONDS, integer=False)
-            fps = slot_number(body, "fps", SLOT_FPS, integer=True)
-            colors = slot_number(body, "colors", SLOT_COLORS, integer=True)
-            fit, warmup = SLOT_FIT_DEFAULT, 0.0
-            if kind == "fx":
-                fit = body.get("fit", SLOT_FIT_DEFAULT)
-                if fit not in SLOT_FITS:
-                    raise ApiError(400, f"fit must be one of {', '.join(SLOT_FITS)}: "
-                                        f"squash keeps the whole square at 2:1, crop "
-                                        f"keeps its middle rows")
-                if "warmup" in body:
-                    warmup = slot_number(body, "warmup", (0.0, fxsim.WARMUP_MAX_S),
-                                         integer=False)
-                else:
-                    own = self.fx[ref].get("warmup_s")
-                    warmup = SLOT_WARMUP_DEFAULT_S if own is None else own
-                source.update(knobs=knobs, fit=fit, warmup_s=warmup,
-                              seconds=seconds, fps=fps, colors=colors)
-            data = bake_slot_gif(kind, ref, store.panel, self.scripts,
-                                 self.bakery.bake_lock, self.bakery.dir, seconds,
-                                 fps, colors, knobs, fit=fit, warmup=warmup)
+        if body.get("dry_run"):
+            self._json(200, self._install_quote(store, name, source, data, cap, bound))
+            return
         if len(data) > cap:
             raise ApiError(413, f"{name}.gif is {len(data)} bytes, over {cap} — the "
                                 f"limit is {bound}; retry with fewer colors, a lower "
@@ -5031,6 +5430,129 @@ class Handler(BaseHTTPRequestHandler):
                               f"the board may still be downloading — poll "
                               f"GET /p/{store.panel.id}/gifs (on_board)")
         self._json(200 if result["landed"] else 202, result)
+
+    # Renders a dry run made, so the install it quoted sends those bytes. A
+    # handful is plenty: a quote is followed by its install within minutes or
+    # not at all, and each entry is at most one panel cap.
+    _slot_renders: "dict[str, bytes]" = {}
+    _slot_renders_lock = threading.Lock()
+    SLOT_RENDERS_KEPT = 6
+
+    def _slot_source(self, store: Store, body: dict) -> tuple[str, dict, bytes]:
+        """Validate an install body down to (slot name, source row, bytes)."""
+        name = body.get("name")
+        if not isinstance(name, str) or not SLOT_NAME.fullmatch(name):
+            raise ApiError(400, "name must match ^[a-z0-9][a-z0-9-]{0,23}$: it is "
+                                "the filename the board keeps on its flash")
+        sources = [k for k in ("catalog", "live", "pattern", "fx") if k in body]
+        if len(sources) != 1:
+            raise ApiError(400, f"body wants exactly one source — catalog, live, "
+                                f"pattern or fx (got {', '.join(sources) or 'none'})")
+        kind = sources[0]
+        ref = body[kind]
+        if not isinstance(ref, str) or not ref:
+            raise ApiError(400, f"{kind} must name one")
+        # The count limit is checked before anything is rendered for a name
+        # that cannot be stored; GifSlots.put re-checks it under its lock. A
+        # dry run reports a full board instead of refusing: offering what to
+        # replace is the point of asking.
+        if not body.get("dry_run"):
+            store.gifs.room(name)
+        source = {"kind": kind, "name": ref}
+        if kind == "catalog":
+            for field in ("seconds", "fps", "colors", "knobs", "fit", "warmup"):
+                if field in body:
+                    raise ApiError(400, f"{field} is for live, pattern and fx bakes; "
+                                        f"a catalog slot is the stored asset verbatim")
+            path = self.catalog.asset(ref, store.panel.id)
+            if path is None:
+                if self.catalog.get(ref) is None:
+                    raise ApiError(400, f"no catalog entry {ref!r}; GET /catalog "
+                                        f"lists them")
+                raise ApiError(400, f"catalog entry {ref!r} has no "
+                                    f"{store.panel.geometry} asset for {store.panel.id}")
+            return name, source, path.read_bytes()
+        for field in ("fit", "warmup"):
+            if field in body and kind != "fx":
+                raise ApiError(400, f"{field} is for fx bakes: how an effect's "
+                                    f"square frame meets this panel, and how long "
+                                    f"it runs first")
+        knobs = body.get("knobs") or {}
+        if not isinstance(knobs, dict):
+            raise ApiError(400, "knobs must be an object")
+        knobs = self._slot_knobs(kind, ref, knobs)
+        seconds = slot_number(body, "seconds", SLOT_SECONDS, integer=False)
+        fps = slot_number(body, "fps", SLOT_FPS, integer=True)
+        colors = slot_number(body, "colors", SLOT_COLORS, integer=True)
+        fit, warmup = SLOT_FIT_DEFAULT, 0.0
+        if kind == "fx":
+            fit = body.get("fit", SLOT_FIT_DEFAULT)
+            if fit not in SLOT_FITS:
+                raise ApiError(400, f"fit must be one of {', '.join(SLOT_FITS)}: "
+                                    f"squash keeps the whole square at 2:1, crop "
+                                    f"keeps its middle rows")
+            if "warmup" in body:
+                warmup = slot_number(body, "warmup", (0.0, fxsim.WARMUP_MAX_S),
+                                     integer=False)
+            else:
+                own = self.fx[ref].get("warmup_s")
+                warmup = SLOT_WARMUP_DEFAULT_S if own is None else own
+            source.update(knobs=knobs, fit=fit, warmup_s=warmup,
+                          seconds=seconds, fps=fps, colors=colors)
+        key = json.dumps([store.panel.id, kind, ref, seconds, fps, colors, knobs,
+                          fit, warmup], sort_keys=True)
+        with self._slot_renders_lock:
+            data = self._slot_renders.get(key)
+        if data is None:
+            data = bake_slot_gif(kind, ref, store.panel, self.scripts,
+                                 self.bakery.bake_lock, self.bakery.dir, seconds,
+                                 fps, colors, knobs, fit=fit, warmup=warmup)
+        with self._slot_renders_lock:
+            renders = type(self)._slot_renders
+            if body.get("dry_run"):
+                renders[key] = data
+                while len(renders) > self.SLOT_RENDERS_KEPT:
+                    del renders[next(iter(renders))]
+            else:
+                renders.pop(key, None)
+        return name, source, data
+
+    def _install_quote(self, store: Store, name: str, source: dict, data: bytes,
+                       cap: int, bound: str) -> dict:
+        """What installing these bytes as `name` would cost, refusals included
+        as answers: a full board is a question about what to replace."""
+        rows = store.gifs.list()
+        budget, budget_bound = store.slot_budget()
+        used = sum(int(r.get("bytes", 0)) for r in rows.values())
+        replaces = rows.get(name)
+        others = used - (int(replaces["bytes"]) if replaces else 0)
+        nbytes = len(data)
+        count_after = len(rows) + (0 if replaces else 1)
+        refusals = []
+        if nbytes > cap:
+            refusals.append(f"{name}.gif is {nbytes} bytes, over {cap} — the limit "
+                            f"is {bound}")
+        if count_after > SLOT_MAX_FILES:
+            refusals.append(f"{store.panel.id} already holds {SLOT_MAX_FILES} gif "
+                            f"slots; replace one")
+        if others + nbytes > budget:
+            refusals.append(f"{nbytes} bytes beside the other slots' {others} is "
+                            f"{others + nbytes}, over the {budget} left for slots "
+                            f"({budget_bound}); replace one or more")
+        wear = store.wear.summary()
+        erases = WEAR_ERASES["slot"]
+        after = wear["erases"] + erases
+        return {"dry_run": True, "panel": store.panel.id, "name": name,
+                "source": source, "bytes": nbytes,
+                "replaces": ({"name": name, "bytes": replaces["bytes"],
+                              "source": replaces.get("source")} if replaces else None),
+                "fits": not refusals, "refusals": refusals,
+                "free_before": max(0, budget - used),
+                "free_after": budget - others - nbytes,
+                "slots_after": count_after, "max_files": SLOT_MAX_FILES,
+                "wear": {"erases": erases, "erases_after": after,
+                         "used_after": round(after / FLASH_ENDURANCE_CYCLES, 6),
+                         "endurance": FLASH_ENDURANCE_CYCLES}}
 
     def _slot_knobs(self, kind: str, ref: str, knobs: dict) -> dict:
         """Coerce a bake's parameters: a live script's or an effect's own
@@ -5151,7 +5673,9 @@ class Handler(BaseHTTPRequestHandler):
             # offered, and a board that missed the line drops the file on the
             # next one rather than holding a slot nothing can replace.
             result["bytes"] = store.gifs.drop(name)["bytes"]
-        if not result["landed"]:
+        if result["landed"]:
+            store.wear.record("drop", name, 0)
+        else:
             result["note"] = (f"no X-Slots report without {name} within {wait:g} s; "
                               + ("it is gone from the server either way — poll "
                                  if managed else "poll ")
@@ -5436,18 +5960,25 @@ class Handler(BaseHTTPRequestHandler):
 
 
     def _scenes_list(self):
-        self._json(200, {"scenes": self.scenes.list(),
+        model = self._query().get("model")
+        if model is not None and model not in {p.model for p in PANELS}:
+            raise ApiError(400, f"no model {model!r}; models are "
+                                f"{', '.join(sorted({p.model for p in PANELS}))}")
+        self._json(200, {"scenes": self.scenes.list(model),
                          "limits": {"step_min_seconds": STEP_MIN_SECONDS,
-                                    "bake_min_seconds": BAKE_MIN_SECONDS,
-                                    "bake_kinds": list(BAKE_KINDS),
-                                    "max_bake_steps": SCENE_MAX_BAKES,
+                                    "step_max_seconds": STEP_MAX_SECONDS,
                                     "max_steps": SCENE_MAX_STEPS}})
 
     def _scene_item(self, name: str):
-        """`/scenes/<name>`: GET one, PUT to save it, DELETE to drop it. A
-        scene is validated against the streaming panel, which is the only one
-        that can show every kind — a step the *playing* panel cannot do is
-        refused again when it is started there."""
+        """`/scenes/<name>`: GET one, PUT to save it, DELETE to drop it.
+
+        A scene belongs to a hardware model (`model` in the body; an existing
+        scene keeps its own, and a new one without it gets the model its steps
+        point at — infer_scene_model, the same rule old scenes were sorted by,
+        so a client that predates models keeps working). It is validated
+        against a board of that model — the one with a frame port when there
+        is a choice, since that is the board that can show every kind — and
+        refused again on any board it is started on that cannot do a step."""
         if not PRESET_NAME.fullmatch(name):
             raise ApiError(400, "scene names are 1-48 chars of letters, digits, "
                                 "space, dot, underscore or dash")
@@ -5458,9 +5989,21 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(self._read_body(MAX_JSON_BYTES))
             except ValueError as exc:
                 raise ApiError(400, "body is not JSON") from exc
-            panel = next((p for p in PANELS if p.stream_host), PANEL_INDEX["s3"])
-            scene = validate_scene(body, self.fx, self.catalog, self.scripts, panel)
-            saved = self.scenes.put(name, scene)
+            if not isinstance(body, dict):
+                raise ApiError(400, 'body wants {"steps": [...], "model": ...}')
+            model = body.get("model")
+            if model is None:
+                existing = self.scenes.list().get(name)
+                model = (existing["model"] if existing
+                         else infer_scene_model(body, self.bakery.stores))
+            boards = [p for p in PANELS if p.model == model]
+            if not boards:
+                raise ApiError(400, f"no model {model!r}; models are "
+                                    f"{', '.join(sorted({p.model for p in PANELS}))}")
+            panel = next((p for p in boards if p.stream_host), boards[0])
+            scene = validate_scene({**body, "model": model}, self.fx, self.catalog,
+                                   self.scripts, panel)
+            saved = self.scenes.put(name, scene, model)
             self._made("scene", name)
             self._json(200, {"name": name, "scene": saved})
         elif self.command == "DELETE":
@@ -5496,11 +6039,42 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.scenes.get(name) if name else body
             scene = validate_scene(raw, self.fx, self.catalog, self.scripts,
                                    store.panel, ctl_ok=store.slots is not None)
+            self._refuse_unplayable(store, scene, name)
             runner.start(name, scene)
         else:
             raise ApiError(400, 'nothing to do: send {"scene": NAME}, {"steps": [...]}, '
                                 'or one of stop/pause/resume/next/previous')
         self._json(200, {"panel": store.panel.id, "scene": runner.status()})
+
+    def _refuse_unplayable(self, store: Store, scene: dict, name: str):
+        """A scene none of whose steps this board can play would only cycle
+        through skips; refuse it with what it would take instead. A scene
+        with some steps missing starts and passes over those (the UI's "play
+        without them"), so installing first is a choice, never a toll."""
+        plan = scene_plan(store, scene, self.catalog)
+        if plan["playable"]:
+            return
+        what = ", ".join(f"{i['source']['kind']} {i['source']['name']}"
+                         for i in plan["installs"]) or "slots this server does not know"
+        raise ApiError(400, f"nothing in {('scene ' + repr(name)) if name else 'this scene'} "
+                            f"is on {store.panel.id} yet: it needs {what}. "
+                            f"Install them (POST /p/{store.panel.id}/gifs), "
+                            f"see GET /p/{store.panel.id}/scenes for sizes")
+
+    def _scenes_one(self, store: Store):
+        """GET /p/<panel>/scenes: this board's model's scenes, each resolved
+        on this board — what plays from where, and what would have to be
+        installed (and how big it is, where that is known before rendering)
+        to play all of it. The scene list a board page shows."""
+        scenes = self.scenes.list(store.panel.model)
+        out = {}
+        for name, scene in scenes.items():
+            out[name] = {**scene, "plan": scene_plan(store, scene, self.catalog)}
+        self._json(200, {"panel": store.panel.id, "model": store.panel.model,
+                         "scenes": out,
+                         "limits": {"step_min_seconds": STEP_MIN_SECONDS,
+                                    "step_max_seconds": STEP_MAX_SECONDS,
+                                    "max_steps": SCENE_MAX_STEPS}})
 
     def _presets_list(self):
         self._json(200, {"presets": self.presets.list()})
@@ -5699,16 +6273,22 @@ class Handler(BaseHTTPRequestHandler):
                 store.note_board_etag(snap.etag)    # already on its flash
             self._respond(304, b"", "image/gif", headers)
             return
-        self._respond(200, snap.data, "image/gif", headers)
         # A 200 here is the device taking the new loop (browsers hit the
         # cache-busted URL too, but only the device sends X-Flash-Free). It
         # counts as a flash write even when a board on USB discards the body:
         # the count is of downloads, and the board says nothing either way.
-        if self.headers.get("X-Flash-Free") is not None:
-            store.note_fetch(snap.etag)
+        # Recorded before the bytes go out, so whoever reads the history after
+        # this response sees the write (the ledger's own file write made the
+        # gap wide enough to lose a CI run).
+        board = self.headers.get("X-Flash-Free") is not None
+        if board:
             kind, _, ident = snap.source.partition(":")
+            store.wear.record("server", snap.source, len(snap.data))
             if kind in ("catalog", "pattern") and ident and self._exists(kind, ident):
                 self.provenance.flashed(kind, ident, store.panel.id, len(snap.data))
+        self._respond(200, snap.data, "image/gif", headers)
+        if board:
+            store.note_fetch(snap.etag)
 
     def _post_pattern(self):
         """Multi-target bake. One render per panel, sequentially, one lock."""
@@ -5822,7 +6402,7 @@ def main():
     Handler.effects = FxLibrary(fxsim.FX_DIR, user_fx, fx_catalog,
                                 lambda: board_web(streaming[0]))
     Handler.scenes = Scenes(data_dir / "scenes.json")
-    Handler.scenes.load()
+    Handler.scenes.load(infer=lambda sc: infer_scene_model(sc, bakery.stores))
     Handler.provenance = Provenance(data_dir / "provenance.json")
     Handler.provenance.load()
     Handler.provenance.start()
@@ -5836,7 +6416,8 @@ def main():
         runner = SceneRunner(
             store, data_dir / panel.id / "scene.json",
             lambda spec, wait, stop, _s=store: run_show(_s, spec, wait, Handler.catalog,
-                                                        Handler.scripts, Handler.fx, stop))
+                                                        Handler.scripts, Handler.fx, stop),
+            lambda spec, _s=store: resolve_step(_s, spec, Handler.catalog))
         bakery.runners[panel.id] = runner
         store.scene_runner = runner
         runner.resume_saved()

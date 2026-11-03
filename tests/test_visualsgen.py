@@ -110,7 +110,8 @@ def server(tmp_path_factory):
             lambda spec, wait, stop, _s=store: srv.run_show(_s, spec, wait,
                                                             srv.Handler.catalog,
                                                             srv.Handler.scripts,
-                                                            srv.Handler.fx, stop))
+                                                            srv.Handler.fx, stop),
+            lambda spec, _s=store: srv.resolve_step(_s, spec, srv.Handler.catalog))
         bakery.runners[panel.id] = runner
         store.scene_runner = runner
     # The firmware directory as the image has it: the repo's boards/ plus the
@@ -1583,6 +1584,69 @@ def test_flash_writes_count_the_boards_downloads_and_installs_nothing_else(serve
         jcall(server, "DELETE", "/catalog/flash-test")
 
 
+def test_a_boards_wear_ledger_starts_from_what_the_server_remembers(server, tmp_path):
+    """The first ledger is a lower bound rebuilt from the per-visual history
+    and the slot manifest — a slot the history already counts on this board
+    is not counted again, nor is a visual some other board took last — and
+    an existing ledger is never re-seeded over the writes it has counted."""
+    mod = server.mod
+    prov = mod.Provenance(tmp_path / "provenance.json")
+    prov.flashed("catalog", "rain-window", "m4", 50_000)
+    prov.flashed("catalog", "rain-window", "m4", 50_000)
+    prov.flashed("fx", "lips", "s3", 9_000)                       # another board's
+    store = mod.Store(mod.PANEL_INDEX["m4"], tmp_path / "m4", threading.Lock())
+    store.load()
+    for name, src, nbytes in (("rain", "rain-window", 50_000), ("lake", "still-lake", 40_000)):
+        store.gifs.items[name] = {"bytes": nbytes, "etag": '"x"', "at": "2026-10-20T00:00:00+00:00",
+                                  "source": {"kind": "catalog", "name": src}}
+    store.wear.seed(*mod.wear_seed(store, prov))
+    w = store.wear.report()
+    assert (w["writes"], w["bytes"]) == (3, 140_000)
+    assert w["by_kind"] == {"slot": {"writes": 3, "bytes": 140_000}}
+    assert w["erases"] == 3 * mod.WEAR_ERASES["slot"] and w["seeded"]["writes"] == 3
+    store.wear.record("server", "pattern:fire", 120_000)
+
+    again = mod.Store(mod.PANEL_INDEX["m4"], tmp_path / "m4", threading.Lock())
+    again.load()
+    again.wear.seed([{"kind": "slot", "name": "x", "bytes": 1}], "would double count")
+    w = again.wear.report()
+    assert (w["writes"], w["bytes"]) == (4, 260_000)
+    assert w["log"][0] == {"at": w["log"][0]["at"], "kind": "server",
+                           "name": "pattern:fire", "bytes": 120_000}   # newest first
+
+
+def test_wear_counts_firmware_changes_and_confirmed_installs_once(server, tmp_path):
+    """A self-update is the board naming a different code.py than last time
+    (the first name it ever gives is a baseline, not an install); a slot is
+    written when the report after its pull lists it, once."""
+    mod = server.mod
+    store = mod.Store(mod.PANEL_INDEX["m4"], tmp_path, threading.Lock())
+    store.load()
+    store.note_firmware('"build-1"')
+    store.note_firmware('"build-1"')
+    assert store.wear.summary()["writes"] == 0
+    store.note_firmware('"build-2"', '')
+    store.note_firmware('"build-2"', 'adler32 1 != 2')         # a failed retry: no write
+    store.note_firmware('"build-2"')
+    w = store.wear.report()
+    assert w["by_kind"] == {"firmware": {"writes": 1, "bytes": 0}}
+    assert w["erases"] == mod.WEAR_ERASES["firmware"]
+
+    store.expect_pull("rain", {"bytes": 53_666, "source": {"kind": "catalog", "name": "rain"}})
+    for _ in range(3):
+        store.note_slots("black:0:black *gif:2:rain")
+        store.note_slot_error("")
+    w = store.wear.report()
+    assert w["by_kind"]["slot"] == {"writes": 1, "bytes": 53_666}
+    assert w["installs_left"] == (mod.FLASH_ENDURANCE_CYCLES - w["erases"]) // 10
+    assert w["status"] == "good"
+    store.wear.data["erases"] = int(mod.FLASH_ENDURANCE_CYCLES * mod.WEAR_CAUTION)
+    assert store.wear.summary()["status"] == "caution"
+    store.wear.data["erases"] = mod.FLASH_ENDURANCE_CYCLES
+    assert store.wear.summary()["status"] == "bad"
+    assert store.wear.report()["installs_left"] == 0
+
+
 def test_asked_at_is_an_aware_iso_time_normalised_to_utc(server):
     call(server, "PUT", "/catalog/asked-at.gif", _tiny_gif((64, 32)), {"Content-Type": "image/gif"})
     try:
@@ -2069,8 +2133,7 @@ def test_docs_are_served_from_the_image(server):
 
 # ---- scenes: the slideshow ---------------------------------------------------
 
-def test_pattern_scene_save_load_and_run_reuses_normalized_asset(
-        server, tmp_path, monkeypatch):
+def test_pattern_scene_knobs_are_normalized_on_save_and_on_load(server, tmp_path):
     """New and older persisted fps values survive scene-start revalidation."""
     mod = server.mod
     name = "normalized-fire"
@@ -2095,45 +2158,9 @@ def test_pattern_scene_save_load_and_run_reuses_normalized_asset(
     path.write_text(json.dumps({name: saved}))
     loaded = mod.Scenes(path)
     loaded.load()
-    monkeypatch.setattr(mod.Handler, "scenes", loaded)
-    store = server.bakery.stores["s3"]
-    store.upload(_tiny_gif((64, 64)))
-    runner = store.scene_runner
-    shows, renders = [], []
-    show, export = runner.show, mod.gen.export_gif
-
-    def observed_show(spec, wait, stop):
-        result = show(spec, wait, stop)
-        shows.append((spec, result))
-        return result
-
-    def observed_export(*args, **kwargs):
-        renders.append((args, kwargs))
-        return export(*args, **kwargs)
-
-    monkeypatch.setattr(runner, "show", observed_show)
-    monkeypatch.setattr(mod.gen, "export_gif", observed_export)
-    # No board reports here, so a step would sit out its whole landing wait.
-    monkeypatch.setattr(mod, "SCENE_LAND_WAIT_S", 0.0)
-    try:
-        status, _, body = jcall(server, "POST", "/p/s3/scene", {"scene": name})
-        assert status == 200, body
-        assert wait_for(lambda: len(shows) == 1)
-        first = store.snapshot
-        assert shows[0][1][0] in (200, 202)
-        assert type(shows[0][0]["knobs"]["fps"]) is int
-        assert runner.status()["last_error"] is None
-        assert jcall(server, "POST", "/p/s3/scene", {"next": True})[0] == 200
-        assert wait_for(lambda: len(shows) == 2)
-        assert shows[1][1][0] in (200, 202)
-        assert runner.status()["step"] == 2 and runner.status()["last_error"] is None
-        assert len(renders) == 1 and store.snapshot is first
-        assert call(server, "GET", "/p/s3/current.gif",
-                    headers={"If-None-Match": first.etag})[0] == 304
-    finally:
-        jcall(server, "POST", "/p/s3/scene", {"stop": True})
-        _drain_ctl(server, "s3")
-        assert jcall(server, "DELETE", f"/scenes/{name}")[0] == 200
+    again = mod.validate_scene(loaded.get(name), mod.Handler.fx, mod.Handler.catalog,
+                               mod.Handler.scripts, mod.PANEL_INDEX["s3"])
+    assert all(type(step["knobs"]["fps"]) is int for step in again["steps"])
 
 
 def test_a_scene_runs_in_order_and_can_be_steered(server, frame_port, monkeypatch):
@@ -2202,53 +2229,172 @@ def test_a_scene_runs_in_order_and_can_be_steered(server, frame_port, monkeypatc
     assert jcall(server, "GET", "/scenes")[2]["scenes"] == {}
 
 
-def test_a_scene_refuses_what_would_wear_the_flash(server, frame_port):
-    """A baked step writes 100-700 KB to the board's flash every lap, so the
-    dwell floor and the one-distinct-bake rule are refusals, not advice."""
+def test_a_scene_plays_content_from_slots_and_skips_what_is_not_there(
+        server, monkeypatch):
+    """A step names content; each board plays it from whichever slot holds
+    it, and nothing in a scene bakes to /server.gif any more — so the old
+    five-minute floor for baked steps is gone. Content the board lacks is
+    passed over (the "play without them" choice) and priced in the plan;
+    a scene with nothing playable is refused with what it needs."""
     short = {"steps": [{"kind": "fx", "name": "aurora", "seconds": 2}]}
     status, _, body = jcall(server, "PUT", "/scenes/too-fast", short)
     assert status == 400 and "seconds must be 5" in body["error"]
 
-    bake = {"steps": [{"kind": "pattern", "name": "plasma", "seconds": 60}]}
-    status, _, body = jcall(server, "PUT", "/scenes/hot", bake)
-    assert status == 400 and "flash" in body["error"] and "300" in body["error"]
+    m4 = server.bakery.stores["m4"]
+    saved_slots, before = m4.slots, m4.snapshot
+    m4.slots = [{"kind": "black", "index": 0, "name": "black", "current": True},
+                {"kind": "gif", "index": 2, "name": "rainy", "current": False}]
+    m4.gifs.items["rainy"] = {"bytes": 4321, "etag": '"r"', "at": "2026-11-03T00:00:00+00:00",
+                              "source": {"kind": "catalog", "name": "rain-window"}}
+    scene = {"model": "m4", "loop": True, "steps": [
+        {"kind": "catalog", "name": "rain-window", "seconds": 60},
+        {"kind": "pattern", "name": "plasma", "seconds": 60},
+        {"kind": "black", "seconds": 60}]}
+    runner, shown = m4.scene_runner, []
+    monkeypatch.setattr(runner, "show",
+                        lambda spec, wait, stop: shown.append(spec) or (200, {}))
+    try:
+        assert jcall(server, "PUT", "/scenes/from-slots", scene)[0] == 200
+        plan = jcall(server, "GET", "/p/m4/scenes")[2]["scenes"]["from-slots"]["plan"]
+        assert [s["how"] for s in plan["steps"]] == ["slot", "install", "instant"]
+        assert plan["steps"][0]["slot"] == "rainy" and plan["ready"] is False
+        assert plan["installs"] == [{"source": {"kind": "pattern", "name": "plasma"},
+                                     "bytes": None}]
+        assert plan["playable"] == 2 and plan["unknown_sizes"] == 1
 
-    two = {"steps": [{"kind": "pattern", "name": "plasma", "seconds": 600},
-                     {"kind": "catalog", "name": "rain-window", "seconds": 600}]}
-    status, _, body = jcall(server, "PUT", "/scenes/hotter", two)
-    assert status == 400 and "at most one baked step" in body["error"]
+        assert jcall(server, "POST", "/p/m4/scene", {"scene": "from-slots"})[0] == 200
+        assert wait_for(lambda: shown and shown[0] == {"kind": "gif", "name": "rainy",
+                                                       "knobs": {}})
+        assert runner.status()["skipping"] == ["pattern plasma"]
+        assert jcall(server, "POST", "/p/m4/scene", {"next": True})[0] == 200
+        assert wait_for(lambda: len(shown) == 2)
+        assert shown[1]["kind"] == "black"                      # plasma passed over
+        assert runner.status()["last_error"] is None and m4.snapshot is before
 
-    # Repeating one catalog asset costs no extra flash write.
-    repeated_catalog = {"steps": [{"kind": "catalog", "name": "rain-window", "seconds": 600},
-                                  {"kind": "catalog", "name": "rain-window", "seconds": 600}]}
-    assert jcall(server, "PUT", "/scenes/repeated-catalog", repeated_catalog)[0] == 200
-    assert jcall(server, "DELETE", "/scenes/repeated-catalog")[0] == 200
+        status, _, body = jcall(server, "POST", "/p/m4/scene",
+                                {"steps": [{"kind": "live", "name": "ticker", "seconds": 60}]})
+        assert status == 400 and "nothing in this scene is on m4" in body["error"]
+        assert "live ticker" in body["error"]
+    finally:
+        jcall(server, "POST", "/p/m4/scene", {"stop": True})
+        m4.slots = saved_slots
+        m4.gifs.items.pop("rainy", None)
+        jcall(server, "DELETE", "/scenes/from-slots")
 
-    # Pattern identity includes normalized knob values.
-    repeated_pattern = {"steps": [{"kind": "pattern", "name": "plasma",
-                                   "knobs": {"fps": 10}, "seconds": 600},
-                                  {"kind": "pattern", "name": "plasma",
-                                   "knobs": {"fps": 10}, "seconds": 600}]}
-    assert jcall(server, "PUT", "/scenes/repeated-pattern", repeated_pattern)[0] == 200
-    assert jcall(server, "DELETE", "/scenes/repeated-pattern")[0] == 200
-    changed_pattern = {"steps": [{"kind": "pattern", "name": "plasma",
-                                  "knobs": {"fps": 10}, "seconds": 600},
-                                 {"kind": "pattern", "name": "plasma",
-                                  "knobs": {"fps": 11}, "seconds": 600}]}
-    status, _, body = jcall(server, "PUT", "/scenes/changed-pattern", changed_pattern)
-    assert status == 400 and "second distinct" in body["error"]
-    # one bake held for long enough is fine
-    ok = {"steps": [{"kind": "pattern", "name": "plasma", "seconds": 600},
-                    {"kind": "fx", "name": "aurora", "seconds": 600}]}
-    assert jcall(server, "PUT", "/scenes/warm", ok)[0] == 200
-    assert jcall(server, "DELETE", "/scenes/warm")[0] == 200
 
-    # and a kind the target panel cannot show is refused when it is started
-    jcall(server, "PUT", "/scenes/s3-only",
-          {"steps": [{"kind": "live", "name": "ticker", "seconds": 600}]})
-    status, _, body = jcall(server, "POST", "/p/m4/scene", {"scene": "s3-only"})
-    assert status == 400 and "no frame port" in body["error"]
-    assert jcall(server, "DELETE", "/scenes/s3-only")[0] == 200
+def test_a_scene_belongs_to_a_model_and_plays_only_there(server):
+    """An S3 scene listed on the M4 "played" by failing every fx step. A scene
+    now names its model: a body without one gets the model its steps point
+    at (an effect: S3; slots only one model's boards hold: that model), an
+    existing scene keeps its own, the list filters by it, and every board of
+    another model refuses to start it."""
+    fx = {"steps": [{"kind": "fx", "name": "aurora", "seconds": 60}]}
+    status, _, body = jcall(server, "PUT", "/scenes/model-old-client", fx)
+    assert status == 200 and body["scene"]["model"] == "s3"
+    gif = {"steps": [{"kind": "black", "seconds": 60}], "model": "m4"}
+    assert jcall(server, "PUT", "/scenes/model-m4", gif)[2]["scene"]["model"] == "m4"
+    resaved = jcall(server, "PUT", "/scenes/model-m4", {"steps": gif["steps"]})[2]
+    assert resaved["scene"]["model"] == "m4"                       # keeps its own
+    try:
+        # An effect in an M4 scene is content: it plays from a slot baked from
+        # it, and until one is installed the plan says so.
+        assert jcall(server, "PUT", "/scenes/model-fx-m4", {**fx, "model": "m4"})[0] == 200
+        step = jcall(server, "GET", "/p/m4/scenes")[2]["scenes"]["model-fx-m4"]["plan"]["steps"][0]
+        assert step["how"] == "install" and step["source"] == {"kind": "fx", "name": "aurora"}
+        assert jcall(server, "PUT", "/scenes/model-bad", {**fx, "model": "c64"})[0] == 400
+        listed = jcall(server, "GET", "/scenes?model=m4")[2]["scenes"]
+        assert "model-m4" in listed and "model-old-client" not in listed
+        assert jcall(server, "GET", "/scenes?model=c64")[0] == 400
+        status, _, body = jcall(server, "POST", "/p/m4/scene", {"scene": "model-old-client"})
+        assert status == 400 and "written for model 's3'" in body["error"]
+        status, _, body = jcall(server, "POST", "/p/s3/scene", {"scene": "model-m4"})
+        assert status == 400 and "written for model 'm4'" in body["error"]
+        m4 = server.bakery.stores["m4"]
+        m4.gifs.items["only-on-m4"] = {"bytes": 1, "source": {"kind": "catalog", "name": "x"}}
+        slots_only = {"steps": [{"kind": "gif", "name": "only-on-m4", "seconds": 60}]}
+        assert jcall(server, "PUT", "/scenes/model-inferred",
+                     slots_only)[2]["scene"]["model"] == "m4"
+    finally:
+        server.bakery.stores["m4"].gifs.items.pop("only-on-m4", None)
+        for name in ("model-old-client", "model-m4", "model-inferred", "model-fx-m4"):
+            jcall(server, "DELETE", f"/scenes/{name}")
+
+
+def test_a_board_can_be_named_and_the_name_survives_a_restart(server):
+    """Two S3s on one page are told apart by name; the name is display only."""
+    store = server.bakery.stores["m4"]
+    try:
+        status, _, body = jcall(server, "POST", "/p/m4/name", {"name": "  kitchen   M4 "})
+        assert status == 200 and body["name"] == "kitchen M4"
+        panels = {p["panel"]: p for p in jcall(server, "GET", "/panels")[2]["panels"]}
+        assert panels["m4"]["name"] == "kitchen M4" and panels["s3"]["name"] is None
+        assert jcall(server, "GET", "/p/m4/status")[2]["name"] == "kitchen M4"
+        fresh = server.mod.Store(store.panel, store.dir, threading.Lock())
+        fresh.load()
+        assert fresh.name == "kitchen M4"
+        assert jcall(server, "POST", "/p/m4/name", {"name": "x" * 33})[0] == 400
+        assert jcall(server, "POST", "/p/m4/name", {"name": 7})[0] == 400
+        assert jcall(server, "POST", "/p/m4/name", {"name": None})[2]["name"] is None
+    finally:
+        jcall(server, "POST", "/p/m4/name", {"name": None})
+
+
+def test_slots_say_which_is_playing_and_when_each_last_played(server):
+    """A full board offers the least recently played slot for replacement,
+    never the one on the panel: both facts come with the slot list."""
+    m4 = server.bakery.stores["m4"]
+    prov = server.mod.Handler.provenance
+    saved = m4.slots
+    for name, src in (("old-one", "rain-window"), ("on-now", "bubble-rise")):
+        m4.gifs.items[name] = {"bytes": 10, "etag": '"x"', "at": "2026-11-01T00:00:00+00:00",
+                               "source": {"kind": "catalog", "name": src}}
+    m4.slots = [{"kind": "gif", "index": 2, "name": "old-one", "current": False},
+                {"kind": "gif", "index": 3, "name": "on-now", "current": True}]
+    try:
+        prov.on_panel("m4", ("catalog", "rain-window"), "test")
+        prov.on_panel("m4", ("catalog", "bubble-rise"), "test")       # closes rain-window
+        rows = {r["name"]: r for r in jcall(server, "GET", "/p/m4/gifs")[2]["slots"]}
+        assert rows["on-now"]["playing"] is True and rows["old-one"]["playing"] is False
+        assert rows["old-one"]["last_played"] is not None
+        assert rows["old-one"]["last_played"] <= rows["on-now"]["last_played"]
+    finally:
+        prov.on_panel("m4", None, None)
+        m4.slots = saved
+        for name in ("old-one", "on-now"):
+            m4.gifs.items.pop(name, None)
+
+
+def test_scenes_saved_before_models_get_the_model_they_were_written_for(server, tmp_path):
+    """Every pre-model scene was validated against the S3, but one built only
+    from the M4's own slot names (a real "M4-slots" scene existed) is an M4
+    scene; a slot name both boards hold, or none, keeps the old meaning."""
+    mod = server.mod
+    stores = {}
+    for pid, held in (("m4", ("still-lake", "rain")), ("s3", ("rain",))):
+        st = mod.Store(mod.PANEL_INDEX[pid], tmp_path / pid, threading.Lock())
+        st.gifs.items = {n: {"bytes": 1, "source": {"kind": "catalog", "name": n}}
+                         for n in held}
+        stores[pid] = st
+    gif = lambda *names: [{"kind": "gif", "name": n, "seconds": 30} for n in names]
+    old = {"fx": [{"kind": "fx", "name": "aurora", "seconds": 9}],
+           "m4-slots": gif("still-lake", "rain") + [{"kind": "black", "seconds": 9}],
+           "both-hold": gif("rain"), "nobody": gif("ghost"),
+           "kept": [{"kind": "black", "seconds": 9}]}
+    path = tmp_path / "scenes.json"
+    path.write_text(json.dumps({k: {"steps": v, "loop": True, "shuffle": False}
+                                for k, v in old.items()}
+                               | {"kept": {"steps": old["kept"], "loop": True,
+                                           "shuffle": False, "model": "m4"}}))
+    scenes = mod.Scenes(path)
+    scenes.load(infer=lambda sc: mod.infer_scene_model(sc, stores))
+    assert {k: v["model"] for k, v in scenes.list().items()} == {
+        "fx": "s3", "m4-slots": "m4", "both-hold": "s3", "nobody": "s3", "kept": "m4"}
+    assert json.loads(path.read_text())["m4-slots"]["model"] == "m4"  # written back
+    bare = mod.Scenes(path.with_name("bare.json"))
+    bare.path.write_text(json.dumps({"x": {"steps": gif("still-lake"),
+                                           "loop": True, "shuffle": False}}))
+    bare.load()
+    assert bare.get("x")["model"] == "s3"
 
 
 def test_a_board_that_reports_no_slots_refuses_control_lines(server):
@@ -2270,8 +2416,9 @@ def test_a_board_that_reports_no_slots_refuses_control_lines(server):
         # a scene made of those steps is refused where it would be started,
         # not skipped step by step at 3am
         jcall(server, "PUT", "/scenes/ctl-only",
-              {"steps": [{"kind": "fx", "name": "aurora", "seconds": 600},
-                         {"kind": "black", "name": "black", "seconds": 600}]})
+              {"steps": [{"kind": "gif", "name": "0-particles", "seconds": 600},
+                         {"kind": "black", "name": "black", "seconds": 600}],
+               "model": "m4"})
         status, _, body = jcall(server, "POST", "/p/m4/scene", {"scene": "ctl-only"})
         assert status == 400 and "no control channel" in body["error"]
         assert jcall(server, "DELETE", "/scenes/ctl-only")[0] == 200
@@ -2294,7 +2441,8 @@ def test_a_scene_outlives_the_process_that_started_it(server, frame_port):
     path = store.scene_runner.path
     assert json.loads(path.read_text())["at"] in (0, 1)
 
-    fresh = server.mod.SceneRunner(store, path, lambda spec, wait, stop: (200, {}))
+    fresh = server.mod.SceneRunner(store, path, lambda spec, wait, stop: (200, {}),
+                                   lambda spec: {"how": "native"})
     fresh.resume_saved()
     try:
         resumed = fresh.status()
@@ -2514,6 +2662,57 @@ def test_a_live_script_bakes_into_a_slot_as_a_loop_at_panel_geometry(server):
             assert jcall(server, "POST", "/p/m4/gifs", bad)[0] == 400, bad
         assert "nope" not in slot_rows(server)
     finally:
+        board.close()
+    assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_a_dry_run_quotes_the_install_and_the_install_sends_what_was_quoted(
+        server, monkeypatch):
+    """The install sheet's numbers come from the bytes themselves, so a bake
+    is rendered to quote it; the install that follows must send exactly
+    those bytes, rendered once. A dry run writes and relays nothing, and a
+    full board is an answer (what to replace), not a refusal."""
+    mod = server.mod
+    renders = []
+    real = mod.bake_slot_gif
+    monkeypatch.setattr(mod, "bake_slot_gif",
+                        lambda *a, **k: renders.append(a[1]) or real(*a, **k))
+    store = server.bakery.stores["m4"]
+    board = m4_board(server, "rain")
+    spec = {"name": "quoted", "live": "ticker", "seconds": 2, "fps": 5, "colors": 32,
+            "knobs": {"MESSAGE": "QUOTE"}}
+    try:
+        before = jcall(server, "GET", "/p/m4/gifs")[2]
+        status, _, q = jcall(server, "POST", "/p/m4/gifs", {**spec, "dry_run": True})
+        assert status == 200, q
+        assert q["dry_run"] is True and q["fits"] is True and q["replaces"] is None
+        assert q["free_before"] == before["free_bytes"]
+        assert q["free_after"] == before["free_bytes"] - q["bytes"]
+        assert q["slots_after"] == len(before["slots"]) + 1
+        assert q["wear"]["erases"] == mod.WEAR_ERASES["slot"]
+        assert "quoted" not in slot_rows(server) and store.ctl_queue == []
+
+        status, _, body = jcall(server, "POST", "/p/m4/gifs", {**spec, "wait": 0})
+        assert status == 202, body
+        assert body["bytes"] == q["bytes"] and renders == ["ticker"]
+        assert board.line() == "CTL pull quoted"
+
+        filler = {f"fill-{i}": {"bytes": 1, "etag": '"f"', "at": "2026-11-01T00:00:00+00:00",
+                                "source": {"kind": "catalog", "name": "x"}}
+                  for i in range(mod.SLOT_MAX_FILES)}
+        store.gifs.items.update(filler)
+        status, _, full = jcall(server, "POST", "/p/m4/gifs",
+                                {"name": "one-more", "catalog": "rain-window",
+                                 "dry_run": True})
+        assert status == 200 and full["fits"] is False
+        assert any("replace one" in r for r in full["refusals"])
+        assert jcall(server, "POST", "/p/m4/gifs",
+                     {"name": "one-more", "catalog": "rain-window", "wait": 0})[0] == 400
+    finally:
+        for k in [k for k in store.gifs.items if k.startswith("fill-") or k == "quoted"]:
+            del store.gifs.items[k]
+        store.pending_pulls.pop("quoted", None)
+        store.gifs.file("quoted").unlink(missing_ok=True)
         board.close()
     assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
 
@@ -2986,7 +3185,8 @@ def test_a_scene_step_the_m4_answers_with_black_is_reloaded(server):
     stepped on (2026-11-03, three times in one evening)."""
     m4 = server.bakery.stores["m4"]
     assert jcall(server, "PUT", "/scenes/m4-park",
-                 {"steps": [{"kind": "gif", "name": "rain", "seconds": 600}]})[0] == 200
+                 {"steps": [{"kind": "gif", "name": "rain", "seconds": 600}],
+                  "model": "m4"})[0] == 200
     first = _m4_reports(server, m4_slots("rain"))
     assert wait_for(lambda: m4.streams >= 1)
     out = {}
@@ -3026,7 +3226,8 @@ def test_an_off_during_a_scene_step_is_not_reloaded_away(server):
     not the gif failing: a reload would boot it straight back into the gif."""
     m4 = server.bakery.stores["m4"]
     assert jcall(server, "PUT", "/scenes/m4-off",
-                 {"steps": [{"kind": "gif", "name": "rain", "seconds": 600}]})[0] == 200
+                 {"steps": [{"kind": "gif", "name": "rain", "seconds": 600}],
+                  "model": "m4"})[0] == 200
     first = _m4_reports(server, "black:0:black server:1:server *gif:2:rain")
     assert wait_for(lambda: m4.streams >= 1)
     try:

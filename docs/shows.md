@@ -43,6 +43,29 @@ seconds to hold it, run by one thread per panel that drives the *same*
 coercion and every refusal the show path already knows, and there is no second
 way into a panel.
 
+**A scene belongs to a hardware model, and its steps name content** (0.25.0).
+An S3 scene plays on every S3 and is refused on an M4; the page opens a
+board's scenes from that board, because that is where it can say what will
+play. Each step names a library item — `catalog`, `pattern`, `fx`, `live`,
+`stream` — and each board resolves it when the step comes up, cheapest
+first: the effect natively where the firmware has an engine, the stream over
+the frame port where there is one, and otherwise **the slot on that board
+that holds that content** (matched on the slot's recorded source). `gif`
+still names a slot directly, for files with no managed source; `black` and
+`server` need nothing. So one scene works on every board of its model however
+their slots are laid out, and an M4 scene can name an effect: it plays the
+slot baked from it.
+
+`GET /p/<panel>/scenes` lists the board's model's scenes with a `plan` per
+scene — every step's `how` (`instant`, `native`, `stream`, `slot`;
+`pending` = installed here, not yet pulled; `install`; `missing`), the
+distinct content to install with its size where it is known before rendering
+(a catalog asset; `null` for a bake, which `POST /p/<panel>/gifs` with
+`dry_run` prices exactly), and `ready`. Starting a scene passes over steps
+the board cannot play (`scene.skipping` names them, re-read on every poll so
+an install that lands mid-scene puts its step back) and refuses with `400`
+only when *nothing* is playable.
+
 The scene editor offers the panel's compatible presets alongside its concrete
 shows. Choosing a preset copies its underlying `{kind, name, knobs}` into the
 step: later preset edits do not rewrite the scene. Configured text presets
@@ -58,33 +81,32 @@ changes the live panel or its board-side knob overrides.
 curl -X PUT $S/scenes/evening -d '{"steps":[
   {"kind":"fx","name":"aurora","knobs":{"PEAK":120},"seconds":600},
   {"kind":"live","name":"caustics","seconds":900},
-  {"kind":"stream","name":"fx:ripples","seconds":600}],"loop":true,"shuffle":false}'
+  {"kind":"stream","name":"fx:ripples","seconds":600}],"loop":true,"shuffle":false,
+  "model":"s3"}'
+curl -s $S/p/s3/scenes                            # each scene's plan on this board
 curl -X POST $S/p/s3/scene -d '{"scene":"evening"}'
 curl -X POST $S/p/s3/scene -d '{"next":true}'     # also pause/resume/previous/stop
 ```
 
 `GET /p/<panel>/status` grows a `scene` key — `{name, step, of, playing, loop,
-shuffle, current: {kind,name,seconds}, next_at, last_error}`, `null` when
+shuffle, current: {kind,name,seconds}, next_at, last_error, skipping}`, `null` when
 nothing is running. `step` is **1-based and names what is on the panel**, never
 what is coming, because it is printed next to a picture someone can see.
 
 Four behaviours, each a decision rather than a default:
 
-- **Bakes are rationed, because flash wear is real and this is exactly where it
-  bites.** Switching an `fx`/`gif`/`black` slot costs one byte of NVM, and only
-  when the index changes; `live`/`stream` steps write nothing at all. A
-  `pattern` or `catalog` step can make the board download a bake and write
-  100–700 KB to its own flash. A baked step is held for `bake_min_seconds`
-  (300) against 5 for everything else, and a scene may hold at most one
-  **distinct** bake. Repeating the same asset with the same tuning is free:
-  pattern shows reuse the current baked bytes, including nondeterministic
-  `fire`, rather than rendering another GIF. Reuse is bounded to the current
-  pattern bake in this server process; a different bake/upload or a restart
-  ends it. Explicit `/pattern` requests still render afresh.
-  A second distinct bake would replace `/server.gif` on every lap, forever,
-  so `PUT /scenes/<name>` refuses it with `400`. `GET /scenes` advertises the
-  limits, and `/shows` includes normalized pattern `defaults` beside its knob
-  schemas so the editor compares a new pick and a saved step consistently.
+- **Playing a scene never writes flash; installing does, and is asked for.**
+  Switching an `fx`/`gif`/`black` slot costs one byte of NVM, and only when
+  the index changes; `live`/`stream` steps write nothing at all; content in a
+  slot is already on the flash. Before 0.25.0 a `pattern` or `catalog` step
+  baked into `/server.gif` and the board rewrote 100–700 KB each time a
+  different one came round, which is why a baked step was held for five
+  minutes and a scene allowed one distinct bake. Those rules are gone with the
+  bake: content goes into a slot once — through the install sheet, priced in
+  bytes, free space after and wear before it is confirmed (see
+  [visualsgen](visualsgen.md), `/p/<panel>/health`) — and every lap after
+  that is free. `GET /scenes` still advertises the limits that remain
+  (`step_min_seconds` 5, `step_max_seconds`, `max_steps` 64).
 - **A manual show or knob cancels the scene.** A slideshow that takes the panel
   back forty seconds after you chose something is the behaviour everyone hates
   in televisions. Cancelling leaves whatever is on the panel exactly where it
