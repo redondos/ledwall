@@ -6,10 +6,20 @@
   build raised `MemoryError: memory allocation failed, allocating 24024 bytes`
   in `gifio.OnDiskGif` on every slot, hard boot and soft reload alike, and
   dropped to the REPL — dark, off the network, USB-only recovery. The same
-  source stripped (34400 bytes) plays at 16.7 fps. So strip on the way in:
+  source stripped (34400 bytes) plays at 16.7 fps. Since 0.24.0 the M4 does
+  not compile its program at all (next bullet): `boards/matrixportal-m4/app.py`
+  is the firmware, `code.py` a loader, and the cable path is three files:
   ```sh
-  python3 -m ledwall.firmware boards/matrixportal-m4/code.py > /Volumes/CIRCUITPY/code.py && sync
+  python3 -m ledwall.firmware boards/matrixportal-m4/app.py > /tmp/app.py
+  scripts/mpy-cross.sh -o boards/matrixportal-m4/m4app.mpy /tmp/app.py
+  cp boards/matrixportal-m4/m4app.mpy /Volumes/CIRCUITPY/m4app.mpy   # first: code.py auto-reloads on write
+  python3 -m ledwall.firmware boards/matrixportal-m4/code.py boards/matrixportal-m4/m4app.mpy > /Volumes/CIRCUITPY/code.py && sync
   ```
+  Over USB the Mac owns the flash, so the loader cannot write `/m4app.mpy`
+  itself (it runs whatever is there), and cannot add `CIRCUITPY_PYSTACK_SIZE`
+  to `settings.toml` either: on a fresh board put `CIRCUITPY_PYSTACK_SIZE = 4096`
+  in `settings.toml` by hand. (The S3 still takes
+  `python3 -m ledwall.firmware boards/matrixportal-s3/code.py`.)
   `ledwall/firmware.py:strip_source` removes comments and docstrings and
   nothing else, and compiles the result before returning it. CircuitPython
   auto-reloads; no reset needed. **Both boards update themselves** (the S3
@@ -25,20 +35,51 @@
   `/code.etag` first, so the board's next check puts the image's build back
   over whatever was pushed. `boot.py` itself is never served — changing it is
   a `push boards/matrixportal-s3/boot.py` (it runs on the next hard reset).
-- **Heap layout, not just heap size** (2026-10-26): stripping is not enough on
-  its own. Every 0.16.x M4 build (0.16.0–0.16.6, 35.5–36.3 KB stripped) failed
-  the first `gifio.OnDiskGif` after boot on this board: `MemoryError …
-  allocating 24024 bytes` with 90–101 KB free, so the panel parked on black.
-  Neither moving the first open ahead of the network nor reserving a block at
-  the top of the file fixed it reliably. **0.16.7 serves 0.15.0's `code.py`
-  again** (35,289 B stripped), the last build seen playing on the wall. A
-  firmware change to the M4 is now gated on measuring it on the board first
-  (TODO item 17). The server reads `X-Gif-Error` (`status.gif_error`) if a
-  board sends it, and 0.15.0's firmware does not. **Never add a module-level
-  allocation to the M4's `code.py` without a `try`: a `MemoryError` at import
-  leaves the board at the REPL, and only power cycles reach `boot.py`'s
-  rollback from there.** See
-  `docs/operations/incident-2026-10-26-m4-black-heap-fragmentation.md`.
+- **Heap layout, not just heap size** (2026-10-26, cause found 2026-11-02):
+  stripping is not enough on its own. Every 0.16.x M4 build (0.16.0–0.16.6,
+  35.5–36.3 KB stripped) failed the first `gifio.OnDiskGif` after boot on
+  this board: `MemoryError … allocating 24024 bytes` with 90–101 KB free, so
+  the panel parked on black. Neither moving the first open ahead of the
+  network nor reserving a block at the top of the file fixed it reliably, and
+  0.16.7 went back to 0.15.0's `code.py` (35,289 B stripped). **The cause is
+  the compiler.** CircuitPython interleaves its parse tree with the bytecode
+  it emits, so after a source import the heap is a sieve. Measured under a
+  192 KB heap with the unix MicroPython port and the hardware stubbed
+  (`scripts/m4-heap-probe/probe.py`, 2026-11-02):
+
+  | the firmware imported as | free after import | largest free block | largest block, switching gifs |
+  |---|---|---|---|
+  | source (`code.py`, 35,289 B stripped) — until 0.23.x | 138 KB | **25 KB** | 6 KB |
+  | `.mpy` (16.5 KB) | 138 KB | **130 KB** | 84 KB |
+  | loader `code.py` + `.mpy` as `m4app` — 0.24.0 | 133 KB | **95 KB** | 79 KB |
+
+  One hole of 25 KB for a decoder that wants 24,024 B in one piece: that is
+  why 0.3–1 KB of extra source moved the holes and broke every 0.16.x build,
+  and why a scene changing gifs every 30 s used the hole up after 5–8
+  switches (2026-11-03). **Since 0.24.0 the M4 runs its firmware
+  precompiled.** `boards/matrixportal-m4/app.py` is the program; the image
+  build runs mpy-cross (Adafruit's 10.2.1 binary, pinned by digest in
+  `visualsgen/Dockerfile`) on the stripped source, and `GET /firmware/64x32/code.py`
+  serves `code.py` — a ~130-line loader — with the `.mpy` appended as comment
+  lines (`ledwall.firmware.m4_bundle`; comments cost the lexer nothing). The
+  loader writes that blob to `/m4app.mpy` when it differs, `gc.collect()`s,
+  and imports it; nothing else about the OTA changed (one file, one ETag,
+  `code.py.bak` and `boot.py`'s rollback as before). A loader that cannot
+  run the app — no `.mpy`, an `.mpy` from the wrong CircuitPython, a crash in
+  the app at any point — resets when a `code.py.bak` exists, so three such
+  boots roll back (TODO 15 for that class). **The Python stack**: the
+  loader's frame sits under the app's for the whole run, and the app's
+  requests/esp32spi chain was measured within one frame (`run_gif`, ~90 B) of
+  CircuitPython's default 1536-byte pystack. So the loader adds
+  `CIRCUITPY_PYSTACK_SIZE = 4096` to `settings.toml` once when the file names
+  no size — new file written whole, then swapped, with the half-done swap
+  repaired on the next boot before anything reads the credentials — and
+  resets (the size is read at boot). Costs 2.5 KB of heap; a size the owner
+  set is left alone. **Run the probe before shipping an M4 firmware
+  change**, and keep the board's CircuitPython and the mpy-cross pin
+  together: a `.mpy` from another major does not load. The server still
+  reads `X-Gif-Error` (`status.gif_error`) if a board sends it; this firmware
+  does not. See `docs/operations/incident-2026-10-26-m4-black-heap-fragmentation.md`.
 - **A switch answered with black gets one reload** (server-side, 2026-10-28):
   the same heap also fails *later*, on 0.15.0's firmware. After 30 min to 3 h
   parked on black (HomeKit / the scene automation turning it off), the next

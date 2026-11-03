@@ -35,3 +35,8 @@ matrix-stream/touchdesigner/Backup/
 
 # CircuitPython library bundles fetched by scripts/fetch-bundle.sh (190 MB each).
 /bundles/
+
+# Build artifacts: the M4 firmware compiled by scripts/mpy-cross.sh (the image
+# builds its own copy; see visualsgen/Dockerfile) and the cached compiler.
+boards/matrixportal-m4/m4app.mpy
+.cache/

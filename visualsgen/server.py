@@ -99,7 +99,7 @@ from PIL import Image, ImageSequence
 # no path to resolve.
 import ledwall
 from ledwall import boardweb, fxsim, gen, geometry, live
-from ledwall.firmware import strip_source
+from ledwall.firmware import m4_bundle, strip_source
 from ledwall.sink import TcpSink, rgb888_to_frame
 
 PATTERNS = gen.PATTERNS
@@ -187,10 +187,14 @@ LEGACY_PANEL = "m4"
 # co-processor with no HTTP server of its own, so nothing can push code.py to
 # it; the image that serves this file is the delivery channel, and a board
 # polls this route with If-None-Match until a rebuild changes the answer.
+# The M4's code.py is a loader, and the program itself (app.py) travels
+# inside it precompiled: the Dockerfile runs mpy-cross on app.py and the
+# route appends the .mpy as comment lines (ledwall.firmware.m4_bundle). An
+# image without the .mpy carries no M4 firmware at all, on purpose.
 FIRMWARE_ROOT = Path(os.environ.get("FIRMWARE_DIR")
                      or Path(__file__).resolve().parent.parent / "boards")
-FIRMWARE_FILES = {"m4": "matrixportal-m4/code.py",
-                  "s3": "matrixportal-s3/code.py"}
+FIRMWARE_FILES = {"m4": ("matrixportal-m4/code.py", "matrixportal-m4/m4app.mpy"),
+                  "s3": ("matrixportal-s3/code.py", None)}
 
 
 def _norm(name: str) -> str:
@@ -3936,37 +3940,51 @@ _firmware_lock = threading.Lock()
 _firmware_digests: dict = {}
 
 
+def _firmware_paths(panel: Panel) -> tuple[Path, Path | None]:
+    source, mpy = FIRMWARE_FILES[panel.id]
+    return FIRMWARE_ROOT / source, (FIRMWARE_ROOT / mpy if mpy else None)
+
+
+def _firmware_key(paths: tuple[Path, Path | None]) -> tuple:
+    """(mtime, size) of each file the firmware is built from; OSError when
+    one is missing."""
+    return tuple((p.stat().st_mtime_ns, p.stat().st_size) for p in paths if p)
+
+
 def firmware_file(panel: Panel) -> tuple[bytes, str, int]:
     """The bytes of a panel's code.py, its ETag and its adler32.
 
     What goes out is `ledwall.firmware.strip_source` of what is in the image:
     comments and docstrings cost the M4 heap it needs for the gif decoder, and
     a 66 KB build could not open a single slot on the real board where the
-    34 KB strip of the same source runs at 16.7 fps. The digests describe the
-    bytes actually sent, because they are what the board verifies and stores.
+    34 KB strip of the same source runs at 16.7 fps. For the M4 the stripped
+    loader then carries the compiled program (`m4_bundle`), so the board
+    never compiles the firmware into that heap at all. The digests describe
+    the bytes actually sent, because they are what the board verifies and
+    stores.
 
-    The file is read on every hit because a rebuilt image is the only thing
-    that can change it and nothing downstream would notice a stale copy; the
-    strip and the digests are memoized on (mtime, size) so a board polling
+    The files are read on every hit because a rebuilt image is the only thing
+    that can change them and nothing downstream would notice a stale copy;
+    the build and the digests are memoized on (mtime, size) so a board polling
     hourly costs a stat and a read, not a parse. adler32 travels along because
     the board checks what it wrote to flash with it — it has no hashlib it can
     count on, and a truncated download is the failure that would otherwise
     brick it.
     """
-    path = FIRMWARE_ROOT / FIRMWARE_FILES[panel.id]
+    paths = _firmware_paths(panel)
     try:
-        source = path.read_text()
-        st = path.stat()
+        key = _firmware_key(paths)
+        source = paths[0].read_text()
+        mpy = paths[1].read_bytes() if paths[1] else None
     except OSError as exc:
         raise ApiError(404, f"this image carries no firmware for {panel.id} "
-                            f"({path}); GET /firmware lists what it has") from exc
-    key = (st.st_mtime_ns, st.st_size)
+                            f"({exc.filename}); GET /firmware lists what it has") from exc
     with _firmware_lock:
-        hit = _firmware_digests.get(path)
+        hit = _firmware_digests.get(paths)
         if hit is None or hit[0] != key:
-            data = strip_source(source).encode()
+            data = m4_bundle(source, mpy) if mpy is not None else strip_source(source).encode()
             hit = (key, data, _etag(data), zlib.adler32(data) & 0xFFFFFFFF)
-            _firmware_digests[path] = hit
+            _firmware_digests[paths] = hit
     return hit[1], hit[2], hit[3]
 
 
@@ -3980,14 +3998,14 @@ def firmware_etag(panel: Panel) -> str | None:
     """
     if panel.id not in FIRMWARE_FILES:
         return None
-    path = FIRMWARE_ROOT / FIRMWARE_FILES[panel.id]
+    paths = _firmware_paths(panel)
     try:
-        st = path.stat()
+        key = _firmware_key(paths)
     except OSError:
         return None
     with _firmware_lock:
-        hit = _firmware_digests.get(path)
-    if hit is not None and hit[0] == (st.st_mtime_ns, st.st_size):
+        hit = _firmware_digests.get(paths)
+    if hit is not None and hit[0] == key:
         return hit[2]
     try:
         return firmware_file(panel)[1]
@@ -5360,8 +5378,13 @@ class Handler(BaseHTTPRequestHandler):
                 data, etag, adler = firmware_file(panel)
             except ApiError:
                 continue
-            out.append({"panel": panel.id, "file": "code.py", "bytes": len(data),
-                        "etag": etag, "adler32": adler})
+            entry = {"panel": panel.id, "file": "code.py", "bytes": len(data),
+                     "etag": etag, "adler32": adler}
+            mpy = _firmware_paths(panel)[1]
+            if mpy is not None:
+                entry["mpy"] = mpy.name
+                entry["mpy_bytes"] = mpy.stat().st_size
+            out.append(entry)
         self._json(200, {"firmware": out})
 
     def _live_list(self):

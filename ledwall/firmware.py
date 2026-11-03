@@ -24,15 +24,34 @@ dead-code removal, nothing that could change behaviour. Line numbers do move,
 so a traceback read over the serial console points at the stripped file --
 `ledwall.firmware.strip_source` on the repo copy reproduces it byte for byte
 when a line number has to be looked up.
+
+Stripping was never enough on the M4, only the margin. CircuitPython's
+compiler interleaves its parse tree with the bytecode it emits, so a source
+import leaves the heap a sieve: measured 2026-11-02 under a 192 KB heap
+(scripts/m4-heap-probe), the stripped firmware left 138 KB free with no block
+larger than 25 KB, one hole for a decoder that needs 24,024 B. The same code
+as .mpy left 138 KB free with 130 KB in one piece. So the M4 now runs its
+firmware precompiled: boards/matrixportal-m4/app.py is the program, mpy-cross
+turns it into m4app.mpy at image build, and `m4_bundle` ships that inside the
+one file the board already pulls, code.py (the loader), as comment lines the
+lexer skips without allocating. The loader writes them back out to /m4app.mpy.
 """
 
 from __future__ import annotations
 
 import ast
+import base64
 import io
 import tokenize
 
-__all__ = ["strip_source"]
+__all__ = ["strip_source", "m4_bundle"]
+
+# The blob framing the M4 loader (boards/matrixportal-m4/code.py) reads back.
+# One base64 line per MPY_LINE bytes, each a comment, between a header that
+# names the byte count and an end marker. Keep in step with the loader.
+MPY_BEGIN = "#mpy-begin "
+MPY_END = "#mpy-end"
+MPY_LINE = 57  # bytes per line: 76 base64 characters, the MIME width
 
 
 def _docstring_lines(text: str) -> set[int]:
@@ -80,10 +99,32 @@ def strip_source(text: str) -> str:
     return stripped
 
 
+def m4_bundle(loader: str, mpy: bytes) -> bytes:
+    """The M4's code.py as the board pulls it: the stripped loader, then the
+    compiled firmware as comment lines the loader extracts to /m4app.mpy.
+
+    `mpy` must be mpy-cross output for the board's CircuitPython (the
+    Dockerfile pins the binary); an empty one is refused, because a loader
+    with nothing to extract would run whatever stale /m4app.mpy the board
+    has, or nothing.
+    """
+    if not mpy:
+        raise ValueError("m4_bundle: empty .mpy")
+    out = [strip_source(loader), f"{MPY_BEGIN}{len(mpy)}\n"]
+    for i in range(0, len(mpy), MPY_LINE):
+        out.append("#" + base64.b64encode(mpy[i:i + MPY_LINE]).decode() + "\n")
+    out.append(MPY_END + "\n")
+    return "".join(out).encode()
+
+
 if __name__ == "__main__":  # the cable path: same bytes the server would send
     import sys
 
-    if len(sys.argv) != 2:
+    if len(sys.argv) == 2:
+        sys.stdout.write(strip_source(open(sys.argv[1]).read()))
+    elif len(sys.argv) == 3:
+        sys.stdout.buffer.write(m4_bundle(open(sys.argv[1]).read(),
+                                          open(sys.argv[2], "rb").read()))
+    else:
         sys.exit("usage: python3 -m ledwall.firmware boards/<board>/code.py "
-                 "> /Volumes/CIRCUITPY/code.py")
-    sys.stdout.write(strip_source(open(sys.argv[1]).read()))
+                 "[boards/matrixportal-m4/m4app.mpy] > /Volumes/CIRCUITPY/code.py")

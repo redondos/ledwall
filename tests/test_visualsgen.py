@@ -10,6 +10,7 @@ import ast
 import importlib.util
 import io
 import json
+import shutil
 import socket
 import sys
 import threading
@@ -24,10 +25,14 @@ import numpy as np
 import pytest
 from PIL import Image, ImageSequence
 
-from ledwall.firmware import strip_source
+from ledwall.firmware import m4_bundle, strip_source
 
 ROOT = Path(__file__).resolve().parent.parent
 SLOTS = "*black:0:black server:1:server gif:2:rain fx:7:aurora fx:8:gray_scott"
+# Stands in for mpy-cross output in the test firmware directory: the real one
+# needs the board's compiler (visualsgen/Dockerfile). Same magic, odd length,
+# so the last base64 line of the bundle is a partial group.
+FAKE_MPY = b"C\x06\x00\x1f" + bytes(range(256)) * 8 + b"\x07\x07\x07"
 
 
 def _load_server():
@@ -108,6 +113,15 @@ def server(tmp_path_factory):
                                                             srv.Handler.fx, stop))
         bakery.runners[panel.id] = runner
         store.scene_runner = runner
+    # The firmware directory as the image has it: the repo's boards/ plus the
+    # M4's compiled program, which only the Dockerfile builds (it needs the
+    # board's own mpy-cross). Stand-in bytes are enough for the routes.
+    fwdir = tmp_path_factory.mktemp("firmware")
+    for board_dir in ("matrixportal-m4", "matrixportal-s3"):
+        (fwdir / board_dir).mkdir()
+        shutil.copy(ROOT / "boards" / board_dir / "code.py", fwdir / board_dir / "code.py")
+    (fwdir / "matrixportal-m4" / "m4app.mpy").write_bytes(FAKE_MPY)
+    srv.FIRMWARE_ROOT = fwdir
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
     httpd.daemon_threads = True
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -2294,10 +2308,11 @@ def test_a_scene_outlives_the_process_that_started_it(server, frame_port):
 
 
 def test_firmware_is_served_with_the_digests_the_board_checks(server):
-    """The M4 pulls its own code.py: bytes, an ETag to remember, and an
-    adler32 it can recompute without hashlib."""
-    source = (ROOT / "boards" / "matrixportal-m4" / "code.py").read_text()
-    on_disk = strip_source(source).encode()
+    """The M4 pulls its own code.py: the stripped loader with the compiled
+    program inside, an ETag to remember, and an adler32 it can recompute
+    without hashlib."""
+    loader = (ROOT / "boards" / "matrixportal-m4" / "code.py").read_text()
+    on_disk = m4_bundle(loader, FAKE_MPY)
     status, hdrs, body = call(server, "GET", "/firmware/m4/code.py")
     assert status == 200
     assert body == on_disk
@@ -2320,23 +2335,81 @@ def test_firmware_is_served_with_the_digests_the_board_checks(server):
     entry = next(f for f in listed if f["panel"] == "m4")
     assert entry["etag"] == hdrs["ETag"] and entry["bytes"] == len(on_disk)
     assert entry["adler32"] == zlib.adler32(on_disk) & 0xFFFFFFFF
+    assert entry["mpy"] == "m4app.mpy" and entry["mpy_bytes"] == len(FAKE_MPY)
+    # The S3 compiles its own source (2 MB of PSRAM): no blob, nothing listed.
+    s3 = next(f for f in listed if f["panel"] == "s3")
+    assert "mpy" not in s3
+    assert call(server, "GET", "/firmware/s3/code.py")[2] == strip_source(
+        (ROOT / "boards" / "matrixportal-s3" / "code.py").read_text()).encode()
+
+
+def test_a_new_compiled_program_is_a_new_firmware(server):
+    """The board decides whether to download by ETag alone, so the ETag has
+    to move when only the .mpy did — the loader's source does not change
+    between most releases."""
+    mpy_path = server.mod.FIRMWARE_ROOT / "matrixportal-m4" / "m4app.mpy"
+    before = call(server, "GET", "/firmware/m4/code.py")[1]["ETag"]
+    mpy_path.write_bytes(FAKE_MPY + b"\x00")
+    try:
+        status, hdrs, body = call(server, "GET", "/firmware/m4/code.py",
+                                  headers={"If-None-Match": before})
+        assert status == 200 and hdrs["ETag"] != before
+        assert body.endswith(b"#mpy-end\n") and f"#mpy-begin {len(FAKE_MPY) + 1}\n".encode() in body
+    finally:
+        mpy_path.write_bytes(FAKE_MPY)
 
 
 def test_a_panel_with_no_firmware_in_the_image_is_a_404(server, tmp_path):
     """An image built without a board's directory must say so, not serve
-    another panel's code."""
+    another panel's code. And an M4 directory without the compiled program
+    is no M4 firmware either: a loader with nothing to extract would run
+    whatever stale /m4app.mpy the board has, or nothing."""
     (tmp_path / "matrixportal-m4").mkdir()
-    (tmp_path / "matrixportal-m4" / "code.py").write_bytes(b"print('m4')\n")
+    shutil.copy(ROOT / "boards" / "matrixportal-m4" / "code.py",
+                tmp_path / "matrixportal-m4" / "code.py")
     srv = server.mod
     before = srv.FIRMWARE_ROOT
     srv.FIRMWARE_ROOT = tmp_path
     try:
-        assert call(server, "GET", "/firmware/m4/code.py")[2] == b"print('m4')\n"
+        status, _, payload = jcall(server, "GET", "/firmware/m4/code.py")
+        assert status == 404 and "m4app.mpy" in payload["error"]
+        assert jcall(server, "GET", "/p/m4/status")[2]["firmware"]["available"] is None
         status, _, payload = jcall(server, "GET", "/firmware/s3/code.py")
         assert status == 404 and "s3" in payload["error"]
+        assert jcall(server, "GET", "/firmware")[2]["firmware"] == []
+        (tmp_path / "matrixportal-m4" / "m4app.mpy").write_bytes(FAKE_MPY)
+        assert call(server, "GET", "/firmware/m4/code.py")[0] == 200
         assert [f["panel"] for f in jcall(server, "GET", "/firmware")[2]["firmware"]] == ["m4"]
     finally:
         srv.FIRMWARE_ROOT = before
+
+
+def test_the_loader_reads_back_exactly_what_m4_bundle_wrote(tmp_path):
+    """The framing is a contract between ledwall.firmware.m4_bundle and the
+    loader's reader on the board. Run that reader (its two functions and
+    two constants, lifted from the source) over a bundle and get the .mpy
+    back byte for byte, including a payload whose last line is a partial
+    base64 group."""
+    src = (ROOT / "boards" / "matrixportal-m4" / "code.py").read_text()
+    tree = ast.parse(src)
+    keep = [n for n in tree.body
+            if (isinstance(n, ast.FunctionDef) and n.name in ("_open_blob", "_chunks"))
+            or (isinstance(n, ast.Assign) and n.targets[0].id in ("BEGIN", "END"))]
+    assert len(keep) == 4
+    reader = compile(ast.Module(body=keep, type_ignores=[]), "loader", "exec")
+    for i, payload in enumerate((FAKE_MPY, b"C\x06\x00\x1f" + bytes(range(256)) * 9 + b"\x01")):
+        bundle = tmp_path / f"code{i}.py"
+        bundle.write_bytes(m4_bundle(src, payload))
+        ns = {"SELF": str(bundle)}
+        exec(reader, ns)
+        fh, want = ns["_open_blob"]()
+        try:
+            got = b"".join(ns["_chunks"](fh))
+        finally:
+            fh.close()
+        assert (want, got) == (len(payload), payload)
+    with pytest.raises(ValueError):
+        m4_bundle(src, b"")
 
 
 # ---- flash gif slots: replacing what the board's own carousel plays ----------
@@ -3104,20 +3177,24 @@ def test_firmware_goes_out_stripped_because_the_board_has_no_room_for_prose(serv
     gifio.OnDiskGif on every slot -- hard boot and soft reload -- where the
     34400-byte strip of the same source plays at 16.7 fps. CircuitPython
     compiles code.py into the same 192 KB heap the gif decoder needs ~24 KB of,
-    so comments and docstrings are not free on the wire."""
-    source = (ROOT / "boards" / "matrixportal-m4" / "code.py").read_text()
-    body = call(server, "GET", "/firmware/m4/code.py")[2]
-    assert len(body) < len(source.encode()) * 0.75
-    text = body.decode()
-    assert "#" not in text.split("\n")[0]  # no shebang-comment leftovers
-    assert '"""' not in text                # no docstrings survive
-    compile(text, "code.py", "exec")        # and it is still the program
+    so comments and docstrings are not free on the wire. The M4's program now
+    travels compiled (the Dockerfile strips it before mpy-cross); the loader
+    in front of it is what the board still compiles, and it goes out bare."""
+    for panel, board_dir in (("m4", "matrixportal-m4"), ("s3", "matrixportal-s3")):
+        source = (ROOT / "boards" / board_dir / "code.py").read_text()
+        body = call(server, "GET", f"/firmware/{panel}/code.py")[2]
+        text = body.decode().split("\n#mpy-begin ")[0]  # the part the board compiles
+        assert len(text.encode()) < len(source.encode()) * 0.75, panel
+        assert "#" not in text.split("\n")[0]  # no shebang-comment leftovers
+        assert '"""' not in text                # no docstrings survive
+        assert "\n#" not in text                # no comment lines either
+        compile(text, "code.py", "exec")        # and it is still the program
 
-    # The board verifies what it wrote with the digests in the headers, so they
-    # describe the stripped bytes, not the repo's.
-    status, hdrs, _ = call(server, "GET", "/firmware/m4/code.py")
-    assert int(hdrs["X-Firmware-Bytes"]) == len(body)
-    assert int(hdrs["X-Firmware-Adler32"]) == zlib.adler32(body) & 0xFFFFFFFF
+        # The board verifies what it wrote with the digests in the headers, so
+        # they describe the bytes sent, not the repo's.
+        status, hdrs, _ = call(server, "GET", f"/firmware/{panel}/code.py")
+        assert int(hdrs["X-Firmware-Bytes"]) == len(body)
+        assert int(hdrs["X-Firmware-Adler32"]) == zlib.adler32(body) & 0xFFFFFFFF
 
 
 def test_stripping_keeps_every_statement_it_cannot_prove_unnecessary():

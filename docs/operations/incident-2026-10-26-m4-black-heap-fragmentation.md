@@ -90,9 +90,20 @@ holds the code CircuitPython compiles at boot, that difference was enough to
 leave no 24 KB block in one piece at the first open. That held both after
 the network came up and, in 0.16.5–0.16.6, before it.
 
-The exact mechanism was not measured. Nothing on the board reports the
-largest free block, and every attempt to work around it was a blind OTA
-release.
+The exact mechanism was not measured at the time. Nothing on the board
+reports the largest free block, and every attempt to work around it was a
+blind OTA release.
+
+**Found 2026-11-02, off the board** (`scripts/m4-heap-probe/probe.py`: the
+stripped firmware imported under a 192 KB heap in the unix MicroPython port,
+hardware stubbed). The compiler interleaves its parse tree with the bytecode
+it emits, so a source import leaves the heap a sieve: 138 KB free, no block
+larger than 25 KB. The same code imported as `.mpy`: 138 KB free, 130 KB in
+one piece. One hole for a 24,024-byte decoder is why 0.3–1 KB of extra source
+moved it out of reach, and why "before the network" made no difference (the
+holes exist before line 1 runs). Fixed in 0.24.0 by shipping the M4's
+program precompiled inside `code.py` (`docs/device-maintenance.md`, "Heap
+layout").
 
 What kept the board off the network on 0.16.4 for 30 minutes is unexplained.
 [INFERENCE] 0.16.4 still brought up WiFi before opening a gif, with its 32 KB

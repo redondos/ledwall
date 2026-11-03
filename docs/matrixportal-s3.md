@@ -54,7 +54,7 @@ Chromatik project are unchanged. The S3 has parallel assets:
 
 `boards/matrixportal-s3/code.py` is a separate 64×64 build. It uses the S3's native
 `wifi.radio`/`socketpool`, an 8,192-byte RGB565 frame, all five HUB75 address
-lines, and a 3MB per-GIF cap. `boards/matrixportal-m4/code.py` remains the measured M4 build
+lines, and a 3MB per-GIF cap. `boards/matrixportal-m4/app.py` remains the measured M4 build
 with ESP32SPI/NINA, a 4,096-byte frame and its 700KB cap.
 
 The S3 cannot expose CIRCUITPY mass storage, a console CDC port and a data CDC

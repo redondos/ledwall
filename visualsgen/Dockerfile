@@ -50,6 +50,27 @@ COPY visualsgen/ui.html /app/visualsgen/ui.html
 # The image is the firmware's delivery channel: GET /firmware/<panel>/code.py.
 COPY boards /app/boards
 
+# The M4 runs its firmware precompiled (boards/matrixportal-m4/code.py is a
+# loader; app.py is the program): CircuitPython's compiler leaves a source
+# import's heap in pieces too small for the gif decoder (ledwall/firmware.py).
+# mpy-cross must match the board's CircuitPython — 10.2.1, the .uf2 in
+# firmware/ — and is Adafruit's static build, pinned by digest. The stripped
+# source is what gets compiled, the same bytes the cable path uses.
+# scripts/mpy-cross.sh is the same download for a Mac.
+ARG MPY_CROSS_URL=https://adafruit-circuit-python.s3.amazonaws.com/bin/mpy-cross/linux-amd64/mpy-cross-linux-amd64-10.2.1.static
+ARG MPY_CROSS_SHA256=c85a9bdb3db06d8e77b600d1d025686b753448be89bb14082ee6e3a01e3c13fe
+RUN python -c 'import hashlib, os, urllib.request; \
+url, want = os.environ["MPY_CROSS_URL"], os.environ["MPY_CROSS_SHA256"]; \
+data = urllib.request.urlopen(url, timeout=120).read(); \
+got = hashlib.sha256(data).hexdigest(); \
+assert got == want, "mpy-cross digest %s != pinned %s" % (got, want); \
+open("/usr/local/bin/mpy-cross", "wb").write(data)' \
+ && chmod +x /usr/local/bin/mpy-cross \
+ && PYTHONPATH=/app python -m ledwall.firmware /app/boards/matrixportal-m4/app.py > /tmp/app.py \
+ && /usr/local/bin/mpy-cross -o /app/boards/matrixportal-m4/m4app.mpy /tmp/app.py \
+ && rm /tmp/app.py /usr/local/bin/mpy-cross \
+ && ls -l /app/boards/matrixportal-m4/m4app.mpy
+
 ENV DATA_DIR=/data \
     PYTHONPATH=/app \
     PORT=8080 \

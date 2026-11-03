@@ -118,11 +118,13 @@ auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
 **Both boards run this repo's firmware.** The `stream_service()` fix reached
 the M4 on 2026-10-25, the first time the board was attached since it landed
 (background: `docs/operations/incident-2026-09-04-s3-server-livelock.md`). The
-M4's flash is not *byte*-identical to `boards/matrixportal-m4/code.py` and must
-not be: it holds `strip_source` of it (34646 bytes against 66639), because the
-full text does not leave the board enough heap to decode a gif — see
-`docs/operations/incident-2026-10-25-m4-firmware-oom.md` and **Update
-`code.py`** in [Device maintenance](docs/device-maintenance.md#device-maintenance).
+M4's flash is not *byte*-identical to the repo and must not be: since 0.24.0
+the program is `boards/matrixportal-m4/app.py`, and the board holds it
+**precompiled** (`/m4app.mpy`, written by the loader `code.py` from the blob
+the server appends to it), because a source import leaves the heap in pieces
+too small for the gif decoder — see **Heap layout** in
+[Device maintenance](docs/device-maintenance.md#device-maintenance) and
+`docs/operations/incident-2026-10-26-m4-black-heap-fragmentation.md`.
 
 One consequence to know before running any verification snippet in this repo:
 `boards/matrixportal-m4/code.py` no longer matches `backups/CIRCUITPY-20260825-pre10x/`. That
