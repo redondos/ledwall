@@ -2320,6 +2320,23 @@ def test_a_scene_belongs_to_a_model_and_plays_only_there(server):
             jcall(server, "DELETE", f"/scenes/{name}")
 
 
+def test_a_board_that_has_not_reported_yet_plays_what_its_manifest_holds(server, tmp_path):
+    """After a restart the board has not said what it holds; a slot scene
+    must not skip every step until it does (the first 0.25.0 rollout did)."""
+    mod = server.mod
+    store = mod.Store(mod.PANEL_INDEX["m4"], tmp_path, threading.Lock())
+    store.gifs.items["rainy"] = {"bytes": 9, "source": {"kind": "catalog", "name": "rain-window"}}
+    resolve = lambda spec: mod.resolve_step(store, spec, mod.Handler.catalog)["how"]
+    assert store.slots is None
+    assert resolve({"kind": "gif", "name": "rainy"}) == "slot"
+    assert resolve({"kind": "gif", "name": "usb-file"}) == "slot"       # the board decides
+    assert resolve({"kind": "catalog", "name": "rain-window"}) == "slot"
+    assert resolve({"kind": "catalog", "name": "bubble-rise"}) == "install"
+    store.slots = [{"kind": "black", "index": 0, "name": "black", "current": True}]
+    assert resolve({"kind": "gif", "name": "rainy"}) == "pending"
+    assert resolve({"kind": "gif", "name": "usb-file"}) == "missing"
+
+
 def test_a_board_can_be_named_and_the_name_survives_a_restart(server):
     """Two S3s on one page are told apart by name; the name is display only."""
     store = server.bakery.stores["m4"]

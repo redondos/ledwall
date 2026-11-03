@@ -3227,17 +3227,26 @@ def resolve_step(store: "Store", spec: dict, catalog: Catalog) -> dict:
     """Where one scene step comes from on this board, right now.
 
     A slot counts once the board's own report lists it; the manifest alone
-    is a promise. Content is matched on the slot's recorded source, kind and
-    name — a step's knobs do not pick between two bakes of one effect, and a
-    slot plays with the knobs it was baked with."""
+    is a promise. Until the board has reported at all (a server restart, the
+    board reconnecting) there is nothing to check against, so the promise
+    is taken: a slot the manifest holds plays as one, and a `gif` name it
+    does not know is left to the board, as before 0.25.0. Without this, a
+    rollout made every resumed slot scene skip every step until the board
+    was back (seen live on the first 0.25.0 start). Content is matched on
+    the slot's recorded source, kind and name — a step's knobs do not pick
+    between two bakes of one effect, and a slot plays with the knobs it was
+    baked with."""
     panel = store.panel
     kind, name = spec["kind"], spec["name"]
     if kind in ("black", "server"):
         return {"how": "instant", "slot": None, "source": None, "bytes": None}
-    on_board = {s["name"] for s in store.slots or () if s["kind"] == "gif"}
     rows = store.gifs.list()
+    reported = store.slots is not None
+    on_board = ({s["name"] for s in store.slots if s["kind"] == "gif"} if reported
+                else set(rows))
     if kind == "gif":
-        how = ("slot" if name in on_board else "pending" if name in rows else "missing")
+        how = ("slot" if name in on_board or not reported
+               else "pending" if name in rows else "missing")
         row = rows.get(name) or {}
         return {"how": how, "slot": name, "source": row.get("source"),
                 "bytes": row.get("bytes")}
