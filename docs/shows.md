@@ -97,6 +97,21 @@ Four behaviours, each a decision rather than a default:
   dead script is worse than one that limps. The 5 s is not arbitrary: at 1 s
   the first real scene machine-gunned through every step while the board was
   merely reconnecting after a rollout.
+- **Each step waits for its landing evidence, then its dwell.** A step is put
+  up through the same `run_show` as `POST /show`, with up to
+  `SCENE_LAND_WAIT_S` (8 s, capped at the dwell) for the board to say it
+  landed. That wait is what lets the show path see an M4 that answers a gif
+  switch by parking on **black** (out of heap for the decoder) and send it one
+  `reload` (log: `[show:m4] parked on black after …; relaying reload`). Until
+  this, steps went up with no wait, the park was reported a second after the
+  runner had moved on, and on 2026-11-03 an 11-gif M4 scene went black three
+  times in one evening, once for 50 min, while it kept stepping. Cancel, skip
+  and a new start end the wait at once (except a streamed step's, which waits
+  for frames on the socket and ends when they flow or after the 8 s), and a
+  park reported after the step was cancelled is not recovered: a power-off
+  cancels the scene before it sends black, and a reload would boot the board
+  straight back into the gif. `next_at` is empty while a step is still
+  landing, and a pause during the wait schedules nothing.
 - **It survives a restart.** The scene and position persist to
   `$DATA_DIR/<panel>/scene.json`, so a pod rollout resumes the wall instead of
   dropping it to whatever is on flash (measured: step 2 before a restart, back

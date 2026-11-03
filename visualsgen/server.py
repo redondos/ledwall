@@ -2262,6 +2262,13 @@ SCENE_MAX_BAKES = 1
 # the first real scene hit exactly that, skipping fx in 1 s because the panel
 # had not finished reattaching after a rollout.
 SCENE_ERROR_HOLD_S = 5.0
+# How long a step waits for the board to show it landed, capped at the
+# step's dwell. With no wait the M4's out-of-heap park on black (homelab
+# #1506) was never seen: the board reports it about a second after the
+# switch, the scene had already moved on, and run_show's reload never ran —
+# 2026-11-03 the M4 went black three times in one evening, once for 50 min,
+# while the scene kept stepping. 8 s is the wait HA's power and input calls use.
+SCENE_LAND_WAIT_S = 8.0
 
 
 class Scenes:
@@ -2919,7 +2926,11 @@ class SceneRunner:
 
     It drives `run_show` — the same call the API makes — so a scene inherits
     landing evidence, knob coercion and every refusal the show path already
-    knows, and there is no second way into a panel.
+    knows, and there is no second way into a panel. Each step waits up to
+    `SCENE_LAND_WAIT_S` for that evidence, which is also what lets run_show
+    see an M4 that parks on black and reload it; the dwell starts after.
+    Cancel, skip and a new start cut that wait short (a streamed step's
+    frame wait excepted: it ignores `stop` and is normally instant).
 
     Three rules decide how it behaves when something goes wrong or someone
     interferes, and each is a choice:
@@ -2938,7 +2949,7 @@ class SceneRunner:
     def __init__(self, store: "Store", path: Path, show):
         self.store = store
         self.path = path          # $DATA_DIR/<panel>/scene.json
-        self.show = show          # (spec, wait) -> (status, result)
+        self.show = show          # (spec, wait, stop) -> (status, result)
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._state: dict | None = None   # None = nothing running
@@ -3017,7 +3028,7 @@ class SceneRunner:
                 self._thread.start()
         log(f"[scene] {self.store.panel.id}: {'resumed' if resumed else 'playing'} "
             f"{name or 'an unsaved scene'}, {len(scene['steps'])} steps")
-        self._wake.set()
+        self._interrupt()
 
     def cancel(self, why: str = "a manual show"):
         """Stop without touching the panel: whatever is on it stays on it."""
@@ -3028,7 +3039,7 @@ class SceneRunner:
             self._state = None
             self._persist()
         log(f"[scene] {self.store.panel.id}: {name or 'scene'} stopped ({why})")
-        self._wake.set()
+        self._interrupt()
         return True
 
     def pause(self, playing: bool):
@@ -3053,7 +3064,16 @@ class SceneRunner:
             if self._state is None:
                 raise ApiError(409, f"no scene is running on {self.store.panel.id}")
             self._advance(delta)
+        self._interrupt()
+
+    def _interrupt(self):
+        """Wake the loop, and a step still waiting in run_show so it sees it
+        is no longer current and neither holds the runner nor reloads the
+        board for a scene that is gone. Never under self._lock: run_show's
+        stop check takes it while holding store.change."""
         self._wake.set()
+        with self.store.change:
+            self.store.change.notify_all()
 
     # ---- the loop -----------------------------------------------------
 
@@ -3073,6 +3093,7 @@ class SceneRunner:
             nxt %= len(st["order"])
         st["at"] = nxt
         st["shown"] = False
+        st["next_at"] = None   # not scheduled until the step has landed
 
     def _loop(self):
         while True:
@@ -3100,18 +3121,28 @@ class SceneRunner:
                         self._persist()
                 continue
             with self._lock:
-                st = self._state
+                st0 = st = self._state
                 spec = dict(st["scene"]["steps"][st["order"][st["at"]]])
                 dwell = float(spec.pop("seconds"))
                 generation = (st["at"], st["order"][st["at"]])
                 # Marked before the call: a show that takes a second must not
                 # be started twice by a status poll waking this loop.
                 st["shown"] = True
-            # Outside the lock: a bake takes hundreds of milliseconds and a
-            # stream start waits on the board, and neither may block `status`.
+
+            def moved():
+                """This step is no longer the current one: cancelled, skipped,
+                or the scene restarted (a new state dict, even at the same
+                step). Takes the lock; run_show calls it under store.change."""
+                with self._lock:
+                    st = self._state
+                    return st is not st0 or (st["at"], st["order"][st["at"]]) != generation
+
+            # Outside the lock: a bake takes hundreds of milliseconds, a
+            # stream start and a landing wait on the board, and none of them
+            # may block `status` or `cancel`.
             error = None
             try:
-                status, _ = self.show(spec, 0.0)
+                status, _ = self.show(spec, min(SCENE_LAND_WAIT_S, dwell), moved)
                 if status >= 400:
                     error = f"{spec['kind']} {spec['name']}: show answered {status}"
             except ApiError as exc:
@@ -3122,18 +3153,21 @@ class SceneRunner:
                 log(f"[scene] {self.store.panel.id}: {error}; moving on")
             with self._lock:
                 st = self._state
-                if st is None or (st["at"], st["order"][st["at"]]) != generation:
-                    continue                        # cancelled or skipped meanwhile
+                if st is not st0 or (st["at"], st["order"][st["at"]]) != generation:
+                    continue                        # cancelled, skipped or restarted
                 # Kept until the scene is restarted, not cleared by the next
                 # step that works: an intermittent failure that erases itself
                 # on the following success is a failure nobody can see.
                 if error:
                     st["last_error"] = error
                     st["last_error_at"] = _now_iso()
-                # A step that could not be shown is not worth its dwell.
-                hold = dwell if not error else SCENE_ERROR_HOLD_S
-                st["due"] = time.monotonic() + hold
-                st["next_at"] = _in_s(hold)
+                # A step that could not be shown is not worth its dwell. A
+                # pause during the landing wait schedules nothing: resume
+                # gives the step a full dwell.
+                if st["playing"]:
+                    hold = dwell if not error else SCENE_ERROR_HOLD_S
+                    st["due"] = time.monotonic() + hold
+                    st["next_at"] = _in_s(hold)
                 self._persist()
 
 
@@ -3634,7 +3668,8 @@ def validate_show_spec(spec, fx_catalog: dict, catalog: Catalog,
 
 
 def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
-             scripts: "LiveLibrary", fx_catalog: dict) -> tuple[int, dict]:
+             scripts: "LiveLibrary", fx_catalog: dict,
+             stop=lambda: False) -> tuple[int, dict]:
     """Put one thing on the panel and wait up to wait_s for evidence that it
     landed. `spec` comes from validate_show_spec.
 
@@ -3650,7 +3685,12 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
       report says the board is on it. A board that has never reported since
       this process started (no control channel) lands on the fetch alone.
     200 when landed, 202 when queued/baked without evidence in time: the
-    caller then polls GET /p/<panel>/status (`current`, `fetched`)."""
+    caller then polls GET /p/<panel>/status (`current`, `fetched`).
+
+    `stop` is the scene runner's "this step is no longer current" (it notifies
+    store.change when that flips): the wait ends there, and a park seen after
+    it is not this show's to recover — a power-off cancels the scene before
+    it queues black, and reloading on that black would undo the off."""
     kind, name, knobs = spec["kind"], spec["name"], spec["knobs"]
     t0 = time.monotonic()
     result = {"panel": store.panel.id, "kind": kind, "name": name, "knobs": knobs}
@@ -3811,9 +3851,9 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
                 and cur["kind"] == kind and cur["name"] == name
 
     with store.change:
-        store.change.wait_for(lambda: landed() or parked(),
+        store.change.wait_for(lambda: landed() or parked() or stop(),
                               timeout=max(0.0, wait_s))
-        if not landed() and parked():
+        if not landed() and parked() and not stop():
             # Once per show: a board that parks again after a fresh boot has a
             # problem a reload loop would only hide.
             seq0 = store.slots_seq  # landed() now wants the report after the reload
@@ -3825,7 +3865,8 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
                                   f"reloading it into the slot it saved")
             log(f"[show:{store.panel.id}] parked on black after `{kind} {name}`; "
                 f"relaying reload")
-            store.change.wait_for(landed, timeout=max(0.0, wait_s - (time.monotonic() - t0)))
+            store.change.wait_for(lambda: landed() or stop(),
+                                  timeout=max(0.0, wait_s - (time.monotonic() - t0)))
         ok = landed()
         result["landed"] = ok
         result["evidence"] = {
@@ -5771,8 +5812,8 @@ def main():
         store = bakery.stores[panel.id]
         runner = SceneRunner(
             store, data_dir / panel.id / "scene.json",
-            lambda spec, wait, _s=store: run_show(_s, spec, wait, Handler.catalog,
-                                                  Handler.scripts, Handler.fx))
+            lambda spec, wait, stop, _s=store: run_show(_s, spec, wait, Handler.catalog,
+                                                        Handler.scripts, Handler.fx, stop))
         bakery.runners[panel.id] = runner
         store.scene_runner = runner
         runner.resume_saved()

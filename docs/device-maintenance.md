@@ -51,6 +51,11 @@
   response carries `recovery` and `queued: [..., "reload"]`. This is once per
   show: a board that parks again after a fresh boot is a firmware problem
   for TODO 17, not something to loop on. No firmware change.
+  It also fails without the long black: on 2026-11-03 a scene switching gifs
+  every 30 s parked the M4 after 5–8 switches (2–4 min), three times in one
+  evening. Scene steps reached `run_show` with no wait, so the reload never
+  ran until scenes started waiting for landing (`docs/shows.md`). In a scene,
+  "once per show" means once per step: at most one reload per dwell.
 - **Serve firmware for a self-update**: `GET /firmware/<panel>/code.py` returns
   the `boards/` copy baked into the image, stripped as above, with an `ETag`,
   `X-Firmware-Adler32` and `X-Firmware-Bytes` over **the bytes it sends** (the

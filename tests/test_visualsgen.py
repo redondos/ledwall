@@ -102,10 +102,10 @@ def server(tmp_path_factory):
         store = bakery.stores[panel.id]
         runner = srv.SceneRunner(
             store, data / panel.id / "scene.json",
-            lambda spec, wait, _s=store: srv.run_show(_s, spec, wait,
-                                                      srv.Handler.catalog,
-                                                      srv.Handler.scripts,
-                                                      srv.Handler.fx))
+            lambda spec, wait, stop, _s=store: srv.run_show(_s, spec, wait,
+                                                            srv.Handler.catalog,
+                                                            srv.Handler.scripts,
+                                                            srv.Handler.fx, stop))
         bakery.runners[panel.id] = runner
         store.scene_runner = runner
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
@@ -2088,8 +2088,8 @@ def test_pattern_scene_save_load_and_run_reuses_normalized_asset(
     shows, renders = [], []
     show, export = runner.show, mod.gen.export_gif
 
-    def observed_show(spec, wait):
-        result = show(spec, wait)
+    def observed_show(spec, wait, stop):
+        result = show(spec, wait, stop)
         shows.append((spec, result))
         return result
 
@@ -2099,6 +2099,8 @@ def test_pattern_scene_save_load_and_run_reuses_normalized_asset(
 
     monkeypatch.setattr(runner, "show", observed_show)
     monkeypatch.setattr(mod.gen, "export_gif", observed_export)
+    # No board reports here, so a step would sit out its whole landing wait.
+    monkeypatch.setattr(mod, "SCENE_LAND_WAIT_S", 0.0)
     try:
         status, _, body = jcall(server, "POST", "/p/s3/scene", {"scene": name})
         assert status == 200, body
@@ -2120,7 +2122,7 @@ def test_pattern_scene_save_load_and_run_reuses_normalized_asset(
         assert jcall(server, "DELETE", f"/scenes/{name}")[0] == 200
 
 
-def test_a_scene_runs_in_order_and_can_be_steered(server, frame_port):
+def test_a_scene_runs_in_order_and_can_be_steered(server, frame_port, monkeypatch):
     """The runner drives the same show path the API does, reports 1-based
     progress, and holds whatever is on the panel when it stops."""
     # fx/black reach the panel over the CTL relay, so a board has to be holding
@@ -2129,6 +2131,9 @@ def test_a_scene_runs_in_order_and_can_be_steered(server, frame_port):
     hdrs = call(server, "GET", "/p/s3/current.gif")[1]
     board = FakeBoard(server, etag=hdrs.get("ETag"))
     assert wait_for(lambda: jcall(server, "GET", "/p/s3/status")[2]["streams"] >= 1)
+    # This board never acts on a CTL line, so no step can land: without this
+    # each one would sit out its landing wait before its dwell is scheduled.
+    monkeypatch.setattr(server.mod, "SCENE_LAND_WAIT_S", 0.0)
     steps = [{"kind": "fx", "name": "aurora", "seconds": 600},
              {"kind": "live", "name": "ticker", "knobs": {"MESSAGE": "SCENE"}, "seconds": 600},
              {"kind": "black", "name": "black", "seconds": 600}]
@@ -2275,7 +2280,7 @@ def test_a_scene_outlives_the_process_that_started_it(server, frame_port):
     path = store.scene_runner.path
     assert json.loads(path.read_text())["at"] in (0, 1)
 
-    fresh = server.mod.SceneRunner(store, path, lambda spec, wait: (200, {}))
+    fresh = server.mod.SceneRunner(store, path, lambda spec, wait, stop: (200, {}))
     fresh.resume_saved()
     try:
         resumed = fresh.status()
@@ -2899,6 +2904,74 @@ def test_a_switch_that_lands_relays_nothing_else(server):
     finally:
         out["back"].close()
     assert wait_for(lambda: jcall(server, "GET", "/p/m4/status")[2]["streams"] == 0)
+
+
+def test_a_scene_step_the_m4_answers_with_black_is_reloaded(server):
+    """A scene changes gifs every dwell, which is how the M4 runs out of heap
+    fastest. The runner used to put each step up with no wait, so it never
+    saw the board report black and the wall stayed dark while the scene
+    stepped on (2026-11-03, three times in one evening)."""
+    m4 = server.bakery.stores["m4"]
+    assert jcall(server, "PUT", "/scenes/m4-park",
+                 {"steps": [{"kind": "gif", "name": "rain", "seconds": 600}]})[0] == 200
+    first = _m4_reports(server, m4_slots("rain"))
+    assert wait_for(lambda: m4.streams >= 1)
+    out = {}
+
+    def board_acts():
+        out["asked"] = first.line()
+        first.close()
+        parked = _m4_reports(server, m4_slots("rain"))  # back, still on black
+        try:
+            out["then"] = parked.line(timeout=12)
+        except OSError:
+            out["then"] = None
+        finally:
+            parked.close()
+        if out["then"] == "CTL reload":
+            out["back"] = _m4_reports(server, "black:0:black server:1:server *gif:2:rain")
+
+    t = threading.Thread(target=board_acts)
+    t.start()
+    try:
+        assert jcall(server, "POST", "/p/m4/scene", {"scene": "m4-park"})[0] == 200
+        t.join()
+        assert (out["asked"], out["then"]) == ("CTL gif rain", "CTL reload")
+        assert wait_for(lambda: (m4.current() or {}).get("name") == "rain")
+        assert jcall(server, "GET", "/p/m4/status")[2]["scene"]["last_error"] is None
+    finally:
+        jcall(server, "POST", "/p/m4/scene", {"stop": True})
+        if "back" in out:
+            out["back"].close()
+        assert jcall(server, "DELETE", "/scenes/m4-park")[0] == 200
+    assert wait_for(lambda: m4.streams == 0)
+
+
+def test_an_off_during_a_scene_step_is_not_reloaded_away(server):
+    """A scene step now waits for its gif to land, so a power-off can arrive
+    inside that wait. The black the board then reports is the off landing,
+    not the gif failing: a reload would boot it straight back into the gif."""
+    m4 = server.bakery.stores["m4"]
+    assert jcall(server, "PUT", "/scenes/m4-off",
+                 {"steps": [{"kind": "gif", "name": "rain", "seconds": 600}]})[0] == 200
+    first = _m4_reports(server, "black:0:black server:1:server *gif:2:rain")
+    assert wait_for(lambda: m4.streams >= 1)
+    try:
+        assert jcall(server, "POST", "/p/m4/scene", {"scene": "m4-off"})[0] == 200
+        assert first.line() == "CTL gif rain"   # taken; the board has not moved yet
+        assert power(server, "m4", False)[0] == 202
+        assert first.line() == "CTL black"
+    finally:
+        first.close()
+    off = _m4_reports(server, m4_slots("rain"))  # the off, landed
+    try:
+        with pytest.raises(OSError):
+            off.line(timeout=3)                  # nothing follows it, least of all a reload
+        assert "reload" not in m4.ctl_queue
+    finally:
+        off.close()
+        assert jcall(server, "DELETE", "/scenes/m4-off")[0] == 200
+    assert wait_for(lambda: m4.streams == 0)
 
 
 def test_a_reboot_needs_a_board_holding_the_stream(server):
