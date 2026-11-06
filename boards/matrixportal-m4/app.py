@@ -43,6 +43,7 @@ import storage
 import supervisor
 import time
 
+import bitmaptools
 import board
 import digitalio
 import displayio
@@ -157,6 +158,22 @@ header = bytearray(8)
 hmv = memoryview(header)
 chunk = bytearray(1024)
 chunk_mv = memoryview(chunk)
+
+# Brightness, 0.05..1 (`dim LEVEL`; 0.27.0). Same scheme as the S3 (see its
+# code.py, "Brightness"): RGBMatrix.brightness is only on/off, so each gif
+# frame is blended into a second bitmap scaled by the level, in C, and the
+# panel shows that one. This board has no effects, so gifs are all of it.
+# The two bitmaps (4 KB each at 64x32) are made here, before the first gif
+# decoder exists, so they sit at the bottom of the heap for the whole run:
+# made later they would land between decoder allocations and cut the one
+# 24 KB hole every gif open needs (see open_gif). Kept in RAM; the server
+# sends the chosen level again on every connect that reports 1.00.
+DIM_MIN = 0.05
+dim_level = 1.0
+dim_dst = displayio.Bitmap(WIDTH, HEIGHT, 65536)
+dim_black = displayio.Bitmap(WIDTH, HEIGHT, 65536)
+gif_live = None  # (gif, group) while a gif is on the panel, for `dim` mid-play
+
 
 def splash():
     """Dim blue->red diagonal gradient = "alive, no gif, no data"."""
@@ -661,9 +678,59 @@ def ctl_apply(cmd):
         # image has not changed, which is the normal answer.
         fw_next = time.monotonic()
         return "ok firmware check queued"
+    if verb == "dim":
+        # Applied here and now: no slot moves, so no reconnect follows.
+        if len(parts) > 2:
+            return "err dim wants LEVEL (0.05..1)"
+        if len(parts) == 2:
+            try:
+                dim_set(parts[1])
+            except ValueError:
+                return "err dim wants LEVEL (0.05..1)"
+        return "ok dim %.2f" % dim_level
     # `fx`, `set`, `unset` and the rest of the S3's grammar reach here. Saying
     # so is better than a silent drop: the server turns a refusal into a 400.
     return "err %s is not supported on this board" % verb
+
+
+def dim_fits(gif):
+    """A gif the panel's own size: the only kind the dim bitmaps fit. The
+    server bakes and stores every gif at 64x32, so anything else came by USB
+    and plays at full brightness."""
+    return gif.width == WIDTH and gif.height == HEIGHT
+
+
+def dim_blend(gif):
+    """The gif's current frame, scaled, into the bitmap the panel shows."""
+    bitmaptools.alphablend(dim_dst, gif.bitmap, dim_black,
+                           displayio.Colorspace.RGB565_SWAPPED, 1.0, 1.0 - dim_level)
+
+
+def gif_tile(gif):
+    """What the panel shows for a gif: its own bitmap at full brightness,
+    otherwise the scaled copy run_gif blends every frame into."""
+    bmp = gif.bitmap
+    if dim_level < 1.0 and dim_fits(gif):
+        dim_blend(gif)
+        bmp = dim_dst
+    return displayio.TileGrid(
+        bmp,
+        pixel_shader=displayio.ColorConverter(
+            input_colorspace=displayio.Colorspace.RGB565_SWAPPED
+        ),
+    )
+
+
+def dim_set(raw):
+    """`dim LEVEL`: clamp, keep, and swap what the panel shows if a gif is
+    playing. ValueError = not a number."""
+    global dim_level
+    level = round(min(1.0, max(DIM_MIN, float(raw))) * 100) / 100
+    if level == dim_level:
+        return
+    dim_level = level
+    if gif_live is not None:
+        gif_live[1][0] = gif_tile(gif_live[0])
 
 
 def slot_name_ok(name):
@@ -1087,6 +1154,9 @@ def stream_connect():
         # the server has no evidence a command landed and refuses to relay
         # one at all (it answers 400, "no control channel").
         req += "X-Slots: %s\r\n" % slots_report()
+        # The level it runs at: 1.00 after every reboot, which is the
+        # server's cue to send the chosen one again.
+        req += "X-Dim: %.2f\r\n" % dim_level
         # Which code.py is actually running, so the server can say whether a
         # self-update has been taken instead of inferring it from a log line.
         # Absent on a board that has never updated itself.
@@ -1440,7 +1510,7 @@ def open_gif(path):
     position, so resuming is free and the animation never jumps back to
     frame 0.
     """
-    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, gif_oom
+    global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, gif_oom, gif_live
     fps_t = time.monotonic()
     fps_shown = 0
     fps_worst = fps_late = 0.0
@@ -1467,20 +1537,16 @@ def open_gif(path):
     print("gif: playing %s (%dx%d, %d frames)"
           % (path, gif.width, gif.height, gif.frame_count))
     group = displayio.Group()
-    group.append(
-        displayio.TileGrid(
-            gif.bitmap,
-            pixel_shader=displayio.ColorConverter(
-                input_colorspace=displayio.Colorspace.RGB565_SWAPPED
-            ),
-        )
-    )
+    group.append(gif_tile(gif))
     display.root_group = group
+    gif_live = (gif, group)
     return gif
 
 
 def close_gif(gif):
     """Detach the bitmap and hand the file back to the filesystem."""
+    global gif_live
+    gif_live = None
     display.root_group = displayio.Group()
     gif.deinit()
 
@@ -1506,6 +1572,8 @@ def run_gif(gif):
             return 2
         work_t = time.monotonic()
         delay = gif.next_frame()
+        if dim_level < 1.0 and dim_fits(gif):
+            dim_blend(gif)
         display.refresh(minimum_frames_per_second=0)
         now = time.monotonic()
         work = now - work_t  # decode+blit: a slow frame (flash read, gc)

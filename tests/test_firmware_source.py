@@ -24,7 +24,10 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
+# app.py is the M4's real firmware since its code.py became a loader (see
+# boards/matrixportal-m4/code.py); the loader alone is not the program.
 FIRMWARES = sorted((ROOT / "boards").glob("*/code.py")) + \
+    sorted((ROOT / "boards").glob("*/app.py")) + \
     sorted((ROOT / "boards").glob("*/boot.py"))
 
 

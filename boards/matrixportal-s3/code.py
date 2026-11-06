@@ -1259,6 +1259,9 @@ def stream_connect():
         # Sticky knob overrides (fx/README.md), empty after a reboot: the
         # server's mirror follows this header, not its last relayed click.
         req += "X-Knobs: %s\r\n" % knobs_report()
+        # The level it runs at, so the server can send the chosen one back
+        # after a reboot reset it to 1.00 (dim_level lives in RAM).
+        req += "X-Dim: %.2f\r\n" % dim_level
         # Which code.py is running (absent until the first self-update) and
         # why the last update did not take, if one did not.
         if fw_etag:
@@ -1695,6 +1698,7 @@ def knob_apply(fx, key, value):
     scope = row[3] if len(row) == 5 else "frame"
     if scope == "palette":
         mod.palette(fx[5])  # the live Palette: next refresh shows it
+        dim_palette(fx[5])
     elif scope == "start":
         fx[2] = None
         gc.collect()
@@ -1818,6 +1822,89 @@ def slots_report():
                     for i, p in enumerate(build_slots()))
 
 
+# Brightness, 0.05..1 (`dim LEVEL`; 0.27.0). The panel has no dimmer of its
+# own: RGBMatrix.brightness is on/off, 0 or anything else. So the scaling is
+# done to what the board draws, once per source of colour:
+#   - gifs: gifio decodes each frame into its own RGB565 bitmap, and patches
+#     only what changed since the last frame, so that bitmap cannot be scaled
+#     in place (the scale would compound). The panel shows a second bitmap
+#     instead, and every frame is blended into it in C:
+#     alphablend(dest, frame, black, RGB565_SWAPPED, 1.0, 1 - level). With
+#     factor1 = 1 CircuitPython's src-over arithmetic reduces to
+#     frame * level, exactly; measured on this board 2026-11-06: ~6.5 ms per
+#     64x64 frame, linear (white at 0.5 = 0x7BEF). The shortcut of skipping
+#     source2 is wrong for the swapped colorspace (10.x does not swap back),
+#     hence the black bitmap. ulab did the same scale in 40-130 ms.
+#   - effects: colour comes from a 256-entry Palette filled by the module's
+#     palette(); scaling those entries costs nothing per frame. Every
+#     effect writes its palette only there, so a refill + rescale on open,
+#     on a palette-scope knob and on `dim` covers it.
+#   - frames the server streams are scaled by the server; black is black.
+# Kept in RAM: after a reboot the board runs at 1.0 and says so (X-Dim) on
+# its next connect, and the server sends the chosen level straight back.
+DIM_MIN = 0.05
+dim_level = 1.0
+dim_bufs = None  # (dest, black) at the open gif's size, made on first need
+gif_live = None  # (gif, group) while a gif is on the panel, for `dim` mid-play
+
+
+def dim_palette(pal):
+    """Scale a freshly filled effect palette by dim_level (RGB888 entries)."""
+    if dim_level >= 1.0:
+        return
+    k = int(dim_level * 256)
+    for i in range(len(pal)):
+        c = pal[i]
+        pal[i] = ((((c >> 16) & 255) * k >> 8) << 16) \
+            | ((((c >> 8) & 255) * k >> 8) << 8) | ((c & 255) * k >> 8)
+
+
+def dim_blend(gif):
+    """The gif's current frame, scaled, into the bitmap the panel shows."""
+    bitmaptools.alphablend(dim_bufs[0], gif.bitmap, dim_bufs[1],
+                           displayio.Colorspace.RGB565_SWAPPED, 1.0, 1.0 - dim_level)
+
+
+def gif_tile(gif):
+    """What the panel shows for a gif: its own bitmap at full brightness,
+    otherwise the scaled copy run_gif blends every frame into."""
+    global dim_bufs
+    bmp = gif.bitmap
+    if dim_level < 1.0:
+        w, h = gif.width, gif.height
+        if dim_bufs is None or dim_bufs[0].width != w or dim_bufs[0].height != h:
+            dim_bufs = None
+            gc.collect()
+            try:
+                dim_bufs = (displayio.Bitmap(w, h, 65536), displayio.Bitmap(w, h, 65536))
+            except MemoryError:
+                # A bright gif beats no gif: say so and play it undimmed.
+                print("dim: no room for %dx%d buffers; this gif plays at full" % (w, h))
+        if dim_bufs is not None:
+            dim_blend(gif)
+            bmp = dim_bufs[0]
+    return displayio.TileGrid(
+        bmp,
+        pixel_shader=displayio.ColorConverter(
+            input_colorspace=displayio.Colorspace.RGB565_SWAPPED
+        ),
+    )
+
+
+def dim_set(raw):
+    """`dim LEVEL`: clamp, keep, and apply to whatever is on the panel now.
+    ValueError = not a number."""
+    global dim_level
+    level = round(min(1.0, max(DIM_MIN, float(raw))) * 100) / 100
+    if level == dim_level:
+        return
+    dim_level = level
+    if gif_live is not None:
+        gif_live[1][0] = gif_tile(gif_live[0])
+    if fx_live is not None:
+        fx_live[4].palette(fx_live[5])
+        dim_palette(fx_live[5])
+
 
 def ctl_apply(line):
     """Resolve one command against the current slots. Returns the reply
@@ -1848,6 +1935,17 @@ def ctl_apply(line):
         return knob_unset(words[1], words[2] if len(words) == 3 else None)
     if cmd == "knobs":
         return "ok " + knobs_line()
+    if cmd == "dim":
+        # Applied here and now: no slot moves, so no reconnect follows, and
+        # the server mirrors the level on the strength of having sent it.
+        if len(words) > 2:
+            return "err dim wants LEVEL (0.05..1)"
+        if len(words) == 2:
+            try:
+                dim_set(words[1])
+            except ValueError:
+                return "err dim wants LEVEL (0.05..1)"
+        return "ok dim %.2f" % dim_level
     if cmd in ("reload", "reboot"):
         # Queued, as pull is: this runs inside the stream read loop, and
         # resetting here would drop the socket mid-line. stream_service closes
@@ -1898,7 +1996,7 @@ def ctl_apply(line):
     else:
         return ("err unknown; try list|status|next|prev|slot N|fx NAME|gif NAME|"
                 "black|server|set FX KEY VALUE|fire FX KEY VALUE|unset FX [KEY]|"
-                "knobs|pull NAME|drop NAME|reload|reboot|update")
+                "knobs|dim [LEVEL]|pull NAME|drop NAME|reload|reboot|update")
     return "ok %d %s" % (ctl_target, slot_name(slots[ctl_target]))
 
 
@@ -2141,6 +2239,7 @@ def open_gif(path):
     position, so resuming is free and the animation never jumps back to
     frame 0.
     """
+    global gif_live
     fps_reset()
     try:
         gif = gifio.OnDiskGif(path)
@@ -2150,20 +2249,16 @@ def open_gif(path):
     print("gif: playing %s (%dx%d, %d frames)"
           % (path, gif.width, gif.height, gif.frame_count))
     group = displayio.Group()
-    group.append(
-        displayio.TileGrid(
-            gif.bitmap,
-            pixel_shader=displayio.ColorConverter(
-                input_colorspace=displayio.Colorspace.RGB565_SWAPPED
-            ),
-        )
-    )
+    group.append(gif_tile(gif))
     display.root_group = group
+    gif_live = (gif, group)
     return gif
 
 
 def close_gif(gif):
     """Detach the bitmap and hand the file back to the filesystem."""
+    global gif_live
+    gif_live = None
     display.root_group = displayio.Group()
     gif.deinit()
 
@@ -2193,6 +2288,8 @@ def run_gif(gif):
             return 2
         work_t = time.monotonic()
         delay = gif.next_frame()
+        if dim_level < 1.0 and dim_bufs is not None:
+            dim_blend(gif)
         display.refresh(minimum_frames_per_second=0)
         now = time.monotonic()
         frame_account("gif", work_t, now, delay)
@@ -2285,6 +2382,7 @@ def open_fx(path):
             print("fx: %s knobs %s" % (name, " ".join("%s=%s" % kv for kv in ov.items())))
         pal = displayio.Palette(256)
         mod.palette(pal)
+        dim_palette(pal)
         bmp = displayio.Bitmap(size, size, 256)
         state = mod.start(size)
     except Exception as err:

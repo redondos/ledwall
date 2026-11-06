@@ -73,6 +73,11 @@ a 64×64 effect at 10 fps gets ~85 ms of ulab per frame. An effect that
 fails to import, or raises in `frame()`, is dropped from the carousel like
 an undecodable gif and its module is unloaded — nothing else breaks.
 
+**Write colours only in `palette()`.** The board's brightness (0.27.0,
+`dim LEVEL`) scales the Palette right after each `palette()` call — on open,
+on a `palette`-scope knob, on `dim` — so a colour written to the Palette
+anywhere else would escape it and play at full brightness.
+
 `WARMUP_S` is read only off the board: when the server bakes the effect
 into a loop for a flash slot (`POST /p/m4/gifs {"fx": NAME}`, the M4's only
 way to play an effect), it runs the effect that many seconds at its own

@@ -179,9 +179,10 @@ through a black step is worse than a clean cut.
 ## Schedules: when, on top of what (0.26.0)
 
 A scene is what plays; a schedule is when. Rules act on one board at a time
-of day — **start a scene**, **turn the board off**, **turn it on** — every day
-or on chosen days, at a wall-clock time (`{"time": "21:30"}`) or relative to
-the sun (`{"sun": "sunset", "offset_minutes": -15}`, ±180).
+of day — **start a scene**, **turn the board off**, **turn it on**, **set its
+brightness** (0.27.0) — every day or on chosen days, at a wall-clock time
+(`{"time": "21:30"}`) or relative to the sun (`{"sun": "sunset",
+"offset_minutes": -15}`, ±180).
 
 ```sh
 curl -X PUT $S/site -d '{"lat":41.9,"lon":-87.6,"tz":"America/Chicago"}'
@@ -208,12 +209,13 @@ curl -X POST $S/schedules/<id>/run       # do it now, as the clock would
   comes back within 10 minutes (a rollout); later than that it is recorded
   as missed rather than firing "evening" at 2 am. Editing a rule (or moving
   the site) never fires a moment that passed before the edit.
-- **The actions are the page's own Play, Off and On** (`Handler.named_scene`,
-  `power_off`, `power_on`), so the clock has no second meaning for any of
-  them: Off remembers what it replaced, On puts it back. A scene starts even
-  when the board is not connected — the runner keeps it and it plays when the
-  board is back; Off and On need the board and record an error when it is
-  not there.
+- **The actions are the page's own Play, Off, On and brightness slider**
+  (`Handler.named_scene`, `power_off`, `power_on`, `Store.set_brightness`),
+  so the clock has no second meaning for any of them: Off remembers what it
+  replaced, On puts it back. A scene or a brightness takes even when the
+  board is not connected — the runner keeps the scene and the store keeps
+  the level, and both apply when the board is back; Off and On need the
+  board and record an error when it is not there.
 - **A manual choice still wins until the next moment.** Choosing something by
   hand cancels a scheduled scene as it cancels any scene; the schedule acts
   again at its next time, not sooner.
@@ -222,9 +224,41 @@ curl -X POST $S/schedules/<id>/run       # do it now, as the clock would
   deleted from under it. `GET /p/<panel>/status` carries
   `schedule.next` — the next thing the clock will do to that board.
 
-This also covers most of "auto-dark on a schedule" (`TODO.md` §0d.2): off in
-the small hours and a dim scene in the evening are two rules. A brightness cap
-per hour is not here: there is no board-level brightness to schedule.
+This covers "auto-dark on a schedule" (`TODO.md` §0d.2): off in the small
+hours, a dim scene in the evening, and dimming by hour are all rules.
+
+### Brightness: a board-wide dimmer, only when asked (0.27.0)
+
+Every board runs at **1.0 — as rendered** until someone lowers it: the
+slider under power on the board's Now page, `PUT /p/<panel>/brightness
+{"level": 0.3}`, or a rule. Nothing dims on its own. Dimming at night is
+two rules:
+
+```sh
+curl -X POST $S/schedules -d '{"label":"dim","panel":"s3",
+  "when":{"sun":"sunset","offset_minutes":30},"action":{"brightness":0.3}}'
+curl -X POST $S/schedules -d '{"label":"bright","panel":"s3",
+  "when":{"sun":"sunrise"},"action":{"brightness":1}}'
+```
+
+- **A straight scale of every pixel, 0.05–1.** The panel has no dimmer
+  (`RGBMatrix.brightness` is on/off), so the scaling happens where each
+  colour is made: the board scales what it draws itself — each gif frame
+  blended into a second bitmap in C (~6.5 ms per 64×64 frame on the S3), an
+  effect's 256-entry palette once — and the server scales the frames it
+  streams, after the stream's own `cap` (which limits mean duty and leaves
+  dark frames alone, so it is not a dimmer for the hour). Not dimmed: frames
+  a computer pushes over USB, the boot splash.
+- **Low levels cost colour.** The panel drives 4 bits per channel, so below
+  about 0.2 the dark half of most palettes rounds to black.
+- **The board keeps it in RAM.** After a reboot it runs at 1.0 and says so on
+  its next connect (`X-Dim: 1.00`); the server sends the chosen level straight
+  back down that stream (`CTL dim 0.30`). The chosen level lives in
+  `$DATA_DIR/<panel>/brightness.json`, so a pod restart keeps a dimmed wall
+  dim. A board whose firmware predates `dim` sends no `X-Dim`; it is never
+  sent the line, and `status.brightness.board` is `null`.
+- On the board's control port the same line works by hand: `dim 0.3`, `dim`
+  alone reports the level.
 
 ## Live content: streams, effects on the server, live scripts
 

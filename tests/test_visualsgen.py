@@ -166,7 +166,8 @@ class FakeBoard:
     """Holds /p/<panel>/stream like the S3 firmware and reads line events."""
 
     def __init__(self, server, panel="s3", etag=None, slots=SLOTS, knobs=None,
-                 firmware=None, fw_error=None, slot_error=None, gif_error=None):
+                 firmware=None, fw_error=None, slot_error=None, gif_error=None,
+                 dim=None):
         self.sock = socket.create_connection(("127.0.0.1", server.port), timeout=10)
         req = (f"GET /p/{panel}/stream HTTP/1.1\r\nHost: x\r\n"
                f"X-Flash-Free: 2000000\r\n")
@@ -176,6 +177,8 @@ class FakeBoard:
             req += f"X-Slots: {slots}\r\n"
         if knobs is not None:  # the S3 sends it always, empty after a reboot
             req += f"X-Knobs: {knobs}\r\n"
+        if dim is not None:  # the level it runs at; 1.00 after every reboot
+            req += f"X-Dim: {dim}\r\n"
         if fw_error is not None:  # why its last self-update did not install
             req += f"X-Firmware-Error: {fw_error}\r\n"
         if slot_error is not None:  # why its last pull or drop did not take
@@ -744,6 +747,102 @@ def test_board_without_x_knobs_leaves_the_mirror_alone(server):
         assert st()["knobs"] == {"ripples": {"RAIN": 2}}
     finally:
         board.close()
+
+
+def test_brightness_is_kept_sent_and_put_back_after_a_reboot(server):
+    """A board's brightness is the user's choice and only theirs: stored even
+    while the board is away, sent the moment it holds its stream, sent again
+    when it comes back from a reboot at 1.00, never sent to firmware that
+    cannot take it; a schedule rule sets it like the control does; and the
+    frames the server streams are scaled by it, dark ones included."""
+    from ledwall.sink.frame import rgb888_to_frame
+    st = lambda: jcall(server, "GET", "/p/s3/status")[2]  # noqa: E731
+    put = lambda level: jcall(server, "PUT", "/p/s3/brightness", {"level": level})  # noqa: E731
+    etag = current_etag(server)
+    store = server.bakery.stores["s3"]
+    try:
+        status, _, body = jcall(server, "GET", "/p/s3/brightness")
+        assert status == 200 and body["level"] == 1.0 and body["board"] is None
+        for bad in (0, 0.01, 1.5, "0.3", True, None):
+            assert put(bad)[0] == 400, bad
+        assert jcall(server, "PUT", "/p/s3/brightness", {})[0] == 400
+
+        # away: kept, nothing to send, and the answer says when it will go
+        status, _, body = put(0.3)
+        assert status == 200 and body["level"] == 0.3 and body["queued"] is False
+        assert "when it connects" in body["note"]
+        assert st()["brightness"] == {"level": 0.3, "board": None}
+
+        # back from a reboot at 1.00: the chosen level goes straight down
+        board = FakeBoard(server, etag=etag, knobs="", dim="1.00")
+        try:
+            assert board.line() == "CTL dim 0.30"
+            assert st()["brightness"] == {"level": 0.3, "board": 0.3}
+            status, _, body = put(0.556)
+            assert body["level"] == 0.56 and body["queued"] is True
+            assert board.line() == "CTL dim 0.56"
+            assert put(0.56)[2]["queued"] is False  # same level: no line
+            assert put(0.8)[2]["queued"] is True
+            assert board.line() == "CTL dim 0.80"  # nothing came between
+        finally:
+            board.close()
+        assert wait_for(lambda: st()["streams"] == 0)
+
+        # a board already at the level is left alone
+        board = FakeBoard(server, etag=etag, knobs="", dim="0.80")
+        try:
+            assert wait_for(lambda: st()["streams"] == 1)
+            assert board.raw_line(timeout=1.5) == "PING"
+        finally:
+            board.close()
+        assert wait_for(lambda: st()["streams"] == 0)
+
+        # firmware without X-Dim (older, or rolled back) cannot dim what it
+        # draws: the server forgets the board's level and never sends `dim`
+        board = FakeBoard(server, etag=etag, knobs="")
+        try:
+            assert wait_for(lambda: st()["streams"] == 1)
+            status, _, body = put(0.4)
+            assert body["queued"] is False and body["board"] is None
+            assert "firmware" in body["note"]
+            assert board.raw_line(timeout=1.5) == "PING"
+        finally:
+            board.close()
+        assert wait_for(lambda: st()["streams"] == 0)
+
+        # a restart keeps a dimmed wall dim
+        again = server.mod.Store(store.panel, store.dir, threading.Lock())
+        again.load()
+        assert again.brightness == 0.4 and again.streamer.brightness == 0.4
+
+        # a rule is the same control on a clock
+        rule = {"label": "night", "panel": "s3", "when": {"time": "21:00"},
+                "action": {"brightness": 0.3}}
+        assert jcall(server, "POST", "/schedules",
+                     {**rule, "action": {"brightness": 0}})[0] == 400
+        status, _, body = jcall(server, "POST", "/schedules", rule)
+        assert status == 201, body
+        rid = body["rule"]["id"]
+        try:
+            assert st()["schedule"]["next"]["action"] == {"brightness": 0.3}
+            status, _, body = jcall(server, "POST", f"/schedules/{rid}/run")
+            assert status == 200 and body["rule"]["last"]["result"] == "ok"
+            assert "brightness 30%" in body["rule"]["last"]["detail"]
+            assert st()["brightness"]["level"] == 0.3
+        finally:
+            assert jcall(server, "DELETE", f"/schedules/{rid}")[0] == 200
+
+        # streamed frames: a straight scale, unlike `cap`, which leaves a
+        # dark frame alone; a white pixel at 0.3 is 76 of 255 before RGB565
+        geo = server.mod.PANEL_INDEX["s3"].geo
+        dark = np.full((geo.height, geo.width, 3), 40, np.uint8).tobytes()
+        white = np.full((geo.height, geo.width, 3), 255, np.uint8).tobytes()
+        assert rgb888_to_frame(dark, geo, 0.5)[0] == rgb888_to_frame(dark, geo)[0]
+        assert rgb888_to_frame(dark, geo, 1.0, 0.3)[0] != rgb888_to_frame(dark, geo)[0]
+        px = np.frombuffer(rgb888_to_frame(white, geo, 1.0, 0.3)[0], "<u2")
+        assert set(px.tolist()) == {((76 >> 3) << 11) | ((76 >> 2) << 5) | (76 >> 3)}
+    finally:
+        put(1.0)
 
 
 # GOOD_FX with a text knob, a choice and an event: what lips needs to be

@@ -997,6 +997,30 @@ STREAM_BASE_KNOBS = {
 }
 
 
+# A board's brightness (0.27.0): one number per board, the fraction of full
+# drive everything it shows is scaled by. Opt-in by construction — every board
+# starts at 1.0, which is "as rendered", and nothing on the server lowers it
+# except the user: the board's own control, or a schedule rule they wrote
+# ("30 % at sunset, 100 % at sunrise" is dimming by hour). The floor is not 0:
+# off already exists (power), and below ~5 % the panel's 4-bit channels round
+# almost every colour to black, which reads as a broken board, not a dim one.
+# Where it is applied, and why there: on the board for what the board draws
+# itself (gifs, effects — `dim LEVEL` down the held stream, reported back as
+# X-Dim), here for frames we send it (multiplied into the stream's own cap).
+BRIGHTNESS_MIN = 0.05
+BRIGHTNESS_FILE = "brightness.json"
+
+
+def brightness_level(value) -> float:
+    """A requested level as stored: a number in BRIGHTNESS_MIN..1, to two
+    decimals (what the board's `dim` line carries). 400 otherwise."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not BRIGHTNESS_MIN <= value <= 1.0:
+        raise ApiError(400, f"brightness level is a number from {BRIGHTNESS_MIN:g} "
+                            f"to 1 (1 = full, as rendered)")
+    return round(float(value), 2)
+
+
 def stream_knob_schema() -> dict:
     """A `stream` (pattern) entry's knobs: the base pair plus text/bg."""
     return {
@@ -1319,6 +1343,14 @@ class Streamer:
         self._source = None
         self._pace = {"fps": STREAM_FPS_DEFAULT, "cap": 1.0}
         self.state: dict | None = None  # kind, name, knobs, started_at, sent, dropped, fps, …
+        # The board's brightness (Store.set_brightness), read every frame so a
+        # change lands on a running stream without restarting it. Not folded
+        # into the stream's `cap` knob: cap is a mean-duty limit that leaves
+        # dark frames alone and belongs to the show (a script that runs too
+        # hot); this is a straight scale of every pixel that belongs to the
+        # board and the hour, the same arithmetic the board's `dim` does to
+        # what it draws itself.
+        self.brightness = 1.0
 
     def status(self) -> dict | None:
         with self._lock:
@@ -1401,7 +1433,8 @@ class Streamer:
                 with self._lock:
                     pace = dict(self._pace)
                 px = source.frame(now - t0)
-                frame, _duty = rgb888_to_frame(np.ascontiguousarray(px).tobytes(), geo, pace["cap"])
+                frame, _duty = rgb888_to_frame(np.ascontiguousarray(px).tobytes(), geo,
+                                               pace["cap"], self.brightness)
                 ok = sink.write(header + frame)
                 with self._lock:
                     if self.state is None:
@@ -1826,6 +1859,14 @@ class Store:
         # only, so a write button can name its target once a model has two.
         self.name_file = data_dir / "name.json"
         self.name: str | None = None
+        # Brightness, BRIGHTNESS_MIN..1. `brightness` is what the user chose
+        # (brightness.json, so a restart keeps a dimmed wall dim); `board_dim`
+        # is what the board last said it runs at (X-Dim on connect) or was
+        # last sent, None until a board that can dim has reported since this
+        # server started — firmware without `dim` never sends the header.
+        self.brightness_file = data_dir / BRIGHTNESS_FILE
+        self.brightness = 1.0
+        self.board_dim: float | None = None
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -1857,6 +1898,14 @@ class Store:
                         f"{self.power_resume}")
             except (ValueError, AttributeError):
                 pass
+        if self.brightness_file.exists():
+            try:
+                level = brightness_level(json.loads(self.brightness_file.read_text())["level"])
+                self.brightness = self.streamer.brightness = level
+                log(f"[store:{self.panel.id}] adopted brightness {level:g}")
+            except (ValueError, KeyError, TypeError, ApiError):
+                log(f"[store:{self.panel.id}] {self.brightness_file} is unreadable; "
+                    f"brightness stays 1")
         if not self.gif.exists():
             log(f"[store:{self.panel.id}] {self.gif} absent; 404 until first bake")
             return
@@ -1923,6 +1972,7 @@ class Store:
         out["now"] = self.now()
         out["stream"] = self.streamer.status()
         out["power"] = self.power_status()
+        out["brightness"] = {"level": self.brightness, "board": self.board_dim}
         # The slideshow, when one is running on this panel. Set by main() once
         # the runner exists, because the runner needs a way to show things and
         # that is assembled after the libraries are loaded.
@@ -1950,6 +2000,67 @@ class Store:
                 {"resume": resume, "at": _now_iso()}, indent=2).encode() + b"\n")
         except OSError as exc:   # the panel is off either way; say so and go on
             log(f"[power:{self.panel.id}] cannot persist {self.power_file}: {exc}")
+
+    def brightness_status(self) -> dict:
+        """The chosen level, the board's, and in words why they differ."""
+        with self.change:
+            level, board, online = self.brightness, self.board_dim, self.streams > 0
+        out = {"panel": self.panel.id, "level": level, "board": board}
+        if not online and board != level:
+            out["note"] = (f"{self.panel.id} is not connected; it gets {level:g} "
+                           f"when it connects")
+        elif online and board is None:
+            out["note"] = (f"{self.panel.id}'s firmware does not report X-Dim, so "
+                           f"it cannot dim what it draws itself (gifs, effects); "
+                           f"streams from the server are dimmed here")
+        return out
+
+    def set_brightness(self, level: float) -> dict:
+        """Choose a level (already checked by brightness_level) and send it.
+
+        Stored first and always: a board that is off or reconnecting gets it
+        from note_dim the moment it is back, so this never refuses the way a
+        slot command does. Sent now only to a board that holds its stream and
+        has said it can dim; the mirror moves on the strength of the line,
+        as set_knob's does, because `dim` does not make the board reconnect —
+        its next X-Dim corrects the mirror if the line was lost."""
+        with self.change:
+            self.brightness = self.streamer.brightness = level
+            queued = (self.board_dim is not None and self.streams > 0
+                      and self.board_dim != level)
+            if queued:
+                self.ctl_queue.append(f"dim {level:.2f}")
+                self.board_dim = level
+                self.change.notify_all()
+        try:
+            _write_atomic(self.brightness_file, json.dumps(
+                {"level": level, "at": _now_iso()}, indent=2).encode() + b"\n")
+        except OSError as exc:   # applied either way; it just will not survive a restart
+            log(f"[brightness:{self.panel.id}] cannot persist {self.brightness_file}: {exc}")
+        log(f"[brightness:{self.panel.id}] {level:g}" + (" (sent)" if queued else ""))
+        return {**self.brightness_status(), "queued": queued}
+
+    def note_dim(self, header: str | None):
+        """The board's X-Dim on connect: the level it runs at. A board fresh
+        from a reboot says 1.00 whatever was chosen (it keeps the level in
+        RAM), so a mismatch is the normal case after one, and the chosen
+        level goes straight back down the stream it just opened. No header
+        is firmware without `dim` — older, or what boot.py rolled back to —
+        and it is told nothing it would only answer `err unknown` to."""
+        if header is None:
+            with self.change:
+                self.board_dim = None
+            return
+        try:
+            board = round(float(header), 2)
+        except ValueError:
+            return  # junk header: ignore, never fail the connect
+        with self.change:
+            self.board_dim = board
+            if board != self.brightness:
+                self.ctl_queue.append(f"dim {self.brightness:.2f}")
+                self.board_dim = self.brightness
+                self.change.notify_all()
 
     def firmware_status(self) -> dict:
         """What code.py the panel is running against what this image carries.
@@ -4040,9 +4151,10 @@ class Schedules:
         if not isinstance(days, list) or not days or not all(d in SCHEDULE_DAYS for d in days):
             raise ApiError(400, f"days is a non-empty list of {', '.join(SCHEDULE_DAYS)}")
         action = body.get("action")
+        shapes = ('action is {"scene": NAME}, {"power": "off"|"on"} or '
+                  '{"brightness": 0.3}')
         if not isinstance(action, dict) or len(action) != 1:
-            raise ApiError(400, 'action is {"scene": NAME}, {"power": "off"} or '
-                                '{"power": "on"}')
+            raise ApiError(400, shapes)
         if "scene" in action:
             name = action["scene"]
             model = scene_model(name) if isinstance(name, str) else None
@@ -4051,9 +4163,10 @@ class Schedules:
             if model != panel.model:
                 raise ApiError(400, f"scene {name!r} is written for model {model!r}; "
                                     f"{panel.id} is {panel.model!r}")
+        elif "brightness" in action:
+            action = {"brightness": brightness_level(action["brightness"])}
         elif action.get("power") not in ("on", "off"):
-            raise ApiError(400, 'action is {"scene": NAME}, {"power": "off"} or '
-                                '{"power": "on"}')
+            raise ApiError(400, shapes)
         enabled = body.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ApiError(400, "enabled is true or false")
@@ -5290,6 +5403,7 @@ class Handler(BaseHTTPRequestHandler):
                 "health": self._health,
                 "scenes": self._scenes_one,
                 "examples": self._examples_one,
+                "brightness": self._brightness,
             },
         )
 
@@ -5307,7 +5421,8 @@ class Handler(BaseHTTPRequestHandler):
                         "name": self._post_name})
 
     def do_PUT(self):
-        self._dispatch({"/site": self._site}, {"current.gif": self._put_gif})
+        self._dispatch({"/site": self._site}, {"current.gif": self._put_gif,
+                                               "brightness": self._brightness})
 
     def do_DELETE(self):
         self._dispatch({}, {})
@@ -5372,6 +5487,18 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json(200, self.schedules.site_view())
 
+    def _brightness(self, store: Store):
+        """GET /p/<panel>/brightness, PUT {"level": 0.3}: the board's
+        brightness (see BRIGHTNESS_MIN). A PUT always stores; it reaches the
+        board now if the board is connected, otherwise when it reconnects."""
+        if self.command == "PUT":
+            body = self._body_json()
+            if not isinstance(body, dict) or "level" not in body:
+                raise ApiError(400, 'body wants {"level": 0.3} (1 = full)')
+            self._json(200, store.set_brightness(brightness_level(body["level"])))
+        else:
+            self._json(200, store.brightness_status())
+
     def _schedules_list(self):
         panel = self._query().get("panel")
         pid = resolve_panel(panel).id if panel else None
@@ -5429,6 +5556,7 @@ class Handler(BaseHTTPRequestHandler):
         knobs = self.headers.get("X-Knobs")
         if knobs is not None:  # absent (older firmware) leaves the mirror alone
             store.note_knobs(knobs)
+        store.note_dim(self.headers.get("X-Dim"))  # None = cannot dim on the board
         running = self.headers.get("X-Firmware")
         fw_error = self.headers.get("X-Firmware-Error")
         if running is not None or fw_error is not None:  # absent = never
@@ -7155,14 +7283,21 @@ class Handler(BaseHTTPRequestHandler):
 
 def schedule_act(rule: dict) -> tuple[str, str]:
     """What a schedule rule does when its moment comes: exactly what Play,
-    Off and On do on the page (Handler.named_scene, power_off, power_on), so
-    the clock has no second meaning for any of them. A scene starts even
-    when the board is not connected — the runner keeps it, and it plays
-    when the board is back, which is what "at sunset, play calm" means to a
-    board that was unplugged at sunset. Off and On need the board, and say
-    so when it is not there."""
+    Off, On and the brightness control do on the page (Handler.named_scene,
+    power_off, power_on, Store.set_brightness), so the clock has no second
+    meaning for any of them. A scene starts even when the board is not
+    connected — the runner keeps it, and it plays when the board is back,
+    which is what "at sunset, play calm" means to a board that was unplugged
+    at sunset. Brightness is the same: stored now, sent when the board
+    reconnects. Off and On need the board, and say so when it is not there."""
     store = Handler.bakery.stores[rule["panel"]]
     action = rule["action"]
+    if "brightness" in action:
+        out = store.set_brightness(action["brightness"])
+        detail = f"brightness {round(out['level'] * 100)}%"
+        if not out["queued"] and out.get("note"):
+            detail += f"; {out['note']}"
+        return "ok", detail
     if "scene" in action:
         name = action["scene"]
         scene = Handler.named_scene(store, name)

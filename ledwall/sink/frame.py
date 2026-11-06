@@ -8,7 +8,8 @@ from PIL import Image
 
 from ledwall.geometry import Geometry
 
-def rgb888_to_frame(payload: bytes, geo: Geometry, cap: float = 1.0) -> tuple:
+def rgb888_to_frame(payload: bytes, geo: Geometry, cap: float = 1.0,
+                    brightness: float = 1.0) -> tuple:
     """OPC RGB888 payload -> (native RGB565-LE frame, duty).
 
     `duty` is the frame's mean subpixel level, 0..1 — a linear proxy for panel
@@ -16,7 +17,10 @@ def rgb888_to_frame(payload: bytes, geo: Geometry, cap: float = 1.0) -> tuple:
     playlist GIFs sit at 0.06-0.22; real video measured 0.58-0.85, i.e. ~4x the
     current draw of anything this board had run before, straight off USB VBUS.
     `cap` scales a frame back to that mean duty (1.0 disables), which is a
-    global dimmer that leaves dark scenes untouched.
+    global dimmer that leaves dark scenes untouched. `brightness` is the
+    other kind of dimmer, applied after it: every pixel times the same factor,
+    dark scenes included — the board's own brightness setting, which has to
+    match what the board's `dim` does to the gifs and effects it draws itself.
 
     Returns (None, 0.0) for a payload whose pixel count is not a known size.
     """
@@ -37,6 +41,8 @@ def rgb888_to_frame(payload: bytes, geo: Geometry, cap: float = 1.0) -> tuple:
     duty = float(px.mean()) / 255.0
     if cap < 1.0 and duty > cap:
         px = (px * (cap / duty)).astype(np.uint8)
+    if brightness < 1.0:
+        px = (px * brightness).astype(np.uint8)
     r = px[:, :, 0].astype(np.uint16)
     g = px[:, :, 1].astype(np.uint16)
     b = px[:, :, 2].astype(np.uint16)

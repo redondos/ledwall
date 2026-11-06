@@ -10,13 +10,13 @@
 
   Board first: pick a board (header switcher on a phone, the left rail from
   1024 px), then one of its six sections: Now (what it shows, transport,
-  power, quick play), Scenes (this model's slideshows, readiness for this
-  board, and the editor as a sub-page), On board (its flash slots), Library
-  (everything that could go on it; anything not there yet opens an install
-  sheet with a server-side quote), Health (flash wear, storage, firmware,
-  restarts, its name) and Schedule (rules that play a scene or turn it off
-  or on at a time of day, and the site they run in). Hash routes keep your
-  place across a reload:
+  power, brightness, quick play), Scenes (this model's slideshows, readiness
+  for this board, and the editor as a sub-page), On board (its flash slots),
+  Library (everything that could go on it; anything not there yet opens an
+  install sheet with a server-side quote), Health (flash wear, storage,
+  firmware, restarts, its name) and Schedule (rules that play a scene, turn
+  it off or on, or set its brightness at a time of day, and the site they
+  run in). Hash routes keep your place across a reload:
   #/home, #/<board>/<section>, #/<board>/scenes/edit/<name>, #/<board>/scenes/new.
 
   One app, two skins: <html data-theme="player|console">; Player also reads
@@ -29,7 +29,8 @@
     GET  /status                      per panel: now{kind,name,key}, device,
                                       streams, knobs, power, scene (with
                                       skipping, and the nested path), schedule
-                                      (the next rule), firmware, wear, name
+                                      (the next rule), firmware, wear, name,
+                                      brightness {level, board}
     GET  /p/<panel>/now.gif?k=<key>   the picture of what it shows now; the
                                       src changes only when now.key does
     GET  /p/<panel>/shows             what it can be asked to show + presets
@@ -47,6 +48,10 @@
     POST /p/<panel>/knob              live tuning: a running effect, or the
                                       running stream/live script, in place
     POST /p/<panel>/power             on/off; "on" brings back what "off" took
+    GET/PUT /p/<panel>/brightness     how bright it runs: the level chosen
+                                      (0.05..1, 1 = full, the default) and the
+                                      one the board reports; stored on the
+                                      server and sent when the board connects
     POST /p/<panel>/reboot            restart the software or hard reboot
     POST /p/<panel>/firmware          ask the board to fetch new firmware now
     POST /p/<panel>/name              what people call this board (or null)
@@ -1524,6 +1529,13 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 .schedline { margin-top: 8px; font-size: 13px; color: var(--ink-3); }
 .schedline button { display: inline-flex; align-items: center; gap: 6px; color: inherit; text-align: left; }
 .schedline button:hover { color: var(--accent); }
+/* A slider that is a field: the rule sheet's brightness, and the Now page's,
+   which wears the knob sheet's row (label, value, range, hint). */
+.field input[type=range] { width: 100%; height: 28px; margin: 0; accent-color: var(--accent); }
+.field > span b { font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
+.bright { margin-top: 16px; }
+.bright .key { font-family: inherit; }
+.bright-why { margin-top: 6px; font-size: 12.5px; color: var(--ink-2); }
 .bc-next { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 12.5px; color: var(--ink-3); min-width: 0; }
 .sh-actions .btn.armed, [data-theme] .sh-actions .btn.armed { background: var(--bad); color: #fff; border-color: var(--bad); }
 
@@ -1565,6 +1577,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   & .hico.sun { background: none; color: var(--caution); }
   & .daypick .chip { padding: 7px 9px; font: 700 10px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase; }
   & .daypick .chip[aria-pressed="true"] { background: #071210; border-color: var(--accent); color: var(--accent); }
+  & .bright-why { font: 500 11px/1.4 var(--mono); }
   & .site .hint { padding: 0; }
 }
 </style>
@@ -1684,6 +1697,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     limits: Object.assign({}, SCENE_LIMITS),
     say: {},             // id -> {text, bad}
     busy: {},            // id -> a show, power or stream stop is in flight
+    /* id -> {pct, sending, seq}: a brightness the hand has moved and the
+       server has not answered yet. The slider paints it instead of the
+       polled level, so a poll cannot snap the thumb back mid-flight. */
+    bright: {},
     armed: "", armedAt: 0, armTimer: 0,
     pattern: {},         // id -> {name, key}: the pattern this page baked
     liveTrace: {},       // id -> {error, traceback}: the last failed script upload
@@ -1695,7 +1712,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   };
   /* UI state: where you are and what is open. */
   const S = { home: false, board: "", section: "now", edit: null, filter: "all", q: "", sheet: null,
-    opener: null, lastHash: null, drag: null, settling: false, ks: null };
+    opener: null, lastHash: null, drag: null, settling: false, ks: null, held: false };
 
   /* ------------------------------------------------------------- prefs */
 
@@ -2365,7 +2382,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     return JSON.stringify([st.now && st.now.key, st.slots_at, online(id), st.name,
       sc && [sc.name, sc.step, sc.of, sc.playing, sc.last_error, sc.skipping, sc.current && sc.current.name, sc.path],
       st.power, run && [run.error, run.kind, run.name], st.firmware, st.wear && st.wear.erases,
-      st.device && st.device.last_seen, st.schedule]);
+      st.device && st.device.last_seen, st.schedule, st.brightness]);
   }
 
   async function refreshStatus() {
@@ -2406,7 +2423,12 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     paintSay();
     if (!moved || S.drag || S.settling) return;
     const a = document.activeElement;
-    const typing = a && $("view").contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName);
+    /* A slider keeps focus after it is let go, so it counts only while a
+       finger or the mouse is on it; a text field counts as long as it has
+       the caret. A held slider defers even an action's repaint: replacing it
+       under the thumb would drop the drag and its release. */
+    if (S.held) { state.deferred = true; return; }
+    const typing = a && $("view").contains(a) && (/^(SELECT|TEXTAREA)$/.test(a.tagName) || (a.tagName === "INPUT" && a.type !== "range"));
     /* A poll waits for the hand to leave the field; an action's own repaint does not. */
     if (typing && !force) { state.deferred = true; return; }
     rerenderKeepFocus();
@@ -3097,6 +3119,35 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     return `<button class="btn ${cls || ""}" data-a="power" data-b="${id}" ${state.busy[id] ? "disabled" : ""}>${ic("power")}${p.on ? "Turn off" : "Turn on"}${back ? " · back to " + esc(back) : ""}</button>`;
   }
 
+  /* Brightness is opt-in and the board's own setting, so it sits under the
+     power verb: every board runs at 100 % (the picture as rendered) until
+     someone lowers it here or a schedule rule does. The slider shows the
+     level chosen; when the board is not at it, one line says why, since the
+     server keeps the choice and sends it whenever the board connects. A
+     server older than brightness has no `brightness` in /status, and then
+     there is no slider at all. */
+  const BRIGHT_MIN = 5, BRIGHT_STEP = 5;
+  const brightPct = (level) => Math.round(Number(level) * 100);
+  const pctWords = (pct) => pct + "\u00a0%";
+  function brightWhy(id, b, pct) {
+    if (state.bright[id]) return "";
+    if (b.board != null && brightPct(b.board) === brightPct(b.level)) return "";
+    const who = boardName(id);
+    if (!online(id)) return who + " is offline \u2014 it is set to " + pctWords(pct) + " when it reconnects.";
+    if (b.board == null) return who + "'s firmware cannot dim what it plays on its own yet; only streams from the server follow this.";
+    return who + " reports " + pctWords(brightPct(b.board)) + "; " + pctWords(pct) + " is sent when it next connects.";
+  }
+  function brightHTML(id) {
+    const b = (state.status[id] || {}).brightness;
+    if (!b || typeof b.level !== "number") return "";
+    const pend = state.bright[id], pct = pend ? pend.pct : brightPct(b.level);
+    const why = brightWhy(id, b, pct), dom = "bright-" + id;
+    return `<div class="knob bright"><div class="ktop"><label class="key" for="${esc(dom)}">Brightness</label><span class="val" data-bright-val="${esc(id)}">${pctWords(pct)}</span></div>
+          <input type="range" id="${esc(dom)}" data-in="bright" data-b="${esc(id)}" min="${BRIGHT_MIN}" max="100" step="${BRIGHT_STEP}" value="${pct}" aria-describedby="${esc(dom)}-hint">
+          <span class="khint" id="${esc(dom)}-hint">Below about 20&nbsp;% this panel loses its dark colours to black.</span>
+          ${why ? `<p class="bright-why">${esc(why)}</p>` : ""}</div>`;
+  }
+
   /* What can be tuned right now: the running effect, or the running stream. */
   function currentSubject(id) {
     const st = state.status[id] || {};
@@ -3147,6 +3198,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
           ${subj ? `<button class="btn" data-a="tune" data-kind="${esc(subj.kind)}" data-name="${esc(subj.name)}">${ic("tune")}Tune</button>` : ""}
           ${hasBlack && !(st.now && st.now.kind === "black") ? `<button class="btn" data-a="show" data-kind="black" data-name="black" ${state.busy[id] ? "disabled" : ""}>${ic("moon")}Black</button>` : ""}
           ${powerBtn(id)}</div>
+          ${brightHTML(id)}
         </div>
       </section>
     </div>`;
@@ -3662,6 +3714,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (a.scene) return "Play " + a.scene;
     if (a.power === "off") return "Turn off";
     if (a.power === "on") return "Turn on";
+    if (typeof a.brightness === "number") return "Brightness " + pctWords(brightPct(a.brightness));
     return "nothing";
   }
   const ruleName = (r) => r.label ? "\u201c" + r.label + "\u201d" : "the " + ruleWhen(r.when) + " rule";
@@ -3710,7 +3763,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 
   function scheduleHTML(id) {
     const M = modelWord(modelOf(id)), data = state.sched[id], s = state.site || {};
-    let h = pageHead("Schedule", "Schedule", `What ${esc(boardName(id))} plays, or whether it is on, at times of day · times are the wall's`,
+    let h = pageHead("Schedule", "Schedule", `What ${esc(boardName(id))} plays, whether it is on and how bright, at times of day · times are the wall's`,
       state.schedMissing ? "" : `<button class="btn" data-a="ruleNew">${ic("plus", "s")}New rule</button>`) + sayLine(id);
     if (state.schedMissing) {
       return h + `<p class="note">This server has no schedules \u2014 it is older than them, so a rule cannot be saved to it.</p>`;
@@ -3724,7 +3777,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const rules = data.rules || [];
     if (!rules.length) {
       return h + `<div class="empty-hero"><h3>Nothing scheduled for ${esc(boardName(id))}</h3>
-        <p>A rule plays one of the ${M} scenes, or turns ${esc(boardName(id))} off or on, at a time of day or around sunrise and sunset \u2014 every day, or on the days you pick.</p>
+        <p>A rule plays one of the ${M} scenes, turns ${esc(boardName(id))} off or on, or sets its brightness, at a time of day or around sunrise and sunset \u2014 every day, or on the days you pick.</p>
+        <p>Nothing dims on its own. Dimming at night is a pair of brightness rules, for example 30&nbsp;% at sunset and 100&nbsp;% at sunrise.</p>
         <button class="btn solid" data-a="ruleNew">${ic("plus", "s")}New rule</button></div>`;
     }
     return h + `<section class="mod"><div class="mh"><span class="lbl">Rules</span><span class="grow"></span><span class="lbl num">${plural(rules.length, "rule")}${s.tz ? " · " + esc(s.tz) : ""}</span></div>
@@ -4370,6 +4424,30 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     }
     setTimeout(refreshStatus, 1000);
     await loadShows(id);
+    repaint(true);
+  }
+
+  /* A brightness is sent when the slider is let go, not while it moves: one
+     PUT per decision. Replies can overtake each other, so only the last
+     release's reply paints; the server stores the level whether or not the
+     board is there to take it. */
+  async function brightCommand(id, pct) {
+    const b = state.bright[id] = state.bright[id] || { seq: 0 };
+    if (b.sending === pct) return;
+    b.pct = pct;
+    b.sending = pct;
+    const seq = ++b.seq;
+    const r = await putJson(P(id) + "/brightness", { level: pct / 100 }, LIST_TIMEOUT_MS);
+    if (state.bright[id] !== b || b.seq !== seq) return;
+    delete state.bright[id];
+    const st = state.status[id];
+    if (!r) said(id, "no reply from the server; the brightness may not have changed", true);
+    else if (r.status === 404) said(id, "this server cannot set brightness \u2014 it is older than that", true);
+    else if (!r.ok) said(id, errText(r), true);
+    else {
+      if (st && typeof r.body.level === "number") st.brightness = { level: r.body.level, board: r.body.board == null ? null : r.body.board };
+      said(id, "brightness " + pctWords(typeof r.body.level === "number" ? brightPct(r.body.level) : pct) + (r.body.note ? " \u2014 " + r.body.note : ""));
+    }
     repaint(true);
   }
 
@@ -5046,7 +5124,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       label: rule ? rule.label || "" : "",
       mode: w.sun ? "sun" : "time", time: w.time || "21:00", sun: w.sun || "sunset", offset: String(Math.round(Number(w.offset_minutes) || 0)),
       days: rule ? DAYS.filter((d) => (rule.days || []).includes(d)) : DAYS.slice(),
-      action: a.scene ? "scene:" + a.scene : a.power ? "power:" + a.power : scenes.length ? "scene:" + scenes[0] : "power:off",
+      action: typeof a.brightness === "number" ? "brightness" : a.scene ? "scene:" + a.scene : a.power ? "power:" + a.power : scenes.length ? "scene:" + scenes[0] : "power:off",
+      /* Only a starting point for the slider once Brightness is picked; a new
+         rule still starts as a scene or power rule. */
+      bright: String(typeof a.brightness === "number" ? brightPct(a.brightness) : 30),
       enabled: rule ? rule.enabled !== false : true,
     } });
   }
@@ -5076,8 +5157,17 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
         <div class="rowbtns" style="margin-top:4px">${[["every", "Every day"], ["weekdays", "Weekdays"], ["weekends", "Weekends"]].map(([k, n]) =>
           `<button type="button" class="btn quiet sm" data-a="ruleDays" data-k="${k}" data-f="days-${k}">${n}</button>`).join("")}</div></div>
       <label class="field"><span>Action</span><select data-f="action">${scenes.length ? `<optgroup label="Play a ${M} scene">${scenes.map((n) => opt("scene:" + n, "Play " + n)).join("")}</optgroup>` : ""}
-        <optgroup label="Power">${opt("power:off", "Turn off")}${opt("power:on", "Turn on")}</optgroup></select>
-        <small>Turn off is the board's Off (black, and it remembers what it replaced); Turn on puts that back.</small></label>
+        <optgroup label="Power">${opt("power:off", "Turn off")}${opt("power:on", "Turn on")}</optgroup>
+        <optgroup label="Brightness">${opt("brightness", "Set brightness")}</optgroup></select>
+        <small>${f.action === "brightness"
+          ? "It stays at this level until you or another rule change it: dimming at night is two rules, e.g. 30\u00a0% at sunset and 100\u00a0% at sunrise."
+          : "Turn off is the board's Off (black, and it remembers what it replaced); Turn on puts that back."}</small></label>`;
+    if (f.action === "brightness") {
+      h += `<label class="field"><span>Brightness \u00b7 <b data-bright-val="rule">${pctWords(f.bright)}</b></span>
+        <input type="range" data-f="bright" min="${BRIGHT_MIN}" max="100" step="${BRIGHT_STEP}" value="${esc(f.bright)}">
+        <small>Below about 20\u00a0% this panel loses its dark colours to black.</small></label>`;
+    }
+    h += `
       <div class="toggles"><button type="button" class="tog" role="switch" aria-checked="${!!f.enabled}" data-a="ruleEnabled" data-f="enabled"><span>Enabled</span><span class="tk"></span></button></div>
       <p class="say ${sh.bad ? "bad" : ""}" role="status">${esc(sh.msg)}</p>
       <div class="sh-actions"><button class="btn solid" data-a="ruleSave" ${sh.busy ? "disabled" : ""}>${ic("check")}Save</button>
@@ -5100,13 +5190,16 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     }
     if (!f.days.length) return "pick at least one day";
     if (!f.action) return "pick what it does";
+    const pct = Number(f.bright);
+    if (f.action === "brightness" && !(pct >= BRIGHT_MIN && pct <= 100)) return "a brightness is 5 to 100 %";
     return "";
   }
   function ruleBody(id, f) {
-    const at = f.action.indexOf(":"), k = f.action.slice(0, at), v = f.action.slice(at + 1);
+    const at = f.action.indexOf(":"), k = at < 0 ? f.action : f.action.slice(0, at), v = f.action.slice(at + 1);
+    const action = k === "brightness" ? { brightness: Number(f.bright) / 100 } : k === "scene" ? { scene: v } : { power: v };
     return { label: f.label.trim(), panel: id,
       when: f.mode === "sun" ? { sun: f.sun, offset_minutes: Number(f.offset) || 0 } : { time: f.time },
-      days: DAYS.filter((d) => f.days.includes(d)), action: k === "scene" ? { scene: v } : { power: v }, enabled: !!f.enabled };
+      days: DAYS.filter((d) => f.days.includes(d)), action, enabled: !!f.enabled };
   }
 
   async function saveRule() {
@@ -6088,7 +6181,12 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       if (isNest(st)) st.times = Math.min(Number(state.limits.max_times) || SCENE_LIMITS.max_times, Math.max(1, Math.round(+t.value) || 1));
       rerenderKeepFocus();
     }
-    if (t.dataset.f && sh && sh.kind === "rule") sh.form[t.dataset.f] = t.value;
+    if (t.dataset.f && sh && sh.kind === "rule") {
+      sh.form[t.dataset.f] = t.value;
+      /* Brightness brings its own slider; the other actions take it away. */
+      if (t.dataset.f === "action") renderSheet(true);
+    }
+    if (t.dataset.in === "bright") brightCommand(t.dataset.b, Number(t.value));
     if (t.dataset.in === "liveFile") {
       const f = t.files && t.files[0], idf = $("liveId");
       if (f && idf && !idf.value.trim()) idf.value = catalogIdFromName(String(f.name).replace(/\.py$/i, ""));
@@ -6110,6 +6208,12 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       requestQuote(sh, false);
     }
     if (t.dataset && t.dataset.f && sh && sh.kind === "rule" && t.tagName === "INPUT") sh.form[t.dataset.f] = t.value;
+    if (t.dataset && t.dataset.f === "bright" && sh && sh.kind === "rule") qsa('#sheet [data-bright-val="rule"]').forEach((n) => { n.textContent = pctWords(t.value); });
+    if (k === "bright") {
+      const id = t.dataset.b, b = state.bright[id] = state.bright[id] || { seq: 0 };
+      b.pct = Number(t.value);
+      qsa(`[data-bright-val="${CSS.escape(id)}"]`).forEach((n) => { n.textContent = pctWords(b.pct); });
+    }
     if (k === "siteLat" || k === "siteLon" || k === "siteTz") {
       state.siteForm = state.siteForm || siteFormFrom(state.site || {});
       state.siteForm[{ siteLat: "lat", siteLon: "lon", siteTz: "tz" }[k]] = t.value;
@@ -6149,6 +6253,21 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   window.addEventListener("hashchange", () => { if (location.hash !== S.lastHash) render(); });
   /* A poll that was held back while you typed lands when you leave the field. */
   document.addEventListener("focusout", () => { if (state.deferred) setTimeout(() => { if (state.deferred) repaint(true); }, 0); });
+  /* A slider under a finger or the mouse holds the page still (see repaint).
+     Its release sends; if the browser let go without a change event, the
+     moved value is sent here, and a poll held back meanwhile lands after. */
+  document.addEventListener("pointerdown", (e) => { if (e.target.matches && e.target.matches('#view input[type="range"]')) S.held = true; });
+  const letGo = () => {
+    if (!S.held) return;
+    S.held = false;
+    setTimeout(() => {
+      const unsent = Object.keys(state.bright).find((id) => state.bright[id].pct !== state.bright[id].sending);
+      if (unsent) brightCommand(unsent, state.bright[unsent].pct);
+      else if (state.deferred) repaint(true);
+    }, 0);
+  };
+  document.addEventListener("pointerup", letGo);
+  document.addEventListener("pointercancel", letGo);
   RM.addEventListener("change", () => repaint(true));
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", themeColor);
 
