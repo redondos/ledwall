@@ -616,6 +616,49 @@ def srv_discard():
             pass
 
 
+# Flash is erased in 4 KB sectors, and this port erases and rewrites every
+# sector a write touches, at once. A download arrives in socket-sized pieces:
+# iter_content(1024) yields 1024-byte parts, but a short one (the rest of the
+# header read, a slow segment) shifts every later write off the sector grid,
+# and from then on most writes straddle two sectors and each sector is
+# rewritten several times. Measured on this board 2026-11-06, a 172 KB gif
+# from the server: 11.8-13.8 s written as it arrived, 4.3-4.8 s through
+# SectorWriter, 0.6-2.0 s for the transfer alone. Synthetic 256 KB writes
+# put the cost on alignment, not size: 1024- and 4096-byte aligned writes
+# both took 5.8 s, 1000-byte writes 19.6 s. Time is spent erasing, so the
+# same factor is [INFERENCE] the extra wear per downloaded byte. One shared
+# buffer: downloads never overlap, and 4 KB once beats 4 KB per fetch.
+FLASH_SECTOR = 4096
+sector_buf = bytearray(FLASH_SECTOR)
+
+
+class SectorWriter:
+    """Collects writes into whole, aligned sectors for `out`; close() writes
+    the tail. Only valid for a file written from offset 0."""
+
+    def __init__(self, out):
+        self.out = out
+        self.fill = 0
+
+    def write(self, part):
+        src = memoryview(part)
+        i = 0
+        n = len(part)
+        while i < n:
+            k = min(FLASH_SECTOR - self.fill, n - i)
+            sector_buf[self.fill:self.fill + k] = src[i:i + k]
+            self.fill += k
+            i += k
+            if self.fill == FLASH_SECTOR:
+                self.out.write(sector_buf)
+                self.fill = 0
+
+    def close(self):
+        if self.fill:
+            self.out.write(memoryview(sector_buf)[:self.fill])
+            self.fill = 0
+
+
 def srv_download(resp, length):
     """Stream the body into SERVER_TMP. Bytes written, or -1 if it is not a gif.
 
@@ -626,7 +669,7 @@ def srv_download(resp, length):
     blit (the new gif, the old loop, or srv_repaint_fallback's splash)
     repaints the panel.
 
-    Never buffers the whole response: 1 KB at a time, straight to flash.
+    Never buffers the whole response: 4 KB at a time (SectorWriter), to flash.
     A dirty reused socket is adafruit_requests' problem: the library
     detects that on the next request (its reused-socket 'H' probe fails),
     drops the socket and retries once, so the next fetch is unaffected.
@@ -641,6 +684,7 @@ def srv_download(resp, length):
     lit = 0
     row = (HEIGHT - 1) * WIDTH * 2  # bottom row, RGB565 little-endian
     with open(SERVER_TMP, "wb") as out:
+        sink = SectorWriter(out)
         for part in resp.iter_content(1024):
             if len(head) < 6:
                 head += part[:6 - len(head)]
@@ -651,7 +695,7 @@ def srv_download(resp, length):
             if got > length:
                 bad = True  # server oversold Content-Length; distrust the lot
                 break
-            out.write(part)
+            sink.write(part)
             want = WIDTH * got // length
             if want > lit:
                 while lit < want:
@@ -660,6 +704,7 @@ def srv_download(resp, length):
                     fb[o + 1] = PROGRESS_HI
                     lit += 1
                 matrix.refresh()
+        sink.close()
     return -1 if bad or len(head) < 6 else got
 
 
@@ -881,6 +926,7 @@ def slot_pull(name, release=None):
             pass  # already there, the normal case
         head = b""
         with open(tmp, "wb") as out:
+            sink = SectorWriter(out)
             for part in resp.iter_content(1024):
                 if len(head) < 6:
                     head += part[:6 - len(head)]
@@ -891,7 +937,8 @@ def slot_pull(name, release=None):
                 if got > length:
                     bad = True
                     break
-                out.write(part)
+                sink.write(part)
+            sink.close()
         resp.close()
     except Exception as err:  # noqa: BLE001 - as srv_fetch: a network fault
         #   may cost one slot install, never the panel
@@ -1009,13 +1056,15 @@ def fw_install(resp, length, want_adler, etag):
     got = 0
     adler = 1
     with open(FW_TMP, "wb") as out:
+        sink = SectorWriter(out)
         for part in resp.iter_content(1024):
             got += len(part)
             if got > length:
                 fw_fail("oversold its length")
                 return False
             adler = fw_adler32(part, adler)
-            out.write(part)
+            sink.write(part)
+        sink.close()
     if got != length:
         fw_fail("short: %d of %d bytes" % (got, length))
         return False
