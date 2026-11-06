@@ -99,7 +99,7 @@ auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
 | [Playing video](docs/video.md) | `--video` flags, panel power and `--max-duty`, online video via yt-dlp, video on flash |
 | [Untethered mode](docs/untethered-gifs.md) | The GIF playlist on flash, side buttons, power loss |
 | [On-board effects](docs/fx.md) | `fx/*.py` on the S3: deploy, control port and server relay, knobs, module contract, simulator, ulab budget |
-| [Shows, scenes and live content](docs/shows.md) | `/shows` + `/show` with landing evidence, scenes, server-rendered streams and live scripts |
+| [Shows, scenes and live content](docs/shows.md) | `/shows` + `/show` with landing evidence, scenes (nested too), schedules by time or sunrise/sunset, server-rendered streams and live scripts |
 | [Chromatik from an agent](docs/chromatik.md) | chromatik-mcp: setup, skills, restarts, `ImagePattern`, `ScriptPattern` |
 | [USB bridge protocol](docs/usb-protocol.md) | Wire framing bridge → device, measured performance |
 | [Server mode](docs/server-mode.md) | Board side of the held `/stream`: arbitration table, configuration, flash wear |
