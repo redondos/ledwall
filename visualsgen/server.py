@@ -2040,27 +2040,32 @@ class Store:
         log(f"[brightness:{self.panel.id}] {level:g}" + (" (sent)" if queued else ""))
         return {**self.brightness_status(), "queued": queued}
 
-    def note_dim(self, header: str | None):
+    def note_dim(self, header: str | None) -> str | None:
         """The board's X-Dim on connect: the level it runs at. A board fresh
         from a reboot says 1.00 whatever was chosen (it keeps the level in
-        RAM), so a mismatch is the normal case after one, and the chosen
-        level goes straight back down the stream it just opened. No header
-        is firmware without `dim` — older, or what boot.py rolled back to —
-        and it is told nothing it would only answer `err unknown` to."""
+        RAM), so a mismatch is the normal case after one. Returns the line
+        that puts the chosen level back, for the caller to write on *this*
+        connection — not via ctl_queue: a board that reboots does not close
+        its old hold, and that ghost (alive until its next write fails) can
+        drain the shared queue first and send the line into a dead socket.
+        Seen live on the first 0.27.0 update: server mirror 0.30, board
+        1.00. No header is firmware without `dim` — older, or what boot.py
+        rolled back to — and it is told nothing it would only answer
+        `err unknown` to."""
         if header is None:
             with self.change:
                 self.board_dim = None
-            return
+            return None
         try:
             board = round(float(header), 2)
         except ValueError:
-            return  # junk header: ignore, never fail the connect
+            return None  # junk header: ignore, never fail the connect
         with self.change:
-            self.board_dim = board
-            if board != self.brightness:
-                self.ctl_queue.append(f"dim {self.brightness:.2f}")
-                self.board_dim = self.brightness
-                self.change.notify_all()
+            if board == self.brightness:
+                self.board_dim = board
+                return None
+            self.board_dim = self.brightness
+            return f"dim {self.brightness:.2f}"
 
     def firmware_status(self) -> dict:
         """What code.py the panel is running against what this image carries.
@@ -5556,7 +5561,9 @@ class Handler(BaseHTTPRequestHandler):
         knobs = self.headers.get("X-Knobs")
         if knobs is not None:  # absent (older firmware) leaves the mirror alone
             store.note_knobs(knobs)
-        store.note_dim(self.headers.get("X-Dim"))  # None = cannot dim on the board
+        # None = cannot dim on the board; a line = this connection's own first
+        # words (see Store.note_dim for why not the shared queue).
+        dim_line = store.note_dim(self.headers.get("X-Dim"))
         running = self.headers.get("X-Firmware")
         fw_error = self.headers.get("X-Firmware-Error")
         if running is not None or fw_error is not None:  # absent = never
@@ -5623,6 +5630,9 @@ class Handler(BaseHTTPRequestHandler):
         with store.change:
             store.streams += 1
         try:
+            if dim_line:
+                self.wfile.write(b"CTL %s\n" % dim_line.encode())
+                log(f"[stream:{store.panel.id}] {self.address_string()} <- CTL {dim_line}")
             while True:
                 with store.change:
                     got = store.change.wait_for(pending, timeout=STREAM_PING_S)

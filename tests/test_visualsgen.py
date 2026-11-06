@@ -784,6 +784,16 @@ def test_brightness_is_kept_sent_and_put_back_after_a_reboot(server):
             assert put(0.56)[2]["queued"] is False  # same level: no line
             assert put(0.8)[2]["queued"] is True
             assert board.line() == "CTL dim 0.80"  # nothing came between
+
+            # rebooted again while its old hold is still open on our side
+            # (a reboot sends no FIN): the new connection gets the line, not
+            # the ghost — live on the first 0.27.0 update the ghost drained
+            # it and the board sat at 1.00 with the server reading 0.30
+            fresh = FakeBoard(server, etag=etag, knobs="", dim="1.00")
+            try:
+                assert fresh.line() == "CTL dim 0.80"
+            finally:
+                fresh.close()
         finally:
             board.close()
         assert wait_for(lambda: st()["streams"] == 0)
