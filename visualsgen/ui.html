@@ -9,12 +9,14 @@
   same-origin relative path.
 
   Board first: pick a board (header switcher on a phone, the left rail from
-  1024 px), then one of its five sections: Now (what it shows, transport,
+  1024 px), then one of its six sections: Now (what it shows, transport,
   power, quick play), Scenes (this model's slideshows, readiness for this
   board, and the editor as a sub-page), On board (its flash slots), Library
   (everything that could go on it; anything not there yet opens an install
-  sheet with a server-side quote) and Health (flash wear, storage, firmware,
-  restarts, its name). Hash routes keep your place across a reload:
+  sheet with a server-side quote), Health (flash wear, storage, firmware,
+  restarts, its name) and Schedule (rules that play a scene or turn it off
+  or on at a time of day, and the site they run in). Hash routes keep your
+  place across a reload:
   #/home, #/<board>/<section>, #/<board>/scenes/edit/<name>, #/<board>/scenes/new.
 
   One app, two skins: <html data-theme="player|console">; Player also reads
@@ -26,14 +28,16 @@
     GET  /panels                      registry: model, fx, stream, slots, name
     GET  /status                      per panel: now{kind,name,key}, device,
                                       streams, knobs, power, scene (with
-                                      skipping), firmware, wear, name
+                                      skipping, and the nested path), schedule
+                                      (the next rule), firmware, wear, name
     GET  /p/<panel>/now.gif?k=<key>   the picture of what it shows now; the
                                       src changes only when now.key does
     GET  /p/<panel>/shows             what it can be asked to show + presets
     GET  /p/<panel>/current.gif?e=    the server's loop, as a thumbnail
     GET  /p/<panel>/health            flash wear ledger, write log, storage
     GET  /p/<panel>/scenes            this model's scenes, each with a plan
-                                      (how every step plays on this board)
+                                      (how every step plays on this board; a
+                                      nested scene's step carries its own plan)
     GET  /catalog                     archive metadata (titles, tags, sizes)
     GET  /catalog/<id>.gif?panel=     that panel's asset, as a thumbnail
     GET  /fx                          effect schemas (knob sliders)
@@ -54,10 +58,23 @@
     DELETE /live/<id>                 remove a user script
     GET  /live/<id>/preview.gif?panel=  a few seconds of it, as a thumbnail
     GET/PUT/DELETE /scenes[/<name>]   saved slideshows (one namespace, each
-                                      with a model); PUT sends `model`
+                                      with a model); PUT sends `model`; a step
+                                      may name another scene ({kind: "scene",
+                                      name, times}); DELETE answers 409 while a
+                                      scene or a rule still uses it
     POST /p/<panel>/scene             run one on a panel (steps it cannot play
                                       yet are passed over), pause, resume,
                                       next, previous, stop
+    GET  /schedules?panel=<id>        that board's rules (when, days, action,
+                                      enabled, next_at, last), the site and the
+                                      server's now; 404 is a server older than
+                                      schedules
+    POST /schedules                   add a rule; PUT/DELETE /schedules/<id>
+                                      replace one whole, or remove it
+    POST /schedules/<id>/run          do a rule's action now, as the scheduler
+                                      would, and record it as its last result
+    PUT  /site                        the wall's lat/lon (for sunrise and
+                                      sunset) and the time zone rules run in
     GET  /p/<panel>/gifs              the board's flash slots: name, bytes,
                                       source, on_board, playing, last_played
     POST /p/<panel>/gifs              install one into a slot; with
@@ -231,7 +248,7 @@ p { margin: 0; }
 .view { position: relative; max-width: 720px; margin: 0 auto; padding: 6px 18px 190px; }
 body.is-home .view { padding-bottom: 60px; }
 body.is-edit .view { padding-bottom: 190px; }
-.tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; display: grid; grid-template-columns: repeat(5, 1fr); padding: 6px 4px calc(8px + env(safe-area-inset-bottom));
+.tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; display: grid; grid-template-columns: repeat(6, 1fr); padding: 6px 4px calc(8px + env(safe-area-inset-bottom));
   background: var(--glass-2); border-top: 1px solid var(--hair); -webkit-backdrop-filter: blur(26px) saturate(1.8); backdrop-filter: blur(26px) saturate(1.8); }
 .tab { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 5px 0 2px; font-size: 10.5px; font-weight: 600; color: var(--ink-3); min-width: 0; }
 .tab .ic { width: 24px; height: 24px; }
@@ -1477,6 +1494,39 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 .boardfacts { margin-top: 4px; }
 .offline { margin-top: 18px; }
 
+/* nested scenes: a scene step is one block of its whole lap; its own steps
+   open read-only beneath it, under the thumbnail column */
+.secs.times .u { padding: 0 0 0 7px; }
+.secs.times input { width: 30px; }
+.step-more { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; color: var(--ink-3); flex: none; }
+.step-more:hover { background: var(--surface-2); color: var(--accent); }
+.step-more .ic { width: 16px; height: 16px; transition: transform .2s; }
+.step-more[aria-expanded="true"] .ic { transform: rotate(180deg); }
+.step .txt b .ic { width: 13px; height: 13px; vertical-align: -1px; color: var(--ink-3); }
+.nest-list { grid-column: 1 / -1; list-style: none; margin: 0 6px 0 62px; padding: 6px 0 0; border-top: 1px dashed var(--hair-2); display: grid; gap: 3px; min-width: 0; }
+.nest-list li { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12.5px; color: var(--ink-2); }
+.nest-list .idx { flex: none; width: 20px; text-align: left; }
+.nest-list b { flex: 1; min-width: 0; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nest-list .ic { width: 12px; height: 12px; vertical-align: -1px; color: var(--ink-3); }
+
+/* schedule */
+.rule .txt { text-align: left; }
+.rule.off .hico, .rule.off .txt b { opacity: .5; }
+.hico.sun { background: var(--caution-soft); color: var(--caution); }
+.r-last.bad { color: var(--bad); font-weight: 600; }
+.r-last.warn { color: var(--caution); font-weight: 600; }
+.racts { display: flex; align-items: center; gap: 8px; flex: none; }
+.tog.mini { flex: none; min-width: 0; padding: 4px; background: none; box-shadow: none; }
+.daypick { margin-top: 0; }
+.daypick .chip { cursor: pointer; padding: 6px 12px; }
+.daypick .chip[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+.site .hint { margin-top: 0; }
+.schedline { margin-top: 8px; font-size: 13px; color: var(--ink-3); }
+.schedline button { display: inline-flex; align-items: center; gap: 6px; color: inherit; text-align: left; }
+.schedline button:hover { color: var(--accent); }
+.bc-next { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 12.5px; color: var(--ink-3); min-width: 0; }
+.sh-actions .btn.armed, [data-theme] .sh-actions .btn.armed { background: var(--bad); color: #fff; border-color: var(--bad); }
+
 /* Console: the same new parts in the instrument dialect */
 [data-theme="console"] {
   & .say, & .sceneline, & .kwhere, & .kdoc, & .draftsaid, & .ksaid { font: 500 11.5px/1.45 var(--mono); }
@@ -1507,6 +1557,15 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   & .scard { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "head head" "tl tl" "ready ready" "foot play"; }
   & .scard > .ready { padding: 12px 12px 0; }
   & .scard > .sc-foot { padding: 10px 0 12px 12px; gap: 6px; }
+  & .nest-list li, & .schedline, & .bc-next { font: 500 11px/1.4 var(--mono); }
+  & .step-more { border-radius: 4px; }
+  & .rule .txt small { font: 500 10.5px/1.35 var(--mono); letter-spacing: 0; text-transform: none; color: var(--ink-2); }
+  & .rule .r-last.bad { color: var(--bad); }
+  & .rule .r-last.warn { color: var(--caution); }
+  & .hico.sun { background: none; color: var(--caution); }
+  & .daypick .chip { padding: 7px 9px; font: 700 10px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase; }
+  & .daypick .chip[aria-pressed="true"] { background: #071210; border-color: var(--accent); color: var(--accent); }
+  & .site .hint { padding: 0; }
 }
 </style>
 </head>
@@ -1568,7 +1627,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   /* Long enough that a step is a show rather than a flicker. */
   const DEFAULT_STEP_S = 30;
   /* What the server accepts until GET /p/<panel>/scenes says otherwise. */
-  const SCENE_LIMITS = { step_min_seconds: 5, step_max_seconds: 86400, max_steps: 64 };
+  const SCENE_LIMITS = { step_min_seconds: 5, step_max_seconds: 86400, max_steps: 64, max_times: 20, max_depth: 4, max_leaves: 1000 };
   const SCENE_TICK_MS = 1000;
   /* What the server takes for a baked slot source, and its defaults. A slot
      is written to flash once and then played for hours. */
@@ -1601,7 +1660,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   const PREF_KEY = "visualsgen.appearance";
   const PREFS_KEY = "ledwall.ui.v1";
   const SECTIONS = [["now", "Now", "now"], ["scenes", "Scenes", "scenes"], ["onboard", "On board", "chip"],
-    ["library", "Library", "library"], ["health", "Health", "health"]];
+    ["library", "Library", "library"], ["health", "Health", "health"], ["schedule", "Schedule", "clock"]];
   const SEC_TITLE = Object.fromEntries(SECTIONS.map((s) => [s[0], s[1]]));
 
   const state = {
@@ -1618,6 +1677,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
        says how every step plays here (slot, native, stream, install …). */
     pscenes: {}, pscenesError: {}, pscenesMissing: {},
     allScenes: {},       // GET /scenes: every model, for name clashes
+    /* Schedule rules per board (GET /schedules?panel=), the site they all
+       share, the site fields being typed, and whether this server has
+       schedules at all (one answer for every board). */
+    sched: {}, schedError: {}, schedMissing: false, site: null, siteForm: null,
     limits: Object.assign({}, SCENE_LIMITS),
     say: {},             // id -> {text, bad}
     busy: {},            // id -> a show, power or stream stop is in flight
@@ -1683,6 +1746,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 
   function postJson(path, body, timeoutMs) {
     return api(path, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body) }, timeoutMs);
+  }
+  function putJson(path, body, timeoutMs) {
+    return api(path, { method: "PUT", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body) }, timeoutMs);
   }
 
@@ -1854,8 +1921,45 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     return (h ? h + ":" + two(m) : String(m)) + ":" + two(s % 60);
   }
 
-  function totalSeconds(steps) {
-    return (steps || []).reduce((sum, st) => sum + (Number(st.seconds) || 0), 0);
+  /* A nested scene step is one block of its whole lap: the named scene's
+     steps, `times` over, looked up among the saved scenes at every depth.
+     A name already on the way down adds nothing, so a loop the server would
+     refuse cannot hang this page while a draft still holds it. */
+  function totalSeconds(steps, seen) {
+    return (steps || []).reduce((sum, st) => sum + stepSeconds(st, seen), 0);
+  }
+  function stepSeconds(st, seen) {
+    if (!isNest(st)) return Number(st.seconds) || 0;
+    const sc = sceneByName(st.name), path = seen || [];
+    if (!sc || path.includes(st.name)) return 0;
+    return totalSeconds(sc.steps, path.concat(st.name)) * nestTimes(st);
+  }
+  const isNest = (st) => !!st && st.kind === "scene";
+  const nestTimes = (st) => Math.max(1, Math.round(Number(st.times) || 1));
+  /* Scene names are one namespace, so any board's list (or /scenes) has it. */
+  function sceneByName(name) {
+    for (const id of Object.keys(state.pscenes)) {
+      const sc = (state.pscenes[id] || {})[name];
+      if (sc) return sc;
+    }
+    return state.allScenes[name] || null;
+  }
+  /* The shows one lap passes through, nested scenes opened, each pass once. */
+  function leafSteps(steps, seen) {
+    const out = [], path = seen || [];
+    (steps || []).forEach((st) => {
+      if (!isNest(st)) { out.push(st); return; }
+      const sc = sceneByName(st.name);
+      if (sc && !path.includes(st.name)) leafSteps(sc.steps, path.concat(st.name)).forEach((x) => out.push(x));
+    });
+    return out;
+  }
+  /* Does scene `name` play `target` somewhere inside it? Then `target` cannot
+     take it as a step without a loop. */
+  function usesScene(name, target, seen) {
+    const sc = sceneByName(name), path = seen || [];
+    if (!sc || path.includes(name)) return false;
+    return (sc.steps || []).some((st) => isNest(st) && (st.name === target || usesScene(st.name, target, path.concat(name))));
   }
 
   /* ---------------------------------------------------------- the boards */
@@ -1988,9 +2092,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (kind === "pattern") return "pattern, baked on the server";
     if (kind === "live") return "live script";
     if (kind === "stream") return isFxStream(spec.name) ? "effect, rendered on the server" : "live from the server";
+    if (kind === "scene") return "a scene, played through";
     return String(kind || "");
   }
-  const KIND_TAG = { catalog: "GIF", fx: "effect", live: "script", stream: "live", pattern: "pattern", gif: "slot", black: "", server: "loop" };
+  const KIND_TAG = { catalog: "GIF", fx: "effect", live: "script", stream: "live", pattern: "pattern", gif: "slot", black: "", server: "loop", scene: "scene" };
 
   /* `knobs` on a /shows entry is a schema; on a preset or step it is values. */
   function knobValues(knobs) {
@@ -2056,6 +2161,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (kind === "stream" && isFxStream(name)) return fxPreviewUrl(name.slice(3), knobValues(spec.knobs));
     if (kind === "stream") return name !== "text" && name !== "stop" ? patternUrl(name, id) : "";
     if (kind === "live") return liveUrl(name, id);
+    if (kind === "scene") { const leaf = leafSteps([spec])[0]; return leaf ? thumbFor(id, leaf) : ""; }
     return "";
   }
 
@@ -2088,6 +2194,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   function resolve(id, kind, name) {
     const p = panelOf(id);
     if (kind === "black" || kind === "server") return { how: "instant" };
+    if (kind === "scene") {
+      const sc = (state.pscenes[id] || {})[name];
+      return { how: sceneHow(sc && sc.plan), plan: (sc && sc.plan) || null };
+    }
     if (kind === "gif") {
       const row = managedSlots(id).find((s) => s.name === name);
       if (boardGifNames(id).has(name)) return { how: "slot", slot: row || { name: name, unmanaged: true } };
@@ -2113,6 +2223,28 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   }
   const PLAYABLE = ["instant", "native", "stream", "slot"];
   const HOWCLS = { instant: "i", native: "i", slot: "i", stream: "s", install: "n", pending: "n", missing: "x" };
+  /* A nested scene's block reads as its own readiness on this board: ready
+     (streaming when every show in it streams), or what is in the way. */
+  function sceneHow(plan) {
+    if (!plan) return "missing";
+    if (plan.ready) { const hs = planHows(plan); return hs.length && hs.every((h) => h === "stream") ? "stream" : "instant"; }
+    if ((plan.installs || []).length) return "install";
+    if (plan.pending) return "pending";
+    return "missing";
+  }
+  const planHows = (plan) => ((plan && plan.steps) || []).map((x) => (x.how === "scene" ? sceneHow(x.plan) : x.how));
+  /* Every show of a lap with how it plays here: the saved steps and the
+     plan's entries paired position by position, nested plans opened. */
+  function planLeaves(steps, plan) {
+    const out = [], ps = (plan && plan.steps) || [];
+    (steps || []).forEach((st, i) => {
+      const x = ps[i] || {};
+      if (!isNest(st)) { out.push({ st, how: x.how }); return; }
+      const sc = sceneByName(st.name);
+      if (sc && x.plan) planLeaves(sc.steps, x.plan).forEach((y) => out.push(y));
+    });
+    return out;
+  }
 
   /* ------------------------------------------------------------- loads */
 
@@ -2200,9 +2332,26 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (r && r.ok && r.body.scenes && typeof r.body.scenes === "object") state.allScenes = r.body.scenes;
   }
 
+  /* This board's rules, the site and the server's now. A 404 is a server
+     older than schedules: a fact for the Schedule page to say quietly. */
+  async function loadSchedules(id) {
+    const r = await api("/schedules?panel=" + enc(id), null, LIST_TIMEOUT_MS);
+    if (r && r.ok && Array.isArray(r.body.rules)) {
+      state.sched[id] = { rules: r.body.rules, now: r.body.now || null };
+      if (r.body.site && typeof r.body.site === "object") state.site = r.body.site;
+      state.schedError[id] = "";
+      state.schedMissing = false;
+    } else if (r && r.status === 404) {
+      state.schedMissing = true;
+      state.schedError[id] = "";
+    } else {
+      state.schedError[id] = r ? errText(r) : "no reply from the server";
+    }
+  }
+
   /* Everything a board's pages read about it, fetched together. */
   async function loadBoard(id) {
-    await Promise.all([loadShows(id), loadSlots(id), loadPanelScenes(id), loadHealth(id)]);
+    await Promise.all([loadShows(id), loadSlots(id), loadPanelScenes(id), loadHealth(id), loadSchedules(id)]);
   }
 
   /* ------------------------------------------------------------ status */
@@ -2214,18 +2363,20 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const sc = st.scene;
     const run = st.stream;
     return JSON.stringify([st.now && st.now.key, st.slots_at, online(id), st.name,
-      sc && [sc.name, sc.step, sc.of, sc.playing, sc.last_error, sc.skipping, sc.current && sc.current.name],
+      sc && [sc.name, sc.step, sc.of, sc.playing, sc.last_error, sc.skipping, sc.current && sc.current.name, sc.path],
       st.power, run && [run.error, run.kind, run.name], st.firmware, st.wear && st.wear.erases,
-      st.device && st.device.last_seen]);
+      st.device && st.device.last_seen, st.schedule]);
   }
 
   async function refreshStatus() {
     const r = await api("/status", null, STATUS_TIMEOUT_MS);
     if (!r || !r.ok || !r.body.panels) return;
-    const before = {};
+    const before = {}, nextBefore = {};
+    const nextSig = (s) => JSON.stringify((s && s.schedule) || null);
     state.registry.forEach((p) => {
       const s = state.status[p.id];
       before[p.id] = [s && s.now && s.now.key, s && s.slots_at].join("|");
+      nextBefore[p.id] = nextSig(s);
     });
     state.status = r.body.panels;
     syncKnobSheet();
@@ -2237,7 +2388,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       return [s && s.now && s.now.key, s && s.slots_at].join("|") !== before[p.id];
     }).map((p) => p.id);
     const mine = edges.filter((id) => S.home || id === S.board);
-    if (mine.length) await Promise.all(mine.map(loadBoard));
+    /* A rule that fired, or was added or changed elsewhere, moves the
+       board's next run: the Schedule page reads its rules again then. */
+    const ruled = S.home || mine.includes(S.board) || nextSig(state.status[S.board]) === nextBefore[S.board] ? [] : [S.board];
+    if (mine.length || ruled.length) await Promise.all(mine.map(loadBoard).concat(ruled.map(loadSchedules)));
     repaint();
   }
 
@@ -2376,6 +2530,9 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     tune: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/>',
     copy: '<rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/>',
     restart: '<path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3"/><path d="M4.5 4.5v4h4"/>',
+    clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3.2 2"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
+    pin: '<path d="M12 21s-6.5-6.2-6.5-11a6.5 6.5 0 0 1 13 0c0 4.8-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.3"/>',
   };
   const ic = (n, cls) => `<svg class="ic ${cls || ""}" viewBox="0 0 24 24" aria-hidden="true">${I[n]}</svg>`;
   const led = (cls) => `<span class="led ${cls || ""}" aria-hidden="true"></span>`;
@@ -2459,7 +2616,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (!state.booted) html = "";
     else if (S.home) html = homeHTML();
     else if (S.edit !== null) html = editorHTML(id);
-    else html = ({ now: nowHTML, scenes: scenesHTML, onboard: onboardHTML, library: libraryHTML, health: healthHTML })[S.section](id);
+    else html = ({ now: nowHTML, scenes: scenesHTML, onboard: onboardHTML, library: libraryHTML, health: healthHTML, schedule: scheduleHTML })[S.section](id);
     $("view").innerHTML = html;
     state.deferred = false;
     paintSay();
@@ -2543,7 +2700,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const st = state.status[id] || {};
     if (!online(id) && !st.now) return describeLink(id);
     const sc = st.scene;
-    if (sc) return "scene " + (sc.name || "(unsaved)") + " · step " + sc.step + "/" + sc.of + (sc.playing === false ? " · paused" : "");
+    if (sc) {
+      const np = nestPath(sc);
+      return "scene " + (np ? np.names + " · " + np.step + "/" + np.of : (sc.name || "(unsaved)") + " · step " + sc.step + "/" + sc.of) + (sc.playing === false ? " · paused" : "");
+    }
     return describeNow(id);
   }
   const draftName = () => (state.draft && state.draft.name) || (S.edit || "a new scene");
@@ -2633,7 +2793,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       host.innerHTML = `<div class="mini-in" data-go="${hashFor(id, "now")}" role="link" tabindex="0" aria-label="Open Now on ${esc(boardName(id))}">
         ${screen(id, "sm")}
         <div class="mini-txt"><span class="mini-on">${eq(playing)}${led(online(id) ? (playing ? "on pulse" : "amb") : "red")}<span>${online(id) ? (sc ? (playing ? "Scene on " : "Paused on ") : "On ") : "Offline · "}${esc(boardName(id))}</span></span>
-          <b>${esc(sc ? (sc.name || "a scene") : describeNow(id))}</b><small data-scene-line="${id}" data-plain="1">${esc(sc ? sceneText(sc) : describeLink(id))}</small></div>
+          <b>${esc(sc ? sceneLabel(sc) : describeNow(id))}</b><small data-scene-line="${id}" data-plain="1">${esc(sc ? sceneText(sc) : describeLink(id))}</small></div>
         <div class="mini-tl">${pr && pr.steps ? timeline(id, pr.steps, pr.hows, { t: pr.t, cur: pr.i, prog: true, ruler: false, compact: true, live: true }) + `<div class="times"><span data-elapsed="${id}">${mmss(pr.t)}</span><span>${mmss(pr.total)}</span></div>` : ""}</div>
         ${sc ? `<button class="ringbtn" data-a="sceneCmd" data-cmd="${playing ? "pause" : "resume"}" aria-label="${playing ? "Pause" : "Resume"} the scene on ${esc(boardName(id))}">${ring(id, pr ? pr.stepFrac : 0)}${ic(playing ? "pause" : "play")}</button>
           <button class="skipbtn" data-a="sceneCmd" data-cmd="next" aria-label="Next step">${ic("next")}</button>` : ""}</div>`;
@@ -2649,13 +2809,40 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 
   /* ------------------------------------------------------------- scenes */
 
-  /* One line for the scheduler: which scene, where in it, what is on now,
-     how long until the next thing, and what it is passing over. The position
-     is exactly as the server reports it; the name of what is on comes from
-     `current`, never from the saved list (under shuffle they differ). */
+  /* Inside a nested scene the path says where: the scenes from the one that
+     was started down to the one playing, and the step within that innermost
+     one. Null for a flat scene, whose path is its one entry. */
+  function nestPath(sc) {
+    const p = sc && Array.isArray(sc.path) ? sc.path : [];
+    if (p.length < 2) return null;
+    const last = p[p.length - 1];
+    return { names: p.map((x) => x.scene).join(" \u203a "), inner: p.slice(1).map((x) => x.scene).join(" \u203a "),
+      step: Number(last.step) || 0, of: Number(last.of) || 0 };
+  }
+  /* Which saved step of the started scene is playing: path[0] when there is
+     a path (inside a nested block that is the block), else the lap position,
+     which for a flat scene is the same thing. */
+  const rootStep = (sc) => Number(sc && Array.isArray(sc.path) && sc.path.length ? sc.path[0].step : sc && sc.step) || 0;
+  const sceneLabel = (sc) => { const np = nestPath(sc); return np ? np.names : sc.name || "a scene"; };
+  /* "step 2 of 3"; inside a nested scene the inner position, with the place
+     in the whole lap kept beside it. */
+  function sceneStepWords(sc) {
+    const np = nestPath(sc);
+    return np ? np.step + " of " + np.of + " \u00b7 lap " + sc.step + "/" + sc.of : "step " + sc.step + " of " + sc.of;
+  }
+
+  /* One line for the scheduler: which scene, where in it (the nested path
+     when there is one), what is on now, how long until the next thing, and
+     what it is passing over. The position is exactly as the server reports
+     it; the name of what is on comes from `current`, never from the saved
+     list (under shuffle they differ). */
   function sceneText(sc) {
-    const bits = [sc.name ? "scene " + sc.name : "a scene"];
-    if (Number(sc.of) > 0 && Number(sc.step) > 0) bits.push("step " + sc.step + " of " + sc.of);
+    const np = nestPath(sc);
+    const bits = [np ? "scene " + np.names : sc.name ? "scene " + sc.name : "a scene"];
+    if (np) {
+      if (np.of > 0 && np.step > 0) bits.push(np.step + " of " + np.of);
+      if (Number(sc.of) > 0 && Number(sc.step) > 0) bits.push("lap " + sc.step + "/" + sc.of);
+    } else if (Number(sc.of) > 0 && Number(sc.step) > 0) bits.push("step " + sc.step + " of " + sc.of);
     if (sc.current && sc.current.name) bits.push(showTitle(sc.current));
     if (sc.playing === false) {
       bits.push("paused");
@@ -2670,8 +2857,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     return bits.join(" \u00b7 ");
   }
 
-  /* Where the running scene is, in seconds, on the saved order. Shuffle and
-     an unsaved scene have no fixed order, so only the step clock is known. */
+  /* Where the running scene is, in seconds, on the saved order. Shuffle, an
+     unsaved scene and a scene with nested scenes in it (whose lap position
+     says nothing about which pass of a block is on) have no fixed place, so
+     only the step clock is known. */
   function sceneProgress(id) {
     const sc = (state.status[id] || {}).scene;
     if (!sc) return null;
@@ -2681,7 +2870,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const inStep = len && left !== null ? Math.max(0, Math.min(len, len - left)) : 0;
     const out = { sc, left, len, stepFrac: len ? inStep / len : 0, steps: null };
     const saved = sc.name && (state.pscenes[id] || {})[sc.name];
-    if (saved && !sc.shuffle && Array.isArray(saved.steps) && saved.steps.length === Number(sc.of)) {
+    if (saved && !sc.shuffle && Array.isArray(saved.steps) && !saved.steps.some(isNest) && saved.steps.length === Number(sc.of)) {
       const i = Math.max(0, Number(sc.step) - 1);
       out.steps = saved.steps;
       out.hows = ((saved.plan || {}).steps || []).map((x) => x.how);
@@ -2708,8 +2897,9 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (!steps.length || !total) return `<div class="tl"><div class="tl-empty">No steps yet</div></div>`;
     const blocks = steps.map((st, i) => {
       const how = (hows && hows[i]) || resolve(id, st.kind, st.name).how;
-      const t = showTitle(st);
-      return `<span class="blk ${HOWCLS[how] || "i"} ${o.cur != null && i < o.cur ? "done" : ""} ${o.cur === i ? "cur" : ""}" style="flex-grow:${Number(st.seconds) || 1}" title="${i + 1}. ${esc(t)} · ${Number(st.seconds)} s · ${esc(howWords(how))}"><span class="t">${esc(t)}</span><span class="d">${Number(st.seconds)}s</span></span>`;
+      const t = showTitle(st) + (isNest(st) && nestTimes(st) > 1 ? " \u00d7" + nestTimes(st) : "");
+      const secs = stepSeconds(st);
+      return `<span class="blk ${HOWCLS[how] || "i"} ${o.cur != null && i < o.cur ? "done" : ""} ${o.cur === i ? "cur" : ""}" style="flex-grow:${secs || 1}" title="${i + 1}. ${esc(t)} · ${isNest(st) ? "scene, " + clock(secs) : secs + " s"} · ${esc(howWords(how))}"><span class="t">${esc(t)}</span><span class="d">${isNest(st) ? mmss(secs) : secs + "s"}</span></span>`;
     }).join("");
     const p = o.t != null ? Math.min(100, 100 * o.t / total) : null;
     return `<div class="tl ${o.prog ? "prog" : ""} ${o.compact ? "compact" : ""}" data-total="${total}" ${o.live ? `data-tl="${id}"` : ""}><div class="track">${blocks}</div>`
@@ -2747,6 +2937,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       qsa(`[data-left="${id}"]`).forEach((n) => { n.textContent = pr.left === null ? "paused" : mmss(pr.left); });
       qsa(`[data-ring="${id}"]`).forEach((c) => { c.style.strokeDashoffset = c.dataset.c * (1 - pr.stepFrac); });
     });
+    /* A rule's "in 3 h" moves with the clock, not with the poll. */
+    qsa("[data-until]").forEach((n) => { n.textContent = untilWords(n.dataset.until); });
   }
 
   /* --------------------------------------------------------- components */
@@ -2826,7 +3018,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 
   function mosaic(id, steps) {
     const seen = [], keys = [];
-    steps.forEach((st) => { const k = st.kind + ":" + st.name; if (seen.indexOf(k) === -1) { seen.push(k); keys.push(st); } });
+    const leaves = leafSteps(steps);
+    (leaves.length ? leaves : steps).forEach((st) => { const k = st.kind + ":" + st.name; if (seen.indexOf(k) === -1) { seen.push(k); keys.push(st); } });
     const four = keys.slice(0, 4);
     return `<div class="mosaic m${Math.max(1, four.length)}" aria-hidden="true">${four.map((st) => `<span class="mcell">${art(thumbFor(id, st), showTitle(st), "1/1", "fill")}</span>`).join("")}</div>`;
   }
@@ -2835,7 +3028,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   function readyLine(id, sc) {
     const plan = sc.plan || {};
     const steps = plan.steps || [];
-    const streams = steps.filter((x) => x.how === "stream").length;
+    const streams = planLeaves(sc.steps, plan).filter((x) => x.how === "stream").length;
     const wifi = streams ? `<small> · ${plural(streams, "live step")} ${streams === 1 ? "needs" : "need"} Wi-Fi + server</small>` : "";
     if (plan.ready) return `<div class="ready ok">${led("on")}${ic("check")}<span>Ready on this board${wifi}</span></div>`;
     const n = (plan.installs || []).length, known = n - (plan.unknown_sizes || 0);
@@ -2871,7 +3064,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       <div class="bc-body">
         <div class="bc-top"><b class="bc-name">${esc(boardName(id))}</b><span class="bc-model">${esc(p.label)}</span>${led(online(id) ? "on pulse" : "red")}<span class="lbl bc-online">${online(id) ? "online" : "offline"}</span><span class="grow"></span>
           ${sc ? `<button class="hplay" data-a="sceneCmd" data-b="${id}" data-cmd="${playing ? "pause" : "resume"}" aria-label="${playing ? "Pause" : "Resume"} the scene on ${esc(boardName(id))}">${ic(playing ? "pause" : "play")}</button>` : ""}</div>
-        <div class="bc-now">${eq(playing)}<span class="lbl bc-k">${sc ? "scene" : "on"}</span><span class="ell"><b>${esc(sc ? (sc.name || "a scene") : describeNow(id))}</b> <span class="muted">· ${esc(sc ? "step " + sc.step + " of " + sc.of + (sc.current ? " · " + showTitle(sc.current) : "") : describeLink(id))}</span></span></div>
+        <div class="bc-now">${eq(playing)}<span class="lbl bc-k">${sc ? "scene" : "on"}</span><span class="ell"><b>${esc(sc ? sceneLabel(sc) : describeNow(id))}</b> <span class="muted">· ${esc(sc ? sceneStepWords(sc) + (sc.current ? " · " + showTitle(sc.current) : "") : describeLink(id))}</span></span></div>
+        ${nextWords(id) ? `<div class="bc-next">${ic("clock", "xs")}<span class="ell">${esc(nextWords(id))}</span></div>` : ""}
         <div class="stats">
           <div class="stat"><span class="lbl">Slots</span><b class="num">${slotCount(id)}<span class="faint">/${maxFiles(id)}</span></b></div>
           <div class="stat"><span class="lbl">Free</span><b class="num">${fmtKb(freeBytes(id))}</b><span class="minibar ${pct >= 75 ? "hi" : ""}" title="${pct}% full"><i style="width:${pct}%"></i></span></div>
@@ -2930,14 +3124,15 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       <section class="mod np" aria-label="Now playing">
         <div class="mh">${eq(playing)}${led(online(id) ? (playing ? "on pulse" : "amb") : "red")}<span class="lbl">${head}${esc(boardName(id))} · ${esc(describeLink(id))}</span>${sc ? `<span class="lbl num np-step">step ${pad(sc.step)}/${pad(sc.of)}</span>` : ""}</div>
         <div class="mb">
-          <div class="np-meta"><div><h1 class="np-title">${esc(sc ? (sc.name || "a scene") : describeNow(id))}</h1><div class="np-sub">${esc(sc ? describeNow(id) : panelOf(id).label + " · " + describeLink(id))}</div></div>
+          <div class="np-meta"><div><h1 class="np-title">${esc(sc ? sceneLabel(sc) : describeNow(id))}</h1><div class="np-sub">${esc(sc ? describeNow(id) : panelOf(id).label + " · " + describeLink(id))}</div></div>
             ${editable ? `<button class="btn quiet sm" data-go="${hashFor(id, "scenes", sc.name)}">${ic("edit", "s")}Edit</button>` : ""}</div>
           ${sc ? `<p class="sceneline ${sc.last_error ? "bad" : ""}" data-scene-line="${id}">${esc(sceneText(sc))}</p>` : ""}
+          ${nextWords(id) ? `<p class="schedline"><button type="button" data-go="${hashFor(id, "schedule")}">${ic("clock", "xs")}<span>${esc(nextWords(id))}</span></button></p>` : ""}
           ${sayLine(id, "np-say").replace("<p ", "<p data-stream ")}<pre class="trace" data-trace></pre>`;
     if (sc) {
       if (pr && pr.steps) h += timeline(id, pr.steps, pr.hows, { t: pr.t, cur: pr.i, prog: true, ruler: true, live: true });
       h += `<div class="meters">
-            <div class="meter"><span class="lbl">step</span><span class="v">${sc.step}/${sc.of}</span></div>
+            <div class="meter"><span class="lbl">${nestPath(sc) ? "lap step" : "step"}</span><span class="v">${sc.step}/${sc.of}</span></div>
             <div class="meter mid"><span class="lbl">next in</span><span class="v" data-left="${id}">${pr && pr.left !== null ? mmss(pr.left) : "paused"}</span></div>
             <div class="meter"><span class="lbl">${pr && pr.steps ? "length" : "this step"}</span><span class="v">${mmss(pr && pr.steps ? pr.total : (pr ? pr.len : 0))}</span></div></div>
           <div class="controls">
@@ -3055,19 +3250,21 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 
   function sceneCard(id, name, scene) {
     const steps = Array.isArray(scene.steps) ? scene.steps : [];
-    const hows = ((scene.plan || {}).steps || []).map((x) => x.how);
+    const hows = planHows(scene.plan);
     const sc = (state.status[id] || {}).scene;
     const playing = !!sc && sc.name === name, on = playing && sc.playing !== false;
     const runs = [];
     steps.forEach((st, i) => {
-      const k = st.kind + ":" + st.name, last = runs[runs.length - 1];
+      const k = st.kind + ":" + st.name + (isNest(st) ? ":" + nestTimes(st) : ""), last = runs[runs.length - 1];
       if (last && last.k === k) { last.n++; last.i.push(i); } else runs.push({ k, st, n: 1, i: [i] });
     });
     const chips = runs.map((r) => {
       const how = hows[r.i[0]] || "instant", kw = KIND_TAG[r.st.kind], need = !PLAYABLE.includes(how);
-      return `<span class="chip ${need ? "need" : ""} ${playing && r.i.includes(Number(sc.step) - 1) && !sc.shuffle ? "cur" : ""}" title="${esc(howWords(how))}">${kw ? `<span class="k">${kw}</span>` : ""}${esc(showTitle(r.st))}${r.n > 1 ? ` <span class="k">×${r.n}</span>` : ""}${need ? ic("down", "xs") : ""}</span>`;
+      const times = isNest(r.st) && nestTimes(r.st) > 1 ? ` <span class="k">\u00d7${nestTimes(r.st)}</span>` : "";
+      return `<span class="chip ${need ? "need" : ""} ${playing && r.i.includes(rootStep(sc) - 1) && !sc.shuffle ? "cur" : ""}" title="${esc(howWords(how))}">${kw ? `<span class="k">${kw}</span>` : ""}${esc(showTitle(r.st))}${times}${r.n > 1 ? ` <span class="k">×${r.n}</span>` : ""}${need ? ic("down", "xs") : ""}</span>`;
     }).join("");
-    const bits = [plural(steps.length, "step"), fmtDur(totalSeconds(steps))];
+    const bits = [plural(steps.length, "step"), fmtDur(totalSeconds(steps, [name]))];
+    if (steps.some(isNest) && scene.plan && Number(scene.plan.shows)) bits.splice(1, 0, plural(Number(scene.plan.shows), "show"));
     if (scene.loop !== false) bits.push("loop");
     if (scene.shuffle) bits.push("shuffle");
     if (scene.saved_at) bits.push("saved " + ago(scene.saved_at));
@@ -3079,9 +3276,9 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
         <span class="sc-meta num">${playing ? `<span class="sc-pl">▶ playing · </span>` : ""}${esc(bits.join(" · "))}</span></div>
       ${readyLine(id, scene)}
       <button class="playbig" data-a="playScene" data-name="${esc(name)}" aria-label="${on ? "Pause" : playing ? "Resume" : "Play"} ${esc(name)} on ${esc(boardName(id))}">${ic(on ? "pause" : "play")}<span class="pb-l">${on ? "Pause" : playing ? "Resume" : "Play"}</span></button>
-      ${timeline(id, steps, hows, pr && pr.steps ? { t: pr.t, cur: pr.i, live: true } : {})}
+      ${timeline(id, steps, hows, pr && pr.steps ? { t: pr.t, cur: pr.i, live: true } : playing && !sc.shuffle ? { cur: rootStep(sc) - 1 } : {})}
       <div class="chips">${chips}</div>
-      <div class="sc-foot">${playing ? `<span class="nowplaying">${eq(on)} ${on ? "Now playing" : "Paused"} · step ${sc.step}/${sc.of}</span>` : ""}<span class="grow"></span>
+      <div class="sc-foot">${playing ? `<span class="nowplaying">${eq(on)} ${on ? "Now playing" : "Paused"} · ${esc((nestPath(sc) ? nestPath(sc).inner + " " : "") + sceneStepWords(sc))}</span>` : ""}<span class="grow"></span>
         ${infoBtn("scene", name, name)}
         <button class="ibtn" type="button" data-a="dupScene" data-name="${esc(name)}" aria-label="Duplicate ${esc(name)}" title="duplicate">${ic("copy")}</button>
         <button class="ibtn ${isArmed(del) ? "armed" : ""}" type="button" data-a="delScene" data-name="${esc(name)}" aria-label="${isArmed(del) ? "Delete again to confirm" : "Delete " + esc(name)}" title="${isArmed(del) ? "delete again to confirm" : "delete"}">${ic("trash")}</button>
@@ -3436,6 +3633,200 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
           ${powerBtn(id, "sm")}</div></div></section>`;
   }
 
+  /* ------------------------------------------------------------ schedule */
+
+  /* The server's day keys in the week's order, and the sets it is quickest
+     to say in one word. */
+  const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+  const DAY_WORD = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" };
+  const DAY_SETS = { every: DAYS, weekdays: DAYS.slice(0, 5), weekends: DAYS.slice(5) };
+
+  function ruleWhen(w) {
+    w = w || {};
+    if (w.sun) {
+      const off = Math.round(Number(w.offset_minutes) || 0);
+      return (w.sun === "sunrise" ? "Sunrise" : "Sunset") + (off ? (off < 0 ? " \u2212" : " +") + Math.abs(off) + " min" : "");
+    }
+    return String(w.time || "");
+  }
+  function ruleDays(days) {
+    const set = DAYS.filter((d) => (days || []).includes(d));
+    const same = (xs) => xs.length === set.length && xs.every((d) => set.includes(d));
+    if (same(DAY_SETS.every)) return "Every day";
+    if (same(DAY_SETS.weekdays)) return "Weekdays";
+    if (same(DAY_SETS.weekends)) return "Weekends";
+    return set.map((d) => DAY_WORD[d]).join(", ") || "no days";
+  }
+  function ruleAction(a) {
+    a = a || {};
+    if (a.scene) return "Play " + a.scene;
+    if (a.power === "off") return "Turn off";
+    if (a.power === "on") return "Turn on";
+    return "nothing";
+  }
+  const ruleName = (r) => r.label ? "\u201c" + r.label + "\u201d" : "the " + ruleWhen(r.when) + " rule";
+  const findRule = (id, rid) => ((state.sched[id] || {}).rules || []).find((r) => r.id === rid) || null;
+  /* What PUT /schedules/<id> takes: the rule without what the server owns. */
+  const ruleFields = (r) => ({ label: r.label || "", panel: r.panel, when: r.when, days: r.days, action: r.action, enabled: r.enabled !== false });
+
+  /* The server writes every time with the site's own UTC offset, so the
+     wall's clock is the text itself: 21:30 at the wall reads 21:30 here in
+     whatever zone this phone is. Only "today" and "tomorrow" need a clock,
+     and that is now, moved by the same offset. */
+  function siteClock(iso) {
+    const m = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::\d\d(?:\.\d+)?)?(Z|[+-]\d\d:?\d\d)?$/.exec(String(iso || ""));
+    if (!m) return null;
+    const z = m[6] || "Z";
+    const off = z === "Z" ? 0 : (z[0] === "-" ? -1 : 1) * (Number(z.slice(1, 3)) * 60 + Number(z.slice(-2)));
+    return { y: +m[1], mo: +m[2], d: +m[3], hm: m[4] + ":" + m[5], off };
+  }
+  function siteDay(iso) {
+    const c = siteClock(iso);
+    if (!c) return "";
+    const now = new Date(Date.now() + c.off * 60000);
+    const then = Date.UTC(c.y, c.mo - 1, c.d);
+    const dd = Math.round((then - Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())) / 86400000);
+    if (dd === 0) return "today";
+    if (dd === 1) return "tomorrow";
+    if (dd === -1) return "yesterday";
+    return new Date(then).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
+  }
+  const siteWhen = (iso) => { const c = siteClock(iso); return c ? siteDay(iso) + " " + c.hm : ""; };
+  function untilWords(iso) {
+    const t = Date.parse(iso || "");
+    if (!isFinite(t)) return "";
+    const s = (t - Date.now()) / 1000;
+    if (s < 0) return ago(iso);
+    return s < 60 ? "in under a minute" : "in " + fmtDur(s < 3600 ? Math.round(s / 60) * 60 : s);
+  }
+  /* The next thing a rule will do to this board, from /status, as one line. */
+  function nextWords(id) {
+    const n = ((state.status[id] || {}).schedule || {}).next;
+    const c = n && siteClock(n.at);
+    if (!c) return "";
+    const day = siteDay(n.at);
+    return "next: " + ruleAction(n.action) + " at " + c.hm + (day === "today" ? "" : " " + day);
+  }
+
+  function scheduleHTML(id) {
+    const M = modelWord(modelOf(id)), data = state.sched[id], s = state.site || {};
+    let h = pageHead("Schedule", "Schedule", `What ${esc(boardName(id))} plays, or whether it is on, at times of day · times are the wall's`,
+      state.schedMissing ? "" : `<button class="btn" data-a="ruleNew">${ic("plus", "s")}New rule</button>`) + sayLine(id);
+    if (state.schedMissing) {
+      return h + `<p class="note">This server has no schedules \u2014 it is older than them, so a rule cannot be saved to it.</p>`;
+    }
+    if (!data && state.schedError[id]) {
+      return h + `<p class="note bad">The schedule could not be read: ${esc(state.schedError[id])}</p>
+        <div class="rowbtns"><button class="btn sm" data-a="reloadSched">Try again</button></div>`;
+    }
+    if (!data) return h + `<p class="note">reading the schedule \u2026</p>`;
+    h += siteCardHTML(id);
+    const rules = data.rules || [];
+    if (!rules.length) {
+      return h + `<div class="empty-hero"><h3>Nothing scheduled for ${esc(boardName(id))}</h3>
+        <p>A rule plays one of the ${M} scenes, or turns ${esc(boardName(id))} off or on, at a time of day or around sunrise and sunset \u2014 every day, or on the days you pick.</p>
+        <button class="btn solid" data-a="ruleNew">${ic("plus", "s")}New rule</button></div>`;
+    }
+    return h + `<section class="mod"><div class="mh"><span class="lbl">Rules</span><span class="grow"></span><span class="lbl num">${plural(rules.length, "rule")}${s.tz ? " · " + esc(s.tz) : ""}</span></div>
+      <div class="mb">${rules.map((r) => ruleRow(id, r)).join("")}</div></section>`;
+  }
+
+  function ruleRow(id, r) {
+    const w = r.when || {}, on = r.enabled !== false, last = r.last;
+    const lastCls = last ? (last.result === "error" ? "bad" : last.result === "missed" ? "warn" : "") : "";
+    const next = !on ? "off" : r.next_at ? `next <span data-until="${esc(r.next_at)}">${esc(untilWords(r.next_at))}</span> · ${esc(siteWhen(r.next_at))}` : "no next run";
+    return `<div class="hrow rule ${on ? "" : "off"}">
+      <span class="hico ${w.sun ? "sun" : ""}">${ic(w.sun ? "sun" : "clock")}</span>
+      <button class="txt" type="button" data-a="ruleEdit" data-id="${esc(r.id)}" aria-label="Edit ${esc(ruleName(r))}">
+        <b>${esc(ruleWhen(w))} · ${esc(ruleDays(r.days))} · ${esc(ruleAction(r.action))}</b>
+        <small>${r.label ? esc(r.label) + " · " : ""}${next}</small>
+        ${last ? `<small class="r-last ${lastCls}">last: ${esc(last.result)} · ${esc(siteWhen(last.at))}${last.detail ? " · " + esc(last.detail) : ""}</small>` : ""}</button>
+      <span class="racts"><button class="tog mini" type="button" role="switch" aria-checked="${on}" data-a="ruleTog" data-id="${esc(r.id)}" aria-label="${esc(ruleName(r))} is ${on ? "on" : "off"}" ${state.busy["rule:" + r.id] ? "disabled" : ""}><span class="tk"></span></button></span>
+    </div>`;
+  }
+
+  /* Where the wall is and which clock it keeps. The fields being typed live
+     in state.siteForm, so a poll's repaint cannot take them back. */
+  const browserTz = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) { return ""; } };
+  function siteFormFrom(s) {
+    return { lat: s.lat == null ? "" : String(s.lat), lon: s.lon == null ? "" : String(s.lon),
+      tz: s.tz_from === "site" && s.tz ? s.tz : browserTz() || s.tz || "" };
+  }
+  const located = () => !!state.site && state.site.lat != null && state.site.lon != null;
+
+  function siteCardHTML(id) {
+    const s = state.site || {}, f = state.siteForm || siteFormFrom(s), sun = s.sun;
+    const rise = sun && siteClock(sun.sunrise), set = sun && siteClock(sun.sunset);
+    const tzNote = s.tz_from === "site" || !s.tz ? "" : `The server keeps ${s.tz} (${s.tz_from === "env" ? "from its environment" : "its default"}) until a zone is saved here.`;
+    return `<section class="mod site"><div class="mh"><span class="lbl">Site</span><span class="grow"></span><span class="lbl">${located() ? "location set" : "no location"}</span></div>
+      <div class="mb"><p class="hint">Where the wall is, for sunrise and sunset, and the time zone every rule runs on. Kept on the server only.</p>
+        <div class="frow">
+          <label class="field"><span>Latitude</span><input type="text" inputmode="decimal" data-in="siteLat" value="${esc(f.lat)}" placeholder="41.88" aria-label="Latitude" data-enter="saveSite"></label>
+          <label class="field"><span>Longitude</span><input type="text" inputmode="decimal" data-in="siteLon" value="${esc(f.lon)}" placeholder="-87.63" aria-label="Longitude" data-enter="saveSite"></label>
+          <button class="btn" type="button" data-a="geo">${ic("pin", "s")}Use this device's location</button></div>
+        <label class="field"><span>Time zone</span><input type="text" data-in="siteTz" value="${esc(f.tz)}" placeholder="America/Chicago" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="Time zone" data-enter="saveSite">${tzNote ? `<small>${esc(tzNote)}</small>` : ""}</label>
+        ${rise && set ? `<dl class="kv"><div><dt>Sunrise</dt><dd>${esc(rise.hm)}<small>${esc(siteDay(sun.sunrise))}</small></dd></div><div><dt>Sunset</dt><dd>${esc(set.hm)}<small>${esc(siteDay(sun.sunset))}</small></dd></div></dl>`
+          : `<p class="note">${located() ? "No sunrise or sunset there today (polar day or night)." : "Set the location to use sunrise and sunset in rules."}</p>`}
+        <div class="rowbtns"><button class="btn solid sm" data-a="saveSite">${ic("check", "s")}Save site</button>${state.siteForm ? `<button class="btn quiet sm" data-a="resetSite">Undo changes</button>` : ""}</div></div></section>`;
+  }
+
+  /* The device's own position, cut to two decimals (about a kilometre)
+     before it goes anywhere. A browser shares it only on https or
+     localhost, and only when allowed; every refusal says to type it. */
+  function useDeviceLocation(id) {
+    if (!window.isSecureContext) { said(id, "this page is not on https, so the browser will not share its location \u2014 type the numbers instead", true); return; }
+    if (!navigator.geolocation) { said(id, "this browser cannot share a location \u2014 type the numbers instead", true); return; }
+    said(id, "asking this device where it is \u2026");
+    navigator.geolocation.getCurrentPosition((pos) => {
+      const r2 = (x) => String(Math.round(x * 100) / 100);
+      state.siteForm = Object.assign(state.siteForm || siteFormFrom(state.site || {}), { lat: r2(pos.coords.latitude), lon: r2(pos.coords.longitude) });
+      said(id, "location filled in to two decimals \u2014 Save site to keep it");
+      rerenderKeepFocus();
+    }, (err) => {
+      const why = err && err.code === 1 ? "location permission was denied" : err && err.code === 3 ? "the device took too long to find itself" : "this device could not find its location";
+      said(id, why + " \u2014 type the numbers instead", true);
+    }, { enableHighAccuracy: false, timeout: 15000, maximumAge: 600000 });
+  }
+
+  async function saveSite(id) {
+    const f = state.siteForm || siteFormFrom(state.site || {});
+    const lt = String(f.lat).trim(), ln = String(f.lon).trim(), tz = String(f.tz).trim();
+    if (!lt !== !ln) { said(id, "latitude and longitude go together: give both, or clear both", true); return; }
+    const lat = lt ? Number(lt) : null, lon = ln ? Number(ln) : null;
+    if (lt && !(isFinite(lat) && lat >= -90 && lat <= 90)) { said(id, "latitude is a number from -90 to 90", true); return; }
+    if (ln && !(isFinite(lon) && lon >= -180 && lon <= 180)) { said(id, "longitude is a number from -180 to 180", true); return; }
+    said(id, "saving the site \u2026");
+    const r = await putJson("/site", { lat, lon, tz: tz || null }, LIST_TIMEOUT_MS);
+    if (!r) { said(id, "no reply from the server; the site did not change", true); return; }
+    if (r.status === 404) { state.schedMissing = true; said(id, "this server has no schedules \u2014 it is older than them", true); rerenderKeepFocus(); return; }
+    if (!r.ok) { said(id, errText(r), true); return; }
+    state.site = r.body;
+    state.siteForm = null;
+    const sun = r.body.sun, rise = sun && siteClock(sun.sunrise), set = sun && siteClock(sun.sunset);
+    said(id, "saved the site" + (rise && set ? " \u00b7 sunrise " + rise.hm + ", sunset " + set.hm : ""));
+    /* A new zone or place moves every next run. */
+    await loadSchedules(id);
+    rerenderKeepFocus();
+  }
+
+  /* The switch moves under the finger; a refusal puts it back. */
+  async function toggleRule(id, rid) {
+    const rule = findRule(id, rid), lock = "rule:" + rid;
+    if (!rule || state.busy[lock]) return;
+    const body = Object.assign(ruleFields(rule), { enabled: rule.enabled === false });
+    state.busy[lock] = true;
+    rule.enabled = body.enabled;
+    rerenderKeepFocus();
+    const r = await putJson("/schedules/" + enc(rid), body, LIST_TIMEOUT_MS);
+    state.busy[lock] = false;
+    if (!r || !r.ok) {
+      rule.enabled = !body.enabled;
+      said(id, r ? errText(r) : "no reply from the server; the rule did not change", true);
+    } else said(id, (body.enabled ? "turned on " : "turned off ") + ruleName(rule));
+    await loadSchedules(id);
+    rerenderKeepFocus();
+  }
+
   /* -------------------------------------------------------------- editor */
 
   /* Editing works on a copy: nothing moves until it is saved. The draft
@@ -3448,7 +3839,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     state.draft = {
       for: key, board: id, model: modelOf(id),
       name: key || "",
-      steps: scene ? (scene.steps || []).map((st) => ({ kind: st.kind, name: st.name,
+      steps: scene ? (scene.steps || []).map((st) => isNest(st) ? { kind: "scene", name: st.name, times: nestTimes(st) } : ({ kind: st.kind, name: st.name,
         knobs: st.knobs && Object.keys(st.knobs).length ? Object.assign({}, st.knobs) : null,
         seconds: Number(st.seconds) || DEFAULT_STEP_S })) : [],
       /* An absent loop is the scheduler's own default of looping. */
@@ -3473,7 +3864,15 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     let skipped = 0;
     steps.forEach((st) => {
       const r = resolve(id, st.kind, st.name);
-      if (r.how === "install") {
+      /* A nested scene brings its own installs, already counted once each
+         by the server; they merge with this scene's by source. */
+      if (isNest(st)) {
+        ((r.plan && r.plan.installs) || []).forEach((x) => {
+          const k = x.source.kind + ":" + x.source.name;
+          if (!seen.has(k)) seen.set(k, { how: "install", bytes: x.bytes || null });
+        });
+        if (!PLAYABLE.includes(r.how)) skipped++;
+      } else if (r.how === "install") {
         skipped++;
         const k = st.kind + ":" + st.name;
         if (!seen.has(k)) seen.set(k, r);
@@ -3484,6 +3883,16 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   }
 
   function costOf(id, st, r) {
+    if (isNest(st)) {
+      const plan = r.plan;
+      if (!plan) return ["n", "warn", `No ${modelWord(modelOf(id))} scene called ${st.name} \u00b7 skipped when it plays`];
+      if (r.how === "instant") return ["i", "check", "Ready on " + boardName(id)];
+      if (r.how === "stream") return ["s", "live", "Streams from the server \u00b7 needs Wi-Fi + server"];
+      const n = (plan.installs || []).length;
+      if (n) return ["n", "down", `${plural(n, "install")} for ${boardName(id)}${plan.install_bytes ? " \u00b7 " + fmtKb(plan.install_bytes) : ""}`];
+      if (plan.pending) return ["n", "down", plan.pending + " waiting for the board to fetch"];
+      return ["n", "warn", (plan.missing || 0) + " not on this board \u00b7 skipped when it plays"];
+    }
     if (r.how === "slot") return ["i", "bolt", `Slot · ${r.slot.bytes ? fmtKb(r.slot.bytes) + " · " : ""}instant`];
     if (r.how === "native") return ["i", "bolt", "Native effect · instant"];
     if (r.how === "instant") return ["i", "bolt", "Instant"];
@@ -3494,6 +3903,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   }
 
   function stepRow(id, st, i, n) {
+    if (isNest(st)) return nestRow(id, st, i, n);
     const r = resolve(id, st.kind, st.name), [cc, icn, cost] = costOf(id, st, r), t = esc(showTitle(st)), kw = KIND_TAG[st.kind];
     const lim = state.limits;
     const extra = [knobWords(st)].filter(Boolean).join(" · ");
@@ -3515,6 +3925,36 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     </li>`;
   }
 
+  /* A nested scene is one row: its name, how many passes, the length of them
+     all, and its own steps read-only under it. No seconds field (its steps
+     keep their own) and nothing to tune. `open` is the page's, never saved. */
+  function nestRow(id, st, i, n) {
+    const sc = (state.pscenes[id] || {})[st.name], t = esc(st.name), inner = sc ? sc.steps || [] : [];
+    const r = resolve(id, "scene", st.name), [cc, icn, cost] = costOf(id, st, r);
+    const max = Number(state.limits.max_times) || SCENE_LIMITS.max_times, times = nestTimes(st);
+    const pass = totalSeconds(inner, [st.name]);
+    return `<li class="step nest ${PLAYABLE.includes(r.how) ? "" : "need"}" data-i="${i}">
+      <button class="grip" type="button" data-grip="${i}" aria-label="Reorder ${t}, step ${i + 1} of ${n}" aria-describedby="reorderHelp">${ic("grip")}</button>
+      <span class="idx num" aria-hidden="true">${pad(i + 1)}</span>
+      ${art(thumbFor(id, st), st.name, panelAr(id))}
+      <div class="step-main">
+        <div class="txt"><b>${ic("scenes")} ${t}</b><small class="cost ${cc}">${ic(icn)}<span><strong class="num">${clock(pass * times)}</strong>${times > 1 ? " (" + times + " \u00d7 " + clock(pass) + ")" : ""} · scene · ${plural(inner.length, "step")} · ${esc(cost)}</span></small></div>
+        <div class="step-ctl">
+          <span class="secs times"><button type="button" data-a="times" data-i="${i}" data-d="-1" aria-label="One pass fewer of ${t}">${ic("minus")}</button><span class="u">\u00d7</span><input type="number" min="1" max="${max}" step="1" inputmode="numeric" value="${times}" data-in="times" data-i="${i}" aria-label="Times through ${t}, step ${i + 1}" title="1 to ${max} passes"><button type="button" data-a="times" data-i="${i}" data-d="1" aria-label="One pass more of ${t}">${ic("plus")}</button></span>
+          <span class="grow"></span>
+          <button class="step-more" type="button" data-a="nestOpen" data-i="${i}" aria-expanded="${!!st.open}" aria-label="${st.open ? "Hide" : "Show"} the steps of ${t}" title="${st.open ? "hide" : "show"} its steps">${ic("chevD")}</button>
+          <button class="rm" type="button" data-a="rmStep" data-i="${i}" aria-label="Remove ${t}, step ${i + 1}">${ic("x")}</button>
+        </div>
+      </div>
+      <span class="mv"><button class="mvb" type="button" data-a="mvStep" data-i="${i}" data-d="-1" aria-label="Move ${t} up" ${i === 0 ? "disabled" : ""}>${ic("up")}</button><button class="mvb" type="button" data-a="mvStep" data-i="${i}" data-d="1" aria-label="Move ${t} down" ${i === n - 1 ? "disabled" : ""}>${ic("dn")}</button></span>
+      ${st.open ? nestList(inner, st.name) : ""}
+    </li>`;
+  }
+  function nestList(steps, name) {
+    if (!steps.length) return `<ol class="nest-list"><li><b>No saved steps \u2014 ${esc(name)} is not a scene of this model</b></li></ol>`;
+    return `<ol class="nest-list" aria-label="Steps of ${esc(name)}">${steps.map((x, j) => `<li><span class="idx num">${pad(j + 1)}</span><b>${isNest(x) ? ic("scenes") + " " : ""}${esc(showTitle(x))}${isNest(x) && nestTimes(x) > 1 ? " \u00d7" + nestTimes(x) : ""}</b><span class="num">${clock(stepSeconds(x, [name]))}</span></li>`).join("")}</ol>`;
+  }
+
   /* The tuning a step carries: enough to tell two steps of one thing apart.
      An event fires as the step starts, so it reads as one and comes first. */
   function knobWords(spec) {
@@ -3530,7 +3970,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (S.edit && !(state.pscenes[id] || {})[S.edit] && !(state.draft && state.draft.for === S.edit)) {
       return `<div class="empty-hero"><h3>No scene called “${esc(S.edit)}” for ${modelWord(modelOf(id))}</h3><p>It may have been renamed or deleted.</p><button class="btn solid" data-go="${hashFor(id, "scenes")}">Back to Scenes</button></div>`;
     }
-    const d = ensureDraft(id), n = d.steps.length, total = totalSeconds(d.steps), need = draftNeeds(id, d.steps), M = modelWord(d.model);
+    const d = ensureDraft(id), n = d.steps.length, total = totalSeconds(d.steps, d.for ? [d.for] : []), need = draftNeeds(id, d.steps), M = modelWord(d.model);
     const tog = (k, label) => `<button type="button" class="tog" role="switch" aria-checked="${d[k]}" data-a="tog" data-k="${k}"><span>${label}</span><span class="tk"></span></button>`;
     const sum = need.n ? `${plural(need.n, "install")} for ${esc(boardName(id))}${need.bytes ? " · " + fmtKb(need.bytes) : ""}${need.unknown ? " · +" + need.unknown + " rendered on install" : ""}`
       : n ? `Everything is on ${esc(boardName(id))}` : "No steps yet";
@@ -3695,9 +4135,13 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (!d) return false;
     const cap = Number(state.limits.max_steps) || SCENE_LIMITS.max_steps;
     if (d.steps.length >= cap) { draftSaid("a scene holds at most " + cap + " shows", true); return false; }
-    const k = knobs && Object.keys(knobs).length ? Object.assign({}, knobs) : null;
-    d.steps.push({ kind: spec.kind, name: spec.name, knobs: k,
-      seconds: Math.max(DEFAULT_STEP_S, Number(state.limits.step_min_seconds) || 0) });
+    if (isNest(spec)) {
+      d.steps.push({ kind: "scene", name: spec.name, times: 1 });
+    } else {
+      const k = knobs && Object.keys(knobs).length ? Object.assign({}, knobs) : null;
+      d.steps.push({ kind: spec.kind, name: spec.name, knobs: k,
+        seconds: Math.max(DEFAULT_STEP_S, Number(state.limits.step_min_seconds) || 0) });
+    }
     draftSaid(showTitle(spec) + " added as step " + d.steps.length, false);
     return true;
   }
@@ -3709,7 +4153,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const lim = state.limits;
     if (!SCENE_NAME_RE.test(name)) { draftSaid("1-48 characters: letters, digits, space, . _ -", true); return; }
     if (!d.steps.length) { draftSaid("a scene with no shows has nothing to run", true); return; }
-    const bad = d.steps.findIndex((st) => { const n = Number(st.seconds); return !isFinite(n) || n < lim.step_min_seconds || n > lim.step_max_seconds; });
+    /* A nested scene has no seconds of its own: its steps keep theirs. */
+    const bad = d.steps.findIndex((st) => { if (isNest(st)) return false; const n = Number(st.seconds); return !isFinite(n) || n < lim.step_min_seconds || n > lim.step_max_seconds; });
     if (bad !== -1) {
       draftSaid("step " + (bad + 1) + " (" + showWords(d.steps[bad]) + ") is held for at least "
         + clock(lim.step_min_seconds) + " and at most " + clock(lim.step_max_seconds), true);
@@ -3720,11 +4165,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     d.name = name;
     draftSaid("saving " + name + " \u2026", false);
     const body = {
-      steps: d.steps.map((st) => {
-        const step = { kind: st.kind, name: st.name, seconds: Number(st.seconds) };
-        if (st.knobs && Object.keys(st.knobs).length) step.knobs = st.knobs;
-        return step;
-      }),
+      steps: d.steps.map(stepBody),
       loop: !!d.loop, shuffle: !!d.shuffle, model: d.model,
     };
     const r = await api("/scenes/" + enc(name), { method: "PUT", headers: { "Content-Type": "application/json" },
@@ -3750,6 +4191,15 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (sc && sc.plan && (sc.plan.installs || []).length) openSheet("play", { id, name, mode: "install" });
   }
 
+  /* A step as PUT /scenes takes it: a nested scene is its name and passes,
+     anything else its show, seconds and tuning. */
+  function stepBody(st) {
+    if (isNest(st)) return { kind: "scene", name: st.name, times: nestTimes(st) };
+    const step = { kind: st.kind, name: st.name, seconds: Number(st.seconds) };
+    if (st.knobs && Object.keys(st.knobs).length) step.knobs = st.knobs;
+    return step;
+  }
+
   /* The first free "NAME copy", "NAME copy 2", … cut to 48 characters. */
   function copyName(name) {
     for (let n = 1; ; n++) {
@@ -3764,11 +4214,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (!scene) return;
     const copy = copyName(name);
     const body = {
-      steps: (scene.steps || []).map((st) => {
-        const step = { kind: st.kind, name: st.name, seconds: Number(st.seconds) };
-        if (st.knobs && Object.keys(st.knobs).length) step.knobs = st.knobs;
-        return step;
-      }),
+      steps: (scene.steps || []).map(stepBody),
       loop: scene.loop !== false, shuffle: !!scene.shuffle, model: scene.model || modelOf(id),
     };
     said(id, "copying " + name + " \u2026");
@@ -4105,7 +4551,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const sel = a && focusSig && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd] : null;
     sh.dataset.kind = k;
     sh.className = "sheet" + (S.sheet.phase === "run" ? " flowing" : "");
-    sh.innerHTML = `<div class="grab"></div>` + ({ switcher: switcherHTML, appearance: appearanceSheetHTML, install: installHTML, play: playHTML, picker: pickerHTML })[k](S.sheet);
+    sh.innerHTML = `<div class="grab"></div>` + ({ switcher: switcherHTML, appearance: appearanceSheetHTML, install: installHTML, play: playHTML, picker: pickerHTML, rule: ruleHTML })[k](S.sheet);
     sh.hidden = false;
     $("scrim").hidden = false;
     sh.scrollTop = keep ? y : 0;
@@ -4398,7 +4844,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     sh.items = (plan ? plan.installs || [] : []).map((x) => {
       const name = freeSlotName(sh.id, x.source.name, taken);
       taken.push(name);
-      const step = (scene.steps || []).find((st) => st.kind === x.source.kind && st.name === x.source.name);
+      const step = leafSteps(scene.steps).find((st) => st.kind === x.source.kind && st.name === x.source.name);
       const body = { name: name };
       body[x.source.kind] = x.source.name;
       if (x.source.kind === "pattern" && step && step.knobs && step.knobs.text) body.knobs = { text: step.knobs.text, bg: step.knobs.bg || "plasma" };
@@ -4421,9 +4867,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 
   function playHTML(sh) {
     const id = sh.id, NM = esc(boardName(id)), scene = (state.pscenes[id] || {})[sh.name] || {}, plan = scene.plan || {};
-    const steps = scene.steps || [], hows = (plan.steps || []).map((x) => x.how);
+    const steps = scene.steps || [], hows = planHows(plan);
     const items = sh.items || [];
-    const n = items.length, skips = steps.length - (plan.playable || 0);
+    /* Counted in shows, so a nested scene's own steps count as theirs. */
+    const n = items.length, skips = (Number(plan.shows) || steps.length) - (plan.playable || 0);
     const quoted = items.every((it) => it.quote);
     const total = items.reduce((a, it) => a + (it.quote ? it.quote.bytes : (it.bytes || 0)), 0);
     const free0 = freeBytes(id), freeAfter = free0 - total;
@@ -4432,7 +4879,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const erases = items.reduce((a, it) => a + (it.quote ? it.quote.wear.erases : 10), 0);
     const fits = quoted && slotsAfter <= max && freeAfter >= 0 && items.every((it) => it.quote.bytes <= cap);
     const readyKeys = [];
-    steps.forEach((st, i) => { const k = st.kind + ":" + st.name; if (PLAYABLE.includes(hows[i]) && !readyKeys.some((x) => x[0] === k)) readyKeys.push([k, st, hows[i]]); });
+    planLeaves(steps, plan).forEach(({ st, how }) => { const k = st.kind + ":" + st.name; if (PLAYABLE.includes(how) && !readyKeys.some((x) => x[0] === k)) readyKeys.push([k, st, how]); });
     const install = sh.mode === "install";
     let h = sheetHead(install ? `Install on ${NM}` : `Play on ${NM}`, esc(sh.name),
       n ? `${plural(n, "item")} ${n === 1 ? "isn't" : "aren't"} on ${NM} yet.${readyKeys.length ? " Everything else is ready:" : ""}` : `Everything this scene needs is on ${NM}${skips ? ", except " + plural(skips, "step") + " it cannot play" : ""}.`);
@@ -4552,30 +4999,171 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       if ((spec.kind === "pattern" || spec.kind === "stream") && spec.name === "text" && !(spec.knobs && spec.knobs.text)) return false;
       return shows.some((s) => s.kind === spec.kind && s.name === spec.name);
     }).map((name) => ({ spec: { kind: presets[name].kind, name: presets[name].name }, knobs: presets[name].knobs || null, preset: name, right: "preset", sub: presetMeta(presets[name]) }));
-    return { onb, live, lib, pre };
+    /* This model's other scenes, to play through as one step. Never the one
+       being edited, and one that already plays it is shown but refused: it
+       would be a loop the server turns down anyway. */
+    const self = state.draft ? state.draft.for : "", mine = state.pscenes[id] || {};
+    const scn = Object.keys(mine).sort().filter((n) => n !== self).map((n) => {
+      const sc = mine[n], loops = !!self && usesScene(n, self), plan = sc.plan;
+      const how = sceneHow(plan), ready = how === "instant" || how === "stream";
+      return { spec: { kind: "scene", name: n }, loops, square: false, right: clock(totalSeconds(sc.steps, [n])),
+        sub: "scene · " + plural((sc.steps || []).length, "step") + " · " + (loops ? "plays this scene, so it cannot go inside it"
+          : ready ? "ready here" : plan && (plan.installs || []).length ? plural(plan.installs.length, "install") + " here" : "partly here") };
+    });
+    return { onb, live, lib, pre, scn };
   }
 
   function pickerHTML(sh) {
     const id = sh.id, e = pickerEntries(id), d = state.draft;
-    sh.rows = [].concat(e.onb, e.live, e.lib, e.pre);
+    sh.rows = [].concat(e.onb, e.live, e.lib, e.pre, e.scn);
     const count = (spec) => d ? d.steps.filter((st) => st.kind === spec.kind && st.name === spec.name).length : 0;
     let idx = 0;
     const row = (x) => {
       const i = idx++, t = x.preset || showTitle(x.spec), n = count(x.spec);
       const tunable = knobSpecs(id, x.spec).length;
-      return `<div class="prow-wrap" style="display:flex;align-items:center;gap:6px" data-t="${esc((t + " " + x.sub).toLowerCase())}"><button class="prow" data-a="pick" data-p="${i}">${art(x.thumb || thumbFor(id, x.preset ? Object.assign({}, x.spec, { knobs: x.knobs }) : Object.assign({ values: x.values }, x.spec)), t, x.square ? "1/1" : panelAr(id))}<span class="txt"><b>${esc(t)}</b><small>${n ? `<b>in scene ×${n}</b> · ` : ""}${esc(x.sub)}</small></span><span class="right">${x.right}</span></button>
+      return `<div class="prow-wrap" style="display:flex;align-items:center;gap:6px" data-t="${esc((t + " " + x.sub).toLowerCase())}"><button class="prow" data-a="pick" data-p="${i}" ${x.loops ? "disabled" : ""}>${art(x.thumb || thumbFor(id, x.preset ? Object.assign({}, x.spec, { knobs: x.knobs }) : Object.assign({ values: x.values }, x.spec)), t, x.square ? "1/1" : panelAr(id))}<span class="txt"><b>${esc(t)}</b><small>${n ? `<b>in scene ×${n}</b> · ` : ""}${esc(x.sub)}</small></span><span class="right">${x.right}</span></button>
         ${x.script ? scriptTag() : ""}${tunable && !x.preset ? `<button class="ibtn" type="button" data-a="pickTune" data-p="${i}" aria-label="Tune ${esc(t)}, then add" title="tune, then add">${ic("tune")}</button>` : ""}</div>`;
     };
     const textNote = showsOf(id).some((s) => (s.kind === "pattern" || s.kind === "stream") && s.name === "text")
       ? `<p class="fine">To add text, choose a preset carrying its words; a bare text pattern has nowhere here to type them.</p>` : "";
     return sheetHead(esc(d ? d.name || "a new scene" : ""), "Add step", `Ordered by cost on ${esc(boardName(id))}: instant first, flash writes last.`)
       + `<label class="search">${ic("search", "s")}<input data-in="pickq" placeholder="Search" aria-label="Search steps" autocomplete="off"></label>
-      <div class="pk-jump"><button class="btn quiet sm" data-a="jump" data-to="pk-onb">${ic("bolt", "xs")}On this board · ${e.onb.length}</button>${e.live.length ? `<button class="btn quiet sm" data-a="jump" data-to="pk-live">${ic("live", "xs")}Live · ${e.live.length}</button>` : ""}<button class="btn quiet sm" data-a="jump" data-to="pk-lib">${ic("down", "xs")}Library · ${e.lib.length}</button>${e.pre.length ? `<button class="btn quiet sm" data-a="jump" data-to="pk-pre">Presets · ${e.pre.length}</button>` : ""}</div>
+      <div class="pk-jump"><button class="btn quiet sm" data-a="jump" data-to="pk-onb">${ic("bolt", "xs")}On this board · ${e.onb.length}</button>${e.live.length ? `<button class="btn quiet sm" data-a="jump" data-to="pk-live">${ic("live", "xs")}Live · ${e.live.length}</button>` : ""}<button class="btn quiet sm" data-a="jump" data-to="pk-lib">${ic("down", "xs")}Library · ${e.lib.length}</button>${e.pre.length ? `<button class="btn quiet sm" data-a="jump" data-to="pk-pre">Presets · ${e.pre.length}</button>` : ""}${e.scn.length ? `<button class="btn quiet sm" data-a="jump" data-to="pk-scn">${ic("scenes", "xs")}Scenes · ${e.scn.length}</button>` : ""}</div>
       <div class="sh-sec" id="pk-onb"><h3>On this board <span class="tag on">${ic("bolt", "xs")}instant</span></h3><p class="why">Already on ${esc(boardName(id))}. No writes.</p>${e.onb.map(row).join("") || `<p class="note">${esc(boardName(id))} has not reported what it holds.</p>`}</div>
       ${e.live.length ? `<div class="sh-sec" id="pk-live"><h3>Live from server <span class="tag ok">${ic("live", "xs")}0 writes</span></h3><p class="why">Streams while the server and Wi-Fi are up; counts as ready.</p>${e.live.map(row).join("")}</div>` : ""}
       <div class="sh-sec" id="pk-lib"><h3>Library · needs install <span class="tag caution">${ic("down", "xs")}flash write</span></h3><p class="why">Installed to a slot when you save or play; until then the scene passes over it here.</p>${e.lib.map(row).join("") || `<p class="note">Everything in the library is already on ${esc(boardName(id))}.</p>`}</div>
       ${e.pre.length ? `<div class="sh-sec" id="pk-pre"><h3>Presets</h3><p class="why">A preset's show with its saved tuning.</p>${e.pre.map(row).join("")}</div>` : ""}
+      ${e.scn.length ? `<div class="sh-sec" id="pk-scn"><h3>Scenes <span class="tag">${ic("scenes", "xs")}played through</span></h3><p class="why">Another ${modelWord(modelOf(id))} scene as one step, as many times as you set. Editing it changes this one too.</p>${e.scn.map(row).join("")}</div>` : ""}
       ${textNote}`;
+  }
+
+  /* ---------------------------------------------------------- rule sheet */
+
+  function openRule(id, rule) {
+    const w = (rule && rule.when) || {}, a = (rule && rule.action) || {};
+    const scenes = Object.keys(state.pscenes[id] || {}).sort();
+    openSheet("rule", { id, rule: rule || null, msg: "", bad: false, busy: false, form: {
+      label: rule ? rule.label || "" : "",
+      mode: w.sun ? "sun" : "time", time: w.time || "21:00", sun: w.sun || "sunset", offset: String(Math.round(Number(w.offset_minutes) || 0)),
+      days: rule ? DAYS.filter((d) => (rule.days || []).includes(d)) : DAYS.slice(),
+      action: a.scene ? "scene:" + a.scene : a.power ? "power:" + a.power : scenes.length ? "scene:" + scenes[0] : "power:off",
+      enabled: rule ? rule.enabled !== false : true,
+    } });
+  }
+
+  function ruleHTML(sh) {
+    const id = sh.id, f = sh.form, M = modelWord(modelOf(id)), here = located();
+    const scenes = Object.keys(state.pscenes[id] || {}).sort();
+    const cur = f.action.startsWith("scene:") ? f.action.slice(6) : "";
+    if (cur && !scenes.includes(cur)) scenes.push(cur);
+    const seg = (k, label, opts) => `<div class="segctl" role="group" aria-label="${label}">${opts.map(([v, n, off]) =>
+      `<button type="button" data-a="ruleSet" data-k="${k}" data-v="${v}" data-f="${k}-${v}" aria-pressed="${f[k] === v}" ${off ? "disabled" : ""}>${n}</button>`).join("")}</div>`;
+    const opt = (v, n) => `<option value="${esc(v)}" ${f.action === v ? "selected" : ""}>${esc(n)}</option>`;
+    const r = sh.rule, del = r ? "rule:" + r.id : "";
+    let h = sheetHead(esc(boardName(id)) + " · schedule", r ? "Edit rule" : "New rule",
+      r ? (r.enabled !== false && r.next_at ? "Next " + esc(siteWhen(r.next_at)) : "Not running") + (r.last ? " · last " + esc(r.last.result) + " " + esc(siteWhen(r.last.at)) : "") : "");
+    h += `<label class="field"><span>Label</span><input type="text" data-f="label" maxlength="40" value="${esc(f.label)}" placeholder="optional, e.g. evening" data-enter="ruleSave"></label>
+      <div class="field"><span>When</span>${seg("mode", "When", [["time", "Time of day"], ["sun", "Sunrise or sunset", !here && f.mode !== "sun"]])}</div>`;
+    if (f.mode === "sun") {
+      h += `<div class="field">${seg("sun", "Sunrise or sunset", [["sunrise", "Sunrise"], ["sunset", "Sunset"]])}</div>
+        <label class="field"><span>Minutes before (\u2212) or after (+)</span><input type="number" data-f="offset" min="-180" max="180" step="5" inputmode="numeric" value="${esc(f.offset)}" data-enter="ruleSave"></label>`;
+    } else {
+      h += `<label class="field"><span>Time at the wall${state.site && state.site.tz ? " (" + esc(state.site.tz) + ")" : ""}</span><input type="time" data-f="time" step="60" value="${esc(f.time)}" data-enter="ruleSave"></label>`;
+    }
+    if (!here) h += `<p class="hint">Sunrise and sunset need the wall's location: set it in the Site card at the top of Schedule.</p>`;
+    h += `<div class="field"><span>Days</span><div class="readylist daypick" role="group" aria-label="Days">${DAYS.map((d) =>
+        `<button type="button" class="chip" data-a="ruleDay" data-d="${d}" data-f="day-${d}" aria-pressed="${f.days.includes(d)}">${DAY_WORD[d]}</button>`).join("")}</div>
+        <div class="rowbtns" style="margin-top:4px">${[["every", "Every day"], ["weekdays", "Weekdays"], ["weekends", "Weekends"]].map(([k, n]) =>
+          `<button type="button" class="btn quiet sm" data-a="ruleDays" data-k="${k}" data-f="days-${k}">${n}</button>`).join("")}</div></div>
+      <label class="field"><span>Action</span><select data-f="action">${scenes.length ? `<optgroup label="Play a ${M} scene">${scenes.map((n) => opt("scene:" + n, "Play " + n)).join("")}</optgroup>` : ""}
+        <optgroup label="Power">${opt("power:off", "Turn off")}${opt("power:on", "Turn on")}</optgroup></select>
+        <small>Turn off is the board's Off (black, and it remembers what it replaced); Turn on puts that back.</small></label>
+      <div class="toggles"><button type="button" class="tog" role="switch" aria-checked="${!!f.enabled}" data-a="ruleEnabled" data-f="enabled"><span>Enabled</span><span class="tk"></span></button></div>
+      <p class="say ${sh.bad ? "bad" : ""}" role="status">${esc(sh.msg)}</p>
+      <div class="sh-actions"><button class="btn solid" data-a="ruleSave" ${sh.busy ? "disabled" : ""}>${ic("check")}Save</button>
+        ${r ? `<button class="btn quiet" data-a="ruleRun" ${sh.busy ? "disabled" : ""}>${ic("play")}Run now</button>
+        <button class="btn quiet ${isArmed(del) ? "armed" : ""}" data-a="ruleDel" ${sh.busy ? "disabled" : ""}>${ic("trash")}${isArmed(del) ? "Delete again to confirm" : "Delete rule"}</button>` : ""}</div>`;
+    return h;
+  }
+
+  function ruleSaid(sh, text, bad) {
+    sh.msg = text;
+    sh.bad = !!bad;
+    if (S.sheet === sh) renderSheet(true);
+  }
+  function ruleWhyBad(f) {
+    if (f.label.trim().length > 40) return "a label is at most 40 characters";
+    if (f.mode === "time" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(f.time)) return "pick a time of day";
+    if (f.mode === "sun") {
+      const o = Number(f.offset);
+      if (!Number.isInteger(o) || o < -180 || o > 180) return "the offset is whole minutes from \u2212180 to 180";
+    }
+    if (!f.days.length) return "pick at least one day";
+    if (!f.action) return "pick what it does";
+    return "";
+  }
+  function ruleBody(id, f) {
+    const at = f.action.indexOf(":"), k = f.action.slice(0, at), v = f.action.slice(at + 1);
+    return { label: f.label.trim(), panel: id,
+      when: f.mode === "sun" ? { sun: f.sun, offset_minutes: Number(f.offset) || 0 } : { time: f.time },
+      days: DAYS.filter((d) => f.days.includes(d)), action: k === "scene" ? { scene: v } : { power: v }, enabled: !!f.enabled };
+  }
+
+  async function saveRule() {
+    const sh = S.sheet;
+    if (!sh || sh.kind !== "rule" || sh.busy) return;
+    const id = sh.id, why = ruleWhyBad(sh.form);
+    if (why) { ruleSaid(sh, why, true); return; }
+    const body = ruleBody(id, sh.form);
+    sh.busy = true;
+    ruleSaid(sh, "saving \u2026");
+    const r = sh.rule ? await putJson("/schedules/" + enc(sh.rule.id), body, LIST_TIMEOUT_MS) : await postJson("/schedules", body, LIST_TIMEOUT_MS);
+    sh.busy = false;
+    if (!r) { ruleSaid(sh, "no reply from the server; the rule was not saved", true); return; }
+    if (!r.ok) { ruleSaid(sh, r.status === 404 && !sh.rule ? "this server has no schedules \u2014 it is older than them" : errText(r), true); return; }
+    const saved = r.body.rule || body;
+    if (S.sheet === sh) closeSheet(true);
+    said(id, (sh.rule ? "saved " : "added ") + ruleName(saved) + (saved.next_at ? " \u00b7 next " + siteWhen(saved.next_at) : ""));
+    await loadSchedules(id);
+    repaint(true);
+  }
+
+  async function runRule() {
+    const sh = S.sheet;
+    if (!sh || sh.kind !== "rule" || !sh.rule || sh.busy) return;
+    const id = sh.id, what = ruleAction(sh.rule.action);
+    sh.busy = true;
+    ruleSaid(sh, what + " now \u2026");
+    const r = await postJson("/schedules/" + enc(sh.rule.id) + "/run", {}, SHOW_TIMEOUT_MS);
+    sh.busy = false;
+    if (!r) ruleSaid(sh, "no reply from the server; it may still have run", true);
+    else if (!r.ok) ruleSaid(sh, errText(r), true);
+    else {
+      const res = r.body.result || {}, ok = res.result === "ok";
+      if (r.body.rule) sh.rule = r.body.rule;
+      const text = what + ": " + (res.result || "done") + (res.detail ? " \u00b7 " + res.detail : "");
+      ruleSaid(sh, text, !ok);
+      said(id, text, !ok);
+    }
+    await loadSchedules(id);
+    repaint(true);
+    setTimeout(refreshStatus, 800);
+  }
+
+  async function deleteRule() {
+    const sh = S.sheet;
+    if (!sh || sh.kind !== "rule" || !sh.rule || sh.busy) return;
+    const id = sh.id, rule = sh.rule;
+    if (!armed("rule:" + rule.id, "delete " + ruleName(rule) + "? tap delete again", id)) return;
+    sh.busy = true;
+    ruleSaid(sh, "deleting \u2026");
+    const r = await api("/schedules/" + enc(rule.id), { method: "DELETE" }, LIST_TIMEOUT_MS);
+    sh.busy = false;
+    if (!r || !r.ok) { ruleSaid(sh, r ? errText(r) : "no reply from the server; the rule is still there", true); return; }
+    if (S.sheet === sh) closeSheet(true);
+    said(id, "deleted " + ruleName(rule));
+    await loadSchedules(id);
+    repaint(true);
   }
 
   /* -------------------------------------------------------------- knobs */
@@ -5237,6 +5825,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     } else if (d.kind === "scene") {
       const steps = f.steps || [];
       rows("Scene", [["shows", steps.map((st) => st.kind + " " + st.name
+          + (isNest(st) && nestTimes(st) > 1 ? " \u00d7" + nestTimes(st) : "")
           + (st.seconds ? " (" + clock(st.seconds) + ")" : "")).join(", ")],
         ["one lap", clock(f.seconds || 0)],
         ["order", (f.shuffle ? "shuffled" : "in order") + (f.loop === false ? ", once" : ", loops")],
@@ -5356,7 +5945,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     power: (d) => { const id = d.b || S.board, p = (state.status[id] || {}).power; if (p && typeof p.on === "boolean") powerCommand(id, !p.on); },
     stopStream: () => stopStream(S.board),
     tune: (d) => openKnobSheet(S.board, { kind: d.kind, name: d.name }),
-    tuneStep: (d) => { const st = state.draft && state.draft.steps[+d.i]; if (st) openKnobSheet(S.board, st, { index: +d.i }); },
+    tuneStep: (d) => { const st = state.draft && state.draft.steps[+d.i]; if (st && !isNest(st)) openKnobSheet(S.board, st, { index: +d.i }); },
     info: (d) => openInfo(d.kind, d.id),
     filter: (d) => { S.filter = d.f; renderView(); const t = qs(`.seg-filter [data-f="${d.f}"]`); if (t) t.focus({ preventScroll: true }); },
     libFilter: (d) => { S.filter = d.f; nav(hashFor(S.board, "library")); },
@@ -5407,7 +5996,20 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     },
     secs: (d) => {
       const st = state.draft.steps[+d.i], lim = state.limits;
+      if (!st || isNest(st)) return;
       st.seconds = Math.min(lim.step_max_seconds, Math.max(lim.step_min_seconds, Number(st.seconds) + Number(d.d)));
+      rerenderKeepFocus();
+    },
+    times: (d) => {
+      const st = state.draft && state.draft.steps[+d.i];
+      if (!isNest(st)) return;
+      st.times = Math.min(Number(state.limits.max_times) || SCENE_LIMITS.max_times, Math.max(1, nestTimes(st) + Number(d.d)));
+      rerenderKeepFocus();
+    },
+    nestOpen: (d) => {
+      const st = state.draft && state.draft.steps[+d.i];
+      if (!isNest(st)) return;
+      st.open = !st.open;
       rerenderKeepFocus();
     },
     mvStep: (d) => {
@@ -5428,6 +6030,26 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     firmware: () => checkFirmware(S.board),
     addCatalog: () => addToCatalog(S.board),
     addLive: () => addLiveScript(S.board),
+    reloadSched: () => { loadSchedules(S.board).then(() => repaint(true)); },
+    geo: () => useDeviceLocation(S.board),
+    saveSite: () => saveSite(S.board),
+    resetSite: () => { state.siteForm = null; rerenderKeepFocus(); },
+    ruleNew: () => openRule(S.board, null),
+    ruleEdit: (d) => { const r = findRule(S.board, d.id); if (r) openRule(S.board, r); },
+    ruleTog: (d) => toggleRule(S.board, d.id),
+    ruleSet: (d) => { const sh = S.sheet; if (sh && sh.kind === "rule") { sh.form[d.k] = d.v; renderSheet(true); } },
+    ruleEnabled: () => { const sh = S.sheet; if (sh && sh.kind === "rule") { sh.form.enabled = !sh.form.enabled; renderSheet(true); } },
+    ruleDay: (d) => {
+      const sh = S.sheet;
+      if (!sh || sh.kind !== "rule") return;
+      const ds = sh.form.days;
+      sh.form.days = ds.includes(d.d) ? ds.filter((x) => x !== d.d) : DAYS.filter((x) => x === d.d || ds.includes(x));
+      renderSheet(true);
+    },
+    ruleDays: (d) => { const sh = S.sheet; if (sh && sh.kind === "rule" && DAY_SETS[d.k]) { sh.form.days = DAY_SETS[d.k].slice(); renderSheet(true); } },
+    ruleSave: () => saveRule(),
+    ruleRun: () => runRule(),
+    ruleDel: () => deleteRule(),
   };
 
   document.addEventListener("click", (e) => {
@@ -5461,6 +6083,12 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       state.draft.steps[+t.dataset.i].seconds = Math.min(lim.step_max_seconds, Math.max(lim.step_min_seconds, Math.round(+t.value) || lim.step_min_seconds));
       rerenderKeepFocus();
     }
+    if (t.dataset.in === "times" && state.draft) {
+      const st = state.draft.steps[+t.dataset.i];
+      if (isNest(st)) st.times = Math.min(Number(state.limits.max_times) || SCENE_LIMITS.max_times, Math.max(1, Math.round(+t.value) || 1));
+      rerenderKeepFocus();
+    }
+    if (t.dataset.f && sh && sh.kind === "rule") sh.form[t.dataset.f] = t.value;
     if (t.dataset.in === "liveFile") {
       const f = t.files && t.files[0], idf = $("liveId");
       if (f && idf && !idf.value.trim()) idf.value = catalogIdFromName(String(f.name).replace(/\.py$/i, ""));
@@ -5480,6 +6108,11 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       sh.form[t.dataset.f] = t.value;
       if (t.dataset.f === "name") sh.form.touched = true;
       requestQuote(sh, false);
+    }
+    if (t.dataset && t.dataset.f && sh && sh.kind === "rule" && t.tagName === "INPUT") sh.form[t.dataset.f] = t.value;
+    if (k === "siteLat" || k === "siteLon" || k === "siteTz") {
+      state.siteForm = state.siteForm || siteFormFrom(state.site || {});
+      state.siteForm[{ siteLat: "lat", siteLon: "lon", siteTz: "tz" }[k]] = t.value;
     }
   });
 

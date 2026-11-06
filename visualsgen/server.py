@@ -72,6 +72,7 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
 import contextlib
 import concurrent.futures
@@ -85,10 +86,11 @@ import threading
 import time
 import traceback
 import zlib
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 from PIL import Image, ImageSequence
@@ -2449,6 +2451,14 @@ BAKE_KINDS = ("pattern", "catalog")
 STEP_MIN_SECONDS = 5.0
 STEP_MAX_SECONDS = 86400.0
 SCENE_MAX_STEPS = 64
+# A step may name another scene (0.26.0), which plays through and hands back.
+# Four levels, outer scene included, is deeper than anyone builds by hand and
+# shallow enough that a status line naming the path still fits on a phone;
+# a thousand shows a lap bounds what one save can make the runner expand
+# (64 steps nested four deep would otherwise be 16 million).
+SCENE_MAX_DEPTH = 4
+SCENE_MAX_TIMES = 20
+SCENE_MAX_LEAVES = 1000
 # How long a step that would not land is left before moving on. Short enough
 # that a dead script does not hold the wall, long enough that a board which is
 # merely reconnecting does not make the runner machine-gun through every step:
@@ -2527,7 +2537,10 @@ class Scenes:
         return copy.deepcopy(item)
 
     def put(self, name: str, body: dict, model: str) -> dict:
-        scene = {"steps": body["steps"], "loop": body["loop"],
+        # A nested scene is kept as the reference it was written as, never
+        # the expansion validate_scene embeds for playing it: editing `calm`
+        # must reach every scene that names it the next time one starts.
+        scene = {"steps": [scene_ref(s) for s in body["steps"]], "loop": body["loop"],
                  "shuffle": body["shuffle"], "model": model, "saved_at": _now_iso()}
         with self._lock:
             self.items[name] = scene
@@ -2541,8 +2554,22 @@ class Scenes:
             del self.items[name]
             self._save()
 
+    def users(self, name: str) -> "list[str]":   # quoted: `list` is a method here
+        """The scenes with a step naming this one, directly."""
+        with self._lock:
+            return sorted(k for k, v in self.items.items() if k != name
+                          and any(isinstance(s, dict) and s.get("kind") == "scene"
+                                  and s.get("name") == name for s in v["steps"]))
 
-def infer_scene_model(scene: dict, stores: dict) -> str:
+
+def scene_ref(step: dict) -> dict:
+    """A step as it is saved: a nested scene by name and count only."""
+    if step.get("kind") == "scene":
+        return {"kind": "scene", "name": step["name"], "times": step.get("times", 1)}
+    return step
+
+
+def infer_scene_model(scene: dict, stores: dict, scenes: dict | None = None) -> str:
     """The model a scene that names none was written for, read off its steps:
     every scene saved before 0.25.0, and a new one PUT by a client that
     predates models.
@@ -2552,9 +2579,14 @@ def infer_scene_model(scene: dict, stores: dict) -> str:
     carousel — on 2026-11-03 an "M4-slots" scene of the M4's slot names
     already existed — so it belongs to the model whose boards hold every one
     of those names (in the slot manifest or the board's last report), when
-    exactly one model's do. Anything else keeps the old meaning."""
+    exactly one model's do. A scene naming another scene is that scene's
+    model. Anything else keeps the old meaning."""
     steps = scene.get("steps") if isinstance(scene.get("steps"), list) else []
     steps = [s for s in steps if isinstance(s, dict)]
+    for s in steps:
+        inner = (scenes or {}).get(s.get("name")) if s.get("kind") == "scene" else None
+        if inner and inner.get("model"):
+            return inner["model"]
     if any(s.get("kind") in ("fx",) + STREAMED_KINDS for s in steps):
         return SCENE_LEGACY_MODEL
     gifs = {s.get("name") for s in steps if s.get("kind") == "gif"}
@@ -3148,7 +3180,9 @@ def wire_history(stores: dict, catalog: Catalog, fx: dict, scripts: "LiveLibrary
 
 
 def validate_scene(body, fx_catalog: dict, catalog: Catalog,
-                   scripts: "LiveLibrary", panel: Panel, ctl_ok: bool = True) -> dict:
+                   scripts: "LiveLibrary", panel: Panel, ctl_ok: bool = True,
+                   lookup=None, name: str = "", _path: tuple = (),
+                   _memo: dict | None = None) -> dict:
     """Shape-check a scene against one panel of its model.
 
     Since 0.25.0 a step names *content*, and each board resolves it at play
@@ -3163,7 +3197,24 @@ def validate_scene(body, fx_catalog: dict, catalog: Catalog,
     asked for, priced and confirmed separately.
 
     `ctl_ok` is False for a board that holds a stream but reports no slots:
-    it can be told nothing, so only streamed steps are left to it."""
+    it can be told nothing, so only streamed steps are left to it.
+
+    A step `{"kind": "scene", "name", "times"}` (0.26.0) names another saved
+    scene, found through `lookup(name) -> raw scene` (ApiError 404 when there
+    is none). It is validated against this same panel and embedded in the
+    answer under `scene`, which is the expansion the runner plays; what is
+    saved is the reference (Scenes.put). `name` is this scene's own name, so
+    a scene that names itself, or a chain that comes back round, is refused
+    as a loop rather than discovered by a runner that never finishes.
+
+    `_memo` holds each nested scene validated once per call, with its height
+    and its show count: a scene naming `calm` sixty-four times, four deep,
+    would otherwise validate it millions of times before the size check
+    could say no. Reusing a finished one is sound for the loop check too —
+    it is a depth-first search, and a scene it has finished reaches no scene
+    still on the path, or that would have been found the first time."""
+    path = _path + (name,)
+    memo = {} if _memo is None else _memo
     if not isinstance(body, dict) or not isinstance(body.get("steps"), list):
         raise ApiError(400, 'body wants {"steps": [{"kind","name","seconds"}, …], '
                             '"loop": true, "shuffle": false}')
@@ -3181,6 +3232,10 @@ def validate_scene(body, fx_catalog: dict, catalog: Catalog,
     for i, raw in enumerate(steps):
         if not isinstance(raw, dict):
             raise ApiError(400, f"step {i + 1} is not an object")
+        if raw.get("kind") == "scene":
+            out.append(_nested_step(raw, i, fx_catalog, catalog, scripts, panel,
+                                    ctl_ok, lookup, path, memo))
+            continue
         seconds = raw.get("seconds", 60)
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
             raise ApiError(400, f"step {i + 1}: seconds must be a number")
@@ -3199,8 +3254,166 @@ def validate_scene(body, fx_catalog: dict, catalog: Catalog,
             raise ApiError(400, f"step {i + 1} ({kind} {spec['name']!r}): seconds "
                                 f"must be {STEP_MIN_SECONDS:g}..{STEP_MAX_SECONDS:g}")
         out.append({**spec, "seconds": float(seconds)})
-    return {"steps": out, "loop": bool(body.get("loop", True)),
-            "shuffle": bool(body.get("shuffle", False))}
+    scene = {"steps": out, "loop": bool(body.get("loop", True)),
+             "shuffle": bool(body.get("shuffle", False))}
+    shows = sum(s["times"] * memo[s["name"]][2] if s["kind"] == "scene" else 1
+                for s in out)
+    if shows > SCENE_MAX_LEAVES:
+        raise ApiError(400, f"one lap of this scene is {shows} shows once its nested "
+                            f"scenes are counted out; the most is {SCENE_MAX_LEAVES}")
+    return scene
+
+
+def _nested_step(raw: dict, i: int, fx_catalog: dict, catalog: Catalog,
+                 scripts: "LiveLibrary", panel: Panel, ctl_ok: bool, lookup,
+                 path: tuple, memo: dict) -> dict:
+    """One `scene` step of validate_scene, checked and expanded."""
+    extra = set(raw) - {"kind", "name", "times"}
+    if extra:
+        raise ApiError(400, f"step {i + 1}: a scene step is {{kind, name, times}} — "
+                            f"it plays for as long as its own steps do, so "
+                            f"{', '.join(sorted(extra))} has no meaning on it")
+    inner_name = raw.get("name")
+    if not isinstance(inner_name, str) or not inner_name:
+        raise ApiError(400, f"step {i + 1}: a scene step names the scene to play")
+    times = raw.get("times", 1)
+    if isinstance(times, bool) or not isinstance(times, int) \
+            or not 1 <= times <= SCENE_MAX_TIMES:
+        raise ApiError(400, f"step {i + 1} (scene {inner_name!r}): times is a whole "
+                            f"number, 1..{SCENE_MAX_TIMES}")
+    if inner_name in path:
+        loop = " → ".join(repr(n) for n in path[path.index(inner_name):] + (inner_name,))
+        raise ApiError(400, f"step {i + 1}: scene {loop} is a loop; a scene cannot "
+                            f"contain itself")
+    deep = " → ".join(repr(n) for n in path + (inner_name,) if n)
+    if len(path) >= SCENE_MAX_DEPTH or (
+            inner_name in memo and len(path) + memo[inner_name][1] > SCENE_MAX_DEPTH):
+        raise ApiError(400, f"step {i + 1}: scene {inner_name!r} nests too deep here "
+                            f"({deep} …); the most is {SCENE_MAX_DEPTH} levels, "
+                            f"this scene included")
+    if inner_name in memo:
+        return {"kind": "scene", "name": inner_name, "times": times,
+                "scene": memo[inner_name][0]}
+    if lookup is None:
+        raise ApiError(400, f"step {i + 1}: scene {inner_name!r} can only be named "
+                            f"from a scene this server keeps")
+    try:
+        inner_raw = lookup(inner_name)
+    except ApiError as exc:
+        raise ApiError(400, f"step {i + 1}: {exc.message}") from exc
+    if inner_raw.get("model") not in (None, panel.model):
+        raise ApiError(400, f"step {i + 1}: scene {inner_name!r} is written for model "
+                            f"{inner_raw['model']!r}, and this one plays on "
+                            f"{panel.model!r}")
+    try:
+        inner = validate_scene({k: v for k, v in inner_raw.items() if k != "model"},
+                               fx_catalog, catalog, scripts, panel, ctl_ok,
+                               lookup, inner_name, path, memo)
+    except ApiError as exc:
+        raise ApiError(exc.status, f"step {i + 1} (scene {inner_name!r}): "
+                                   f"{exc.message}") from exc
+    nested = [memo[s["name"]] for s in inner["steps"] if s["kind"] == "scene"]
+    memo[inner_name] = (inner, 1 + max((m[1] for m in nested), default=0),
+                        sum(s["times"] * memo[s["name"]][2] if s["kind"] == "scene" else 1
+                            for s in inner["steps"]))
+    return {"kind": "scene", "name": inner_name, "times": times, "scene": inner}
+
+
+def scene_tree(scene: dict, name: str) -> tuple[list[dict], dict]:
+    """A validated scene laid out for the runner: every show it contains once
+    (`leaves`, each with the path that leads to it), and the shape that
+    orders them (`tree`, a nested scene as one block with its `times`).
+    A path entry is {scene, step, of}: the 1-based step of that scene's own
+    saved list, which is what a person editing it would count."""
+    leaves: list[dict] = []
+
+    def lay(sc: dict, nm: str, prefix: tuple) -> dict:
+        items, n = [], len(sc["steps"])
+        for i, st in enumerate(sc["steps"]):
+            here = prefix + ({"scene": nm, "step": i + 1, "of": n},)
+            if st["kind"] == "scene":
+                items.append({"times": st["times"], "tree": lay(st["scene"], st["name"], here)})
+            else:
+                leaves.append({"spec": st, "path": list(here)})
+                items.append(len(leaves) - 1)
+        return {"shuffle": sc["shuffle"], "items": items}
+
+    return leaves, lay(scene, name, ())
+
+
+def scene_lap(tree: dict) -> list[int]:
+    """One lap's order of leaf indices. Shuffle reorders a scene's own items,
+    so an outer shuffle moves a nested scene as one block and never mixes
+    its shows into the rest; each pass of a nested scene draws its own
+    order. Inner `loop` plays no part: a nested scene always hands back."""
+    items = list(tree["items"])
+    if tree["shuffle"]:
+        random.shuffle(items)
+    out: list[int] = []
+    for it in items:
+        if isinstance(it, int):
+            out.append(it)
+        else:
+            for _ in range(it["times"]):
+                out.extend(scene_lap(it["tree"]))
+    return out
+
+
+def scene_seconds(scene: dict, lookup=None, _depth: int = 0) -> float:
+    """How long one lap takes, nested scenes counted out. Works on a saved
+    scene too (references resolved through `lookup`; one that cannot be
+    found counts as nothing)."""
+    total = 0.0
+    for s in scene.get("steps") or ():
+        if s.get("kind") != "scene":
+            total += float(s.get("seconds") or 0)
+            continue
+        inner = s.get("scene")
+        if inner is None and lookup is not None and _depth < SCENE_MAX_DEPTH:
+            try:
+                inner = lookup(s.get("name"))
+            except ApiError:
+                inner = None
+        if inner is not None:
+            total += int(s.get("times") or 1) * scene_seconds(inner, lookup, _depth + 1)
+    return total
+
+
+def scene_reaches(scene: dict, target: str, lookup) -> bool:
+    """Whether a saved scene plays `target` anywhere down its nesting."""
+    seen: set[str] = set()
+    todo = [scene]
+    while todo:
+        for s in todo.pop().get("steps") or ():
+            n = s.get("name") if isinstance(s, dict) and s.get("kind") == "scene" else None
+            if n is None or n in seen:
+                continue
+            if n == target:
+                return True
+            seen.add(n)
+            try:
+                todo.append(lookup(n))
+            except ApiError:
+                pass
+    return False
+
+
+def scene_limits() -> dict:
+    """What GET /scenes and GET /p/<panel>/scenes advertise to an editor."""
+    return {"step_min_seconds": STEP_MIN_SECONDS, "step_max_seconds": STEP_MAX_SECONDS,
+            "max_steps": SCENE_MAX_STEPS, "max_depth": SCENE_MAX_DEPTH,
+            "max_times": SCENE_MAX_TIMES, "max_leaves": SCENE_MAX_LEAVES}
+
+
+def model_panel(model: str) -> Panel:
+    """The board a scene of this model is validated against when it is saved:
+    the one with a frame port when there is a choice, since that is the board
+    that can show every kind."""
+    boards = [p for p in PANELS if p.model == model]
+    if not boards:
+        raise ApiError(400, f"no model {model!r}; models are "
+                            f"{', '.join(sorted({p.model for p in PANELS}))}")
+    return next((p for p in boards if p.stream_host), boards[0])
 
 
 def step_content(spec: dict) -> tuple[str, str] | None:
@@ -3272,28 +3485,65 @@ def resolve_step(store: "Store", spec: dict, catalog: Catalog) -> dict:
     return {"how": "install", "slot": None, "source": source, "bytes": nbytes}
 
 
-def scene_plan(store: "Store", scene: dict, catalog: Catalog) -> dict:
+def scene_plan(store: "Store", scene: dict, catalog: Catalog, lookup=None) -> dict:
     """Every step of a scene resolved on one board, and what it would take to
     play all of it: the distinct content to install and its known size.
     Sizes are null for content that is rendered on install (an effect, a live
     script or a pattern on a board that cannot run it); POST /p/<panel>/gifs
-    with `dry_run` prices one exactly."""
-    steps = [resolve_step(store, s, catalog) for s in scene["steps"]]
+    with `dry_run` prices one exactly.
+
+    A nested scene's step is {how: "scene", scene, times, plan} with its own
+    plan inside; the totals count every show the lap contains once, however
+    many `times` it plays, because readiness is about what is on the board,
+    not how often. `lap_seconds` is the whole lap, `times` included. Works on
+    a validated scene (expansion embedded) and on a saved one (references
+    resolved through `lookup`)."""
+    plan, _ = _plan(store, scene, catalog, lookup, 0)
+    return plan
+
+
+def _plan(store: "Store", scene: dict, catalog: Catalog, lookup, depth: int):
+    steps, shows, lap = [], [], 0.0
+    for s in scene["steps"]:
+        if s.get("kind") != "scene":
+            st = resolve_step(store, s, catalog)
+            steps.append(st)
+            shows.append(st)
+            lap += float(s.get("seconds") or 0)
+            continue
+        times = int(s.get("times") or 1)
+        inner = s.get("scene")
+        if inner is None and lookup is not None and depth < SCENE_MAX_DEPTH:
+            try:
+                inner = lookup(s["name"])
+            except ApiError:
+                inner = None
+        if inner is None:
+            gone = {"how": "missing", "scene": s.get("name"), "times": times, "plan": None,
+                    "slot": None, "source": None, "bytes": None}
+            steps.append(gone)
+            shows.append(gone)
+            continue
+        sub, sub_shows = _plan(store, inner, catalog, lookup, depth + 1)
+        steps.append({"how": "scene", "scene": s["name"], "times": times, "plan": sub})
+        shows.extend(sub_shows)
+        lap += times * sub["lap_seconds"]
     installs, seen = [], set()
-    for st in steps:
+    for st in shows:
         if st["how"] == "install":
             key = (st["source"]["kind"], st["source"]["name"])
             if key not in seen:
                 seen.add(key)
                 installs.append({"source": st["source"], "bytes": st["bytes"]})
-    playable = sum(st["how"] in STEP_PLAYABLE for st in steps)
-    return {"panel": store.panel.id, "steps": steps,
-            "ready": playable == len(steps), "playable": playable,
-            "pending": sum(st["how"] == "pending" for st in steps),
-            "missing": sum(st["how"] == "missing" for st in steps),
+    playable = sum(st["how"] in STEP_PLAYABLE for st in shows)
+    return {"panel": store.panel.id, "steps": steps, "shows": len(shows),
+            "ready": playable == len(shows), "playable": playable,
+            "pending": sum(st["how"] == "pending" for st in shows),
+            "missing": sum(st["how"] == "missing" for st in shows),
             "installs": installs,
             "install_bytes": sum(i["bytes"] or 0 for i in installs),
-            "unknown_sizes": sum(i["bytes"] is None for i in installs)}
+            "unknown_sizes": sum(i["bytes"] is None for i in installs),
+            "lap_seconds": lap}, shows
 
 
 class SceneRunner:
@@ -3339,7 +3589,8 @@ class SceneRunner:
             if st is None:
                 return None
             step = st["order"][st["at"]] if st["order"] else None
-            current = st["scene"]["steps"][step] if step is not None else None
+            leaf = st["leaves"][step] if step is not None else None
+            current = leaf["spec"] if leaf else None
             out = {
                 "name": st["name"],
                 "step": st["at"] + 1,            # 1-based: what the UI prints
@@ -3349,16 +3600,22 @@ class SceneRunner:
                 "shuffle": st["scene"]["shuffle"],
                 "current": {"kind": current["kind"], "name": current["name"],
                             "seconds": current["seconds"]} if current else None,
+                # Root first; a flat scene has one entry. `step`/`of` above
+                # stay the place in the whole lap, nested shows counted out.
+                "path": [dict(p, scene=p["scene"] or st["name"]) for p in leaf["path"]]
+                if leaf else [],
                 "next_at": st["next_at"],
                 "last_error": st["last_error"],
                 "last_error_at": st["last_error_at"],
             }
-            steps = list(st["scene"]["steps"])
+            steps = [lf["spec"] for lf in st["leaves"]]
         # Steps this board cannot play right now and the runner passes over
         # (the "play without them" choice), worked out fresh: an install
         # finishing mid-scene puts its step back without a restart.
-        out["skipping"] = [f"{s['kind']} {s['name']}" for s in steps
-                           if self.resolve(s)["how"] not in STEP_PLAYABLE]
+        # One entry per show, however many nested scenes repeat it.
+        out["skipping"] = list(dict.fromkeys(
+            f"{s['kind']} {s['name']}" for s in steps
+            if self.resolve(s)["how"] not in STEP_PLAYABLE))
         return out
 
     def _persist(self):
@@ -3393,11 +3650,11 @@ class SceneRunner:
     def start(self, name: str, scene: dict, at: int = 0, playing: bool = True,
               resumed: bool = False):
         with self._lock:
-            order = list(range(len(scene["steps"])))
-            if scene["shuffle"]:
-                random.shuffle(order)
+            leaves, tree = scene_tree(scene, name)
+            order = scene_lap(tree)
             self._state = {
                 "name": name, "scene": scene, "order": order,
+                "leaves": leaves, "tree": tree,
                 "at": max(0, min(at, len(order) - 1)),
                 "playing": playing, "next_at": None,
                 "last_error": None, "last_error_at": None,
@@ -3410,7 +3667,7 @@ class SceneRunner:
                                                 name=f"scene-{self.store.panel.id}")
                 self._thread.start()
         log(f"[scene] {self.store.panel.id}: {'resumed' if resumed else 'playing'} "
-            f"{name or 'an unsaved scene'}, {len(scene['steps'])} steps")
+            f"{name or 'an unsaved scene'}, {len(order)} shows a lap")
         self._interrupt()
 
     def cancel(self, why: str = "a manual show"):
@@ -3434,7 +3691,7 @@ class SceneRunner:
                 # Resume holds the current step for a full dwell again rather
                 # than cutting to the next one the instant you press play.
                 st = self._state
-                dwell = float(st["scene"]["steps"][st["order"][st["at"]]]["seconds"])
+                dwell = float(st["leaves"][st["order"][st["at"]]]["spec"]["seconds"])
                 st["due"] = time.monotonic() + dwell
                 st["next_at"] = _in_s(dwell)
             else:
@@ -3471,8 +3728,9 @@ class SceneRunner:
                 st["playing"] = False       # a finished scene holds its last step
                 st["next_at"] = None
                 return
-            if st["scene"]["shuffle"]:
-                random.shuffle(st["order"])   # a new order every lap
+            # A new lap draws every shuffled scene's order again, nested ones
+            # included; without shuffle anywhere it comes out the same.
+            st["order"] = scene_lap(st["tree"])
             nxt %= len(st["order"])
         st["at"] = nxt
         st["shown"] = False
@@ -3505,10 +3763,10 @@ class SceneRunner:
                 continue
             with self._lock:
                 st0 = st = self._state
-                spec = dict(st["scene"]["steps"][st["order"][st["at"]]])
+                spec = dict(st["leaves"][st["order"][st["at"]]]["spec"])
                 dwell = float(spec.pop("seconds"))
                 generation = (st["at"], st["order"][st["at"]])
-                steps = list(st["scene"]["steps"])
+                steps = [lf["spec"] for lf in st["leaves"]]
                 # Marked before the call: a show that takes a second must not
                 # be started twice by a status poll waking this loop.
                 st["shown"] = True
@@ -3578,6 +3836,424 @@ def _in_s(seconds: float) -> str:
     """An absolute ISO instant for a relative deadline, so a browser can count
     down without trusting its own clock against ours for anything but drift."""
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+
+
+# ---- schedules ---------------------------------------------------------------
+#
+# Rules that act on one board at a time of day: start a scene, turn the board
+# off, turn it back on. They sit on top of scenes rather than inside them —
+# a scene is what plays, a schedule is when — so "calm at sunset, off at
+# midnight" is two rules and two scenes, and nothing about a scene changes
+# because it is also started by the clock.
+
+SCHEDULE_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+# A rule whose moment passed while the server was down still fires if it comes
+# back within this long (a rollout takes under a minute); later than that the
+# moment is gone, and firing "evening" at 2 am because the pod restarted then
+# would be worse than saying it was missed.
+SCHEDULE_GRACE_S = 600.0
+# How often the clock is read. A rule fires up to this late; nothing here is
+# timed to the second, and a sunset is not either.
+SCHEDULE_TICK_S = 15.0
+SCHEDULE_LABEL_MAX = 40
+SCHEDULE_OFFSET_MAX_MIN = 180
+SCHEDULE_MAX_RULES = 100
+SCHEDULE_TIME = re.compile(r"([01]\d|2[0-3]):([0-5]\d)")
+_J2000 = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
+
+
+def sun_times(day: date, lat: float, lon: float) -> tuple[datetime | None, datetime | None]:
+    """Sunrise and sunset on a local calendar day, as UTC instants, or
+    (None, None) on a day the sun does not cross the horizon.
+
+    The sunrise equation with the usual corrections (the form NOAA's
+    calculator and Wikipedia's "Sunrise equation" give): mean anomaly, centre
+    of the orbit, ecliptic longitude, solar transit, declination, then the
+    hour angle at which the sun's centre is 0.833° below the horizon
+    (refraction plus its radius). Good to about a minute at mid latitudes,
+    which is finer than anyone can tell a sunset by. Pure arithmetic: the pod
+    has no internet, and a sun-times API would be one more thing to reach."""
+    n = round(day.toordinal() + 1721425.0 - 2451545.0 + 0.0008)   # days since J2000
+    j_star = n - lon / 360.0                                       # mean solar noon
+    m = math.radians((357.5291 + 0.98560028 * j_star) % 360.0)
+    c = 1.9148 * math.sin(m) + 0.0200 * math.sin(2 * m) + 0.0003 * math.sin(3 * m)
+    lam = math.radians((math.degrees(m) + c + 180.0 + 102.9372) % 360.0)
+    transit = 2451545.0 + j_star + 0.0053 * math.sin(m) - 0.0069 * math.sin(2 * lam)
+    sin_d = math.sin(lam) * math.sin(math.radians(23.4397))
+    cos_d = math.cos(math.asin(sin_d))
+    phi = math.radians(lat)
+    if abs(math.cos(phi) * cos_d) < 1e-9:
+        return None, None
+    cos_w = (math.sin(math.radians(-0.833)) - math.sin(phi) * sin_d) / (math.cos(phi) * cos_d)
+    if not -1.0 <= cos_w <= 1.0:
+        return None, None
+    half = math.degrees(math.acos(cos_w)) / 360.0
+    return (_J2000 + timedelta(days=transit - half - 2451545.0),
+            _J2000 + timedelta(days=transit + half - 2451545.0))
+
+
+def _iso_at(dt: datetime | None, tz) -> str | None:
+    return dt.astimezone(tz).replace(microsecond=0).isoformat() if dt else None
+
+
+class Schedules:
+    """The site (where the wall is, for the sun; its time zone, for the clock)
+    and the rules, in one JSON file under $DATA_DIR, plus the thread that
+    fires them.
+
+    A rule fires once per occurrence. What it last did is kept on the rule
+    (`last`: ok, error or missed, with the reason), because a schedule that
+    failed at 3 am and said so nowhere is a schedule nobody trusts. Firing is
+    `act(rule) -> (result, detail)`, supplied by main(), so this class knows
+    times and nothing about boards; `clock` is injectable for the same
+    reason, and `tick(now)` is what a test drives."""
+
+    def __init__(self, path: Path, act=None, clock=None):
+        self.path = path
+        self.act = act
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self.site: dict = {"lat": None, "lon": None, "tz": None}
+        self.rules: dict[str, dict] = {}
+
+    def load(self):
+        if not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text())
+            site, rules = data.get("site") or {}, data.get("rules") or {}
+        except (ValueError, AttributeError) as exc:
+            log(f"[schedule] {self.path} unusable ({exc}); starting empty")
+            return
+        self.site = {"lat": site.get("lat"), "lon": site.get("lon"), "tz": site.get("tz")}
+        self.rules = {k: v for k, v in rules.items() if isinstance(v, dict)}
+        log(f"[schedule] loaded {len(self.rules)} rule(s); site tz {self.tz()[1]}")
+
+    def _save(self):
+        _write_atomic(self.path, json.dumps({"site": self.site, "rules": self.rules},
+                                            indent=2, sort_keys=True).encode() + b"\n")
+
+    # ---- the site -------------------------------------------------------
+
+    def tz(self) -> tuple[ZoneInfo, str, str]:
+        """(zone, its name, where it came from: site | env | default)."""
+        for name, src in ((self.site.get("tz"), "site"), (os.environ.get("TZ"), "env")):
+            if name:
+                try:
+                    return ZoneInfo(name), name, src
+                except (ZoneInfoNotFoundError, ValueError):
+                    continue
+        return ZoneInfo("UTC"), "UTC", "default"
+
+    def site_view(self, now: datetime | None = None) -> dict:
+        now = now or self.clock()
+        with self._lock:
+            zone, name, src = self.tz()
+            lat, lon = self.site.get("lat"), self.site.get("lon")
+        sun = None
+        if lat is not None and lon is not None:
+            today = now.astimezone(zone).date()
+            rise, set_ = sun_times(today, lat, lon)
+            if rise is not None:
+                sun = {"date": today.isoformat(), "sunrise": _iso_at(rise, zone),
+                       "sunset": _iso_at(set_, zone)}
+        return {"lat": lat, "lon": lon, "tz": name, "tz_from": src, "sun": sun}
+
+    def set_site(self, body) -> dict:
+        if not isinstance(body, dict):
+            raise ApiError(400, 'body wants {"lat": 41.9, "lon": -87.6, "tz": "America/Chicago"}')
+        lat, lon, name = body.get("lat"), body.get("lon"), body.get("tz")
+        if (lat is None) != (lon is None):
+            raise ApiError(400, "lat and lon go together: both, or neither to forget "
+                                "the location")
+        for key, val, lim in (("lat", lat, 90), ("lon", lon, 180)):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float))
+                                    or not -lim <= val <= lim):
+                raise ApiError(400, f"{key} is a number of degrees, -{lim}..{lim}")
+        if name is not None:
+            if not isinstance(name, str):
+                raise ApiError(400, "tz is an IANA time zone name, e.g. America/Chicago")
+            try:
+                ZoneInfo(name)
+            except (ZoneInfoNotFoundError, ValueError) as exc:
+                raise ApiError(400, f"no time zone {name!r} (IANA names, e.g. "
+                                    f"America/Chicago)") from exc
+        with self._lock:
+            sunny = [r["label"] or r["id"] for r in self.rules.values() if "sun" in r["when"]]
+            if lat is None and sunny:
+                # A sunset rule with no sun to read never fires and says
+                # nothing; refusing here is the only place that can say it.
+                raise ApiError(400, f"rule(s) {', '.join(sunny)} follow the sun; "
+                                    f"change or delete them before forgetting the location")
+            self.site = {"lat": None if lat is None else round(float(lat), 4),
+                         "lon": None if lon is None else round(float(lon), 4),
+                         "tz": name or None}
+            # Moving the clock or the sun moves every rule's next moment; one
+            # that already passed under the new reckoning must not fire now.
+            for r in self.rules.values():
+                r["armed_at"] = self.clock().isoformat()
+            self._save()
+        return self.site_view()
+
+    # ---- rules ----------------------------------------------------------
+
+    def _check(self, body, scene_model) -> dict:
+        """A rule as it is stored, from a request body. `scene_model(name)`
+        answers the model a saved scene is written for, or None."""
+        if not isinstance(body, dict):
+            raise ApiError(400, 'body wants {"panel", "when", "days", "action", ...}')
+        extra = set(body) - {"label", "panel", "when", "days", "action", "enabled",
+                             "id", "next_at", "last"}
+        if extra:
+            raise ApiError(400, f"unknown field(s): {', '.join(sorted(extra))}")
+        label = body.get("label") or ""
+        if not isinstance(label, str) or len(label.strip()) > SCHEDULE_LABEL_MAX:
+            raise ApiError(400, f"label is text, at most {SCHEDULE_LABEL_MAX} characters")
+        if not isinstance(body.get("panel"), str):
+            raise ApiError(400, "panel names the board the rule acts on")
+        panel = resolve_panel(body["panel"])
+        when = body.get("when")
+        if not isinstance(when, dict):
+            raise ApiError(400, 'when is {"time": "21:30"} or '
+                                '{"sun": "sunset", "offset_minutes": -15}')
+        if "time" in when:
+            if set(when) != {"time"} or not isinstance(when["time"], str) \
+                    or not SCHEDULE_TIME.fullmatch(when["time"]):
+                raise ApiError(400, 'when.time is a 24-hour "HH:MM"')
+            when = {"time": when["time"]}
+        elif "sun" in when:
+            off = when.get("offset_minutes", 0)
+            if set(when) - {"sun", "offset_minutes"} or when["sun"] not in ("sunrise", "sunset") \
+                    or isinstance(off, bool) or not isinstance(off, int) \
+                    or not -SCHEDULE_OFFSET_MAX_MIN <= off <= SCHEDULE_OFFSET_MAX_MIN:
+                raise ApiError(400, f'when.sun is "sunrise" or "sunset", with '
+                                    f'offset_minutes -{SCHEDULE_OFFSET_MAX_MIN}..'
+                                    f'{SCHEDULE_OFFSET_MAX_MIN}')
+            if self.site.get("lat") is None:
+                raise ApiError(400, "set the wall's location first (PUT /site with lat "
+                                    "and lon): sunrise and sunset depend on where it is")
+            when = {"sun": when["sun"], "offset_minutes": off}
+        else:
+            raise ApiError(400, 'when is {"time": "21:30"} or {"sun": "sunset", ...}')
+        days = body.get("days", list(SCHEDULE_DAYS))
+        if not isinstance(days, list) or not days or not all(d in SCHEDULE_DAYS for d in days):
+            raise ApiError(400, f"days is a non-empty list of {', '.join(SCHEDULE_DAYS)}")
+        action = body.get("action")
+        if not isinstance(action, dict) or len(action) != 1:
+            raise ApiError(400, 'action is {"scene": NAME}, {"power": "off"} or '
+                                '{"power": "on"}')
+        if "scene" in action:
+            name = action["scene"]
+            model = scene_model(name) if isinstance(name, str) else None
+            if model is None:
+                raise ApiError(400, f"no scene {name!r} to start")
+            if model != panel.model:
+                raise ApiError(400, f"scene {name!r} is written for model {model!r}; "
+                                    f"{panel.id} is {panel.model!r}")
+        elif action.get("power") not in ("on", "off"):
+            raise ApiError(400, 'action is {"scene": NAME}, {"power": "off"} or '
+                                '{"power": "on"}')
+        enabled = body.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ApiError(400, "enabled is true or false")
+        return {"label": label.strip(), "panel": panel.id, "when": when,
+                "days": [d for d in SCHEDULE_DAYS if d in days],
+                "action": dict(action), "enabled": enabled}
+
+    def create(self, body, scene_model) -> dict:
+        with self._lock:
+            rule = self._check(body, scene_model)
+            if len(self.rules) >= SCHEDULE_MAX_RULES:
+                raise ApiError(400, f"at most {SCHEDULE_MAX_RULES} rules")
+            rid = "r" + os.urandom(3).hex()
+            while rid in self.rules:
+                rid = "r" + os.urandom(3).hex()
+            self.rules[rid] = {**rule, "id": rid, "armed_at": self.clock().isoformat(),
+                               "last": None}
+            self._save()
+        self._wake.set()
+        return self.view(rid)
+
+    def replace(self, rid: str, body, scene_model) -> dict:
+        with self._lock:
+            old = self._get(rid)
+            rule = self._check(body, scene_model)
+            # An edit is a new promise: a moment that passed before it was
+            # made does not fire now, whatever the old rule would have done.
+            self.rules[rid] = {**rule, "id": rid, "armed_at": self.clock().isoformat(),
+                               "last": old.get("last")}
+            self._save()
+        self._wake.set()
+        return self.view(rid)
+
+    def delete(self, rid: str):
+        with self._lock:
+            self._get(rid)
+            del self.rules[rid]
+            self._save()
+
+    def _get(self, rid: str) -> dict:
+        rule = self.rules.get(rid)
+        if rule is None:
+            raise ApiError(404, f"no schedule {rid!r}")
+        return rule
+
+    def using_scene(self, name: str) -> list[dict]:
+        with self._lock:
+            return [{"id": r["id"], "label": r["label"]} for r in self.rules.values()
+                    if r["action"].get("scene") == name]
+
+    def view(self, rid: str, now: datetime | None = None) -> dict:
+        now = now or self.clock()
+        with self._lock:
+            rule = copy.deepcopy(self._get(rid))
+            zone = self.tz()[0]
+            nxt = self._next(rule, now, zone) if rule["enabled"] else None
+        rule.pop("armed_at", None)
+        rule["next_at"] = _iso_at(nxt, zone)
+        if rule.get("last"):
+            rule["last"] = {k: rule["last"].get(k) for k in ("at", "result", "detail")}
+        return rule
+
+    def list(self, panel: str | None = None) -> list[dict]:
+        now = self.clock()
+        with self._lock:
+            ids = [k for k, r in self.rules.items() if panel is None or r["panel"] == panel]
+        views = [self.view(k, now) for k in ids]
+        return sorted(views, key=lambda r: (r["next_at"] is None, r["next_at"] or "",
+                                            r["label"], r["id"]))
+
+    def next_for(self, panel: str) -> dict:
+        """The next thing the clock will do to this board, for its status."""
+        for r in self.list(panel):
+            if r["next_at"]:
+                return {"next": {"id": r["id"], "label": r["label"], "at": r["next_at"],
+                                 "action": r["action"], "when": r["when"]}}
+        return {"next": None}
+
+    # ---- time -----------------------------------------------------------
+
+    def _moments(self, rule: dict, now: datetime, zone) -> "list[datetime]":
+        """Every moment the rule names from two days back to eight ahead, in
+        UTC: enough for "the last one" and "the next one" on a rule that runs
+        only on one weekday."""
+        today = now.astimezone(zone).date()
+        out = []
+        for k in range(-2, 9):
+            day = today + timedelta(days=k)
+            if SCHEDULE_DAYS[day.weekday()] not in rule["days"]:
+                continue
+            when = rule["when"]
+            if "time" in when:
+                hh, mm = map(int, when["time"].split(":"))
+                # A wall-clock time: across a DST change it is still 21:30
+                # local. One that does not exist (spring forward) lands an
+                # hour later, the way zoneinfo resolves it.
+                local = datetime.combine(day, dtime(hh, mm), tzinfo=zone)
+                out.append(local.astimezone(timezone.utc))
+            else:
+                lat, lon = self.site.get("lat"), self.site.get("lon")
+                if lat is None or lon is None:
+                    continue
+                rise, set_ = sun_times(day, lat, lon)
+                base = rise if when["sun"] == "sunrise" else set_
+                if base is not None:
+                    out.append(base + timedelta(minutes=when["offset_minutes"]))
+        return sorted(out)
+
+    def _next(self, rule: dict, now: datetime, zone) -> datetime | None:
+        return next((m for m in self._moments(rule, now, zone) if m > now), None)
+
+    def _prev(self, rule: dict, now: datetime, zone) -> datetime | None:
+        past = [m for m in self._moments(rule, now, zone) if m <= now]
+        return past[-1] if past else None
+
+    # ---- firing ---------------------------------------------------------
+
+    def start(self):
+        def loop():
+            while True:
+                try:
+                    self.tick()
+                except Exception as exc:            # the clock must keep running
+                    log(f"[schedule] tick failed: {exc!r}")
+                self._wake.wait(SCHEDULE_TICK_S)
+                self._wake.clear()
+        threading.Thread(target=loop, daemon=True, name="schedules").start()
+
+    def tick(self, now: datetime | None = None) -> "list[str]":
+        """Fire every rule whose moment has come since it last fired (or was
+        made); record the ones whose moment passed beyond the grace. Answers
+        the ids fired, in moment order."""
+        now = now or self.clock()
+        due = []
+        with self._lock:
+            zone = self.tz()[0]
+            changed = False
+            for r in self.rules.values():
+                if not r["enabled"]:
+                    continue
+                prev = self._prev(r, now, zone)
+                if prev is None:
+                    continue
+                floor = datetime.fromisoformat(r["armed_at"])
+                done = (r.get("last") or {}).get("occurrence")
+                if done:
+                    floor = max(floor, datetime.fromisoformat(done))
+                if prev <= floor:
+                    continue
+                late = (now - prev).total_seconds()
+                if late > SCHEDULE_GRACE_S:
+                    r["last"] = {"at": _iso_at(now, zone), "occurrence": prev.isoformat(),
+                                 "result": "missed",
+                                 "detail": f"the server was not running at "
+                                           f"{prev.astimezone(zone):%H:%M} "
+                                           f"({int(late // 60)} min ago)"}
+                    changed = True
+                    continue
+                # Claimed before acting, so a second tick (or a slow action)
+                # can never fire the same moment twice.
+                r["last"] = {"at": _iso_at(now, zone), "occurrence": prev.isoformat(),
+                             "result": "firing", "detail": ""}
+                due.append((prev, r["id"], copy.deepcopy(r)))
+                changed = True
+            if changed:
+                self._save()
+        fired = []
+        for prev, rid, rule in sorted(due, key=lambda d: (d[0], d[1])):
+            self._record(rid, *self._fire(rule), occurrence=prev.isoformat())
+            fired.append(rid)
+        return fired
+
+    def run_now(self, rid: str) -> dict:
+        """Do what the rule does, now, without touching when it next fires."""
+        with self._lock:
+            rule = copy.deepcopy(self._get(rid))
+        occurrence = (rule.get("last") or {}).get("occurrence")
+        result, detail = self._fire(rule)
+        self._record(rid, result, "run by hand: " + detail, occurrence=occurrence)
+        return self.view(rid)
+
+    def _fire(self, rule: dict) -> tuple[str, str]:
+        try:
+            result, detail = self.act(rule)
+        except ApiError as exc:
+            result, detail = "error", exc.message
+        except Exception as exc:                     # never kill the clock
+            result, detail = "error", f"{exc!r}"
+        log(f"[schedule] {rule['label'] or rule['id']} on {rule['panel']}: "
+            f"{rule['action']} -> {result}{': ' + detail if detail else ''}")
+        return result, detail
+
+    def _record(self, rid: str, result: str, detail: str, occurrence: str | None):
+        with self._lock:
+            rule = self.rules.get(rid)
+            if rule is None:                 # deleted while it was firing
+                return
+            rule["last"] = {"at": _iso_at(self.clock(), self.tz()[0]),
+                            "occurrence": occurrence, "result": result, "detail": detail}
+            self._save()
 
 
 PRESET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,47}")
@@ -4285,6 +4961,20 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
     return (200 if ok else 202), result
 
 
+def can_be_told(store: Store) -> bool:
+    """Whether a scene may hold steps the board is *told* to show (a slot, an
+    effect, black), rather than streamed. Only a board connected right now
+    without a slots report is known to take nothing but frames — firmware
+    that predates the control channel. One that has not reported because it
+    is not connected (a restart, a board unplugged at sunset) is given the
+    benefit of the doubt, as resolve_step gives its manifest: the runner
+    keeps the scene and it plays when the board is back. Before 0.26.0 this
+    was `slots is not None`, and a schedule firing while the board was away
+    was refused for every step."""
+    with store.change:
+        return not (store.streams and store.slots is None)
+
+
 def resume_target(store: Store) -> dict | None:
     """What "on" should put back for this panel, read off what is on it now.
 
@@ -4521,6 +5211,18 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 2 and parts[0] == "scenes":
                 self._scene_item(unquote(parts[1]))
                 return
+            if len(parts) == 2 and parts[0] == "schedules":
+                self._schedule_item(unquote(parts[1]))
+                return
+            if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run" \
+                    and self.command == "POST":
+                # The body means nothing here, but it is read: left on the
+                # socket it becomes the start of the next keep-alive request.
+                if int(self.headers.get("Content-Length") or 0) > 0:
+                    self._read_body(MAX_JSON_BYTES)
+                rule = self.schedules.run_now(unquote(parts[1]))
+                self._json(200, {"rule": rule, "result": rule["last"]})
+                return
             if len(parts) == 2 and parts[0] == "catalog":
                 self._catalog_item(unquote(parts[1]))
                 return
@@ -4568,6 +5270,8 @@ class Handler(BaseHTTPRequestHandler):
                 "/live": self._live_list,
                 "/docs": self._docs_index,
                 "/scenes": self._scenes_list,
+                "/schedules": self._schedules_list,
+                "/site": self._site,
                 "/examples": self._examples_all,
                 "/firmware": self._firmware_list,
                 "/icon.png": self._icon,
@@ -4590,7 +5294,7 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self):
-        self._dispatch({"/pattern": self._post_pattern},
+        self._dispatch({"/pattern": self._post_pattern, "/schedules": self._schedule_create},
                        {"pattern": self._post_pattern_scoped,
                         "ctl": self._post_ctl,
                         "knob": self._post_knob,
@@ -4603,7 +5307,7 @@ class Handler(BaseHTTPRequestHandler):
                         "name": self._post_name})
 
     def do_PUT(self):
-        self._dispatch({}, {"current.gif": self._put_gif})
+        self._dispatch({"/site": self._site}, {"current.gif": self._put_gif})
 
     def do_DELETE(self):
         self._dispatch({}, {})
@@ -4642,11 +5346,53 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"panel": store.panel.id, "name": store.name})
 
     def _status_all(self):
-        self._json(200, {"panels": {p.id: self.bakery.stores[p.id].status()
+        self._json(200, {"panels": {p.id: {**self.bakery.stores[p.id].status(),
+                                           "schedule": self.schedules.next_for(p.id)}
                                     for p in PANELS}})
 
     def _status_one(self, store: Store):
-        self._json(200, store.status())
+        self._json(200, {**store.status(), "schedule": self.schedules.next_for(store.panel.id)})
+
+    # ---- schedules ---------------------------------------------------------
+
+    def _body_json(self):
+        try:
+            return json.loads(self._read_body(MAX_JSON_BYTES))
+        except ValueError as exc:
+            raise ApiError(400, "body is not JSON") from exc
+
+    def _scene_model(self, name: str) -> str | None:
+        return (self.scenes.list().get(name) or {}).get("model")
+
+    def _site(self):
+        """GET /site, PUT /site {lat, lon, tz}: where the wall is (for the
+        sun) and the clock its schedules read. Kept on the data volume only."""
+        if self.command == "PUT":
+            self._json(200, self.schedules.set_site(self._body_json()))
+        else:
+            self._json(200, self.schedules.site_view())
+
+    def _schedules_list(self):
+        panel = self._query().get("panel")
+        pid = resolve_panel(panel).id if panel else None
+        zone = self.schedules.tz()[0]
+        self._json(200, {"rules": self.schedules.list(pid), "site": self.schedules.site_view(),
+                         "now": _iso_at(datetime.now(timezone.utc), zone)})
+
+    def _schedule_create(self):
+        self._json(201, {"rule": self.schedules.create(self._body_json(), self._scene_model)})
+
+    def _schedule_item(self, rid: str):
+        if self.command == "GET":
+            self._json(200, {"rule": self.schedules.view(rid)})
+        elif self.command == "PUT":
+            self._json(200, {"rule": self.schedules.replace(rid, self._body_json(),
+                                                            self._scene_model)})
+        elif self.command == "DELETE":
+            self.schedules.delete(rid)
+            self._json(200, {"id": rid, "deleted": True})
+        else:
+            raise ApiError(405, "a schedule takes GET, PUT, DELETE; POST …/run fires it now")
 
     def _note_flash_header(self, store: Store):
         # The panel reports its free flash on /stream connects and
@@ -5133,34 +5879,48 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, 'body wants {"on": true} or {"on": false}')
         wait = self._show_wait(body)
         if body["on"]:
-            self._power_on(store, wait)
+            self._json(*self.power_on(store, wait))
         else:
-            self._power_off(store, wait)
+            self._json(*self.power_off(store, wait))
 
-    def _power_off(self, store: Store, wait: float):
+    # Power and named-scene starts are classmethods: the scheduler drives
+    # them from its own thread, with no request to answer, and must mean
+    # exactly what the page's Off and On and Play mean.
+
+    @classmethod
+    def named_scene(cls, store: Store, name: str) -> dict:
+        """A saved scene validated for this board, nested scenes expanded, or
+        the 400/404 that says why it cannot start here."""
+        scene = validate_scene(cls.scenes.get(name), cls.fx, cls.catalog, cls.scripts,
+                               store.panel, ctl_ok=can_be_told(store),
+                               lookup=cls.scenes.get, name=name)
+        cls.refuse_unplayable(store, scene, name)
+        return scene
+
+    @classmethod
+    def power_off(cls, store: Store, wait: float) -> tuple[int, dict]:
         target = resume_target(store)
-        spec = validate_show_spec({"kind": "black"}, self.fx, self.catalog,
-                                  self.scripts)
-        runner = self.bakery.runners.get(store.panel.id)
+        spec = validate_show_spec({"kind": "black"}, cls.fx, cls.catalog, cls.scripts)
+        runner = cls.bakery.runners.get(store.panel.id)
         if runner is not None:
             runner.cancel("the panel was turned off")
-        status, result = run_show(store, spec, wait, self.catalog, self.scripts, self.fx)
+        status, result = run_show(store, spec, wait, cls.catalog, cls.scripts, cls.fx)
         # Only a black that landed (or at least went out) replaces the memory:
         # a refused off must leave the last real one alone, and a panel that
         # was already black has nothing worth remembering.
         if target is not None and status in (200, 202):
             store.save_power(target)
         result["power"] = store.power_status()
-        self._json(status, result)
+        return status, result
 
-    def _power_on(self, store: Store, wait: float):
+    @classmethod
+    def power_on(cls, store: Store, wait: float) -> tuple[int, dict]:
         now = store.now()
         if now is not None and now["kind"] != "black":
             # Already on. Turning it "on" again would restart whatever is
             # running, which is the opposite of what the word promises.
-            self._json(200, {"panel": store.panel.id, "landed": True,
-                             "already": True, "power": store.power_status()})
-            return
+            return 200, {"panel": store.panel.id, "landed": True,
+                         "already": True, "power": store.power_status()}
         target = store.power_resume
         fallback = None
         if target is None:
@@ -5168,10 +5928,7 @@ class Handler(BaseHTTPRequestHandler):
         elif "scene" in target:
             name = str(target["scene"])
             try:
-                scene = validate_scene(self.scenes.get(name), self.fx,
-                                       self.catalog, self.scripts, store.panel,
-                                       ctl_ok=store.slots is not None)
-                self._refuse_unplayable(store, scene, name)
+                scene = cls.named_scene(store, name)
             except ApiError as exc:
                 if exc.status not in (400, 404):
                     raise
@@ -5185,20 +5942,19 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(409, f"{store.panel.id} holds no /stream right now "
                                             f"(off, on USB, or reconnecting); nothing to "
                                             f"relay the scene to")
-                self.bakery.runners[store.panel.id].start(name, scene)
+                cls.bakery.runners[store.panel.id].start(name, scene)
                 # Started, not proven: the runner's first step lands on its
                 # own thread, and its evidence (or last_error) is in
                 # status.scene — so no `landed` claim here.
-                self._json(200, {"panel": store.panel.id, "started": True,
-                                 "resumed": {"scene": name}, "fallback": None,
-                                 "scene": self.bakery.runners[store.panel.id].status(),
-                                 "power": store.power_status()})
-                return
+                return 200, {"panel": store.panel.id, "started": True,
+                             "resumed": {"scene": name}, "fallback": None,
+                             "scene": cls.bakery.runners[store.panel.id].status(),
+                             "power": store.power_status()}
         else:
             try:
-                spec = validate_show_spec(target, self.fx, self.catalog, self.scripts)
-                status, result = run_show(store, spec, wait, self.catalog,
-                                          self.scripts, self.fx)
+                spec = validate_show_spec(target, cls.fx, cls.catalog, cls.scripts)
+                status, result = run_show(store, spec, wait, cls.catalog,
+                                          cls.scripts, cls.fx)
             except ApiError as exc:
                 # A 400 is the board or the library saying the saved thing is
                 # no longer there (an effect dropped from flash, a script
@@ -5212,14 +5968,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 result.update({"resumed": target, "fallback": None,
                                "power": store.power_status()})
-                self._json(status, result)
-                return
-        spec = validate_show_spec({"kind": "server"}, self.fx, self.catalog,
-                                  self.scripts)
-        status, result = run_show(store, spec, wait, self.catalog, self.scripts, self.fx)
+                return status, result
+        spec = validate_show_spec({"kind": "server"}, cls.fx, cls.catalog, cls.scripts)
+        status, result = run_show(store, spec, wait, cls.catalog, cls.scripts, cls.fx)
         result.update({"resumed": spec, "fallback": fallback,
                        "power": store.power_status()})
-        self._json(status, result)
+        return status, result
 
     def _slot_view(self, store: Store) -> dict:
         """What this panel's carousel is meant to be holding, and what the
@@ -5973,10 +6727,16 @@ class Handler(BaseHTTPRequestHandler):
         if model is not None and model not in {p.model for p in PANELS}:
             raise ApiError(400, f"no model {model!r}; models are "
                                 f"{', '.join(sorted({p.model for p in PANELS}))}")
-        self._json(200, {"scenes": self.scenes.list(model),
-                         "limits": {"step_min_seconds": STEP_MIN_SECONDS,
-                                    "step_max_seconds": STEP_MAX_SECONDS,
-                                    "max_steps": SCENE_MAX_STEPS}})
+        self._json(200, {"scenes": self.scenes.list(model), "limits": scene_limits()})
+
+    def _scene_lookup(self, override: dict | None = None):
+        """name -> raw saved scene, as validate_scene and scene_plan take it;
+        `override` stands in for scenes not saved yet (a PUT being checked)."""
+        def lookup(name: str) -> dict:
+            if override and name in override:
+                return override[name]
+            return self.scenes.get(name)
+        return lookup
 
     def _scene_item(self, name: str):
         """`/scenes/<name>`: GET one, PUT to save it, DELETE to drop it.
@@ -6004,18 +6764,40 @@ class Handler(BaseHTTPRequestHandler):
             if model is None:
                 existing = self.scenes.list().get(name)
                 model = (existing["model"] if existing
-                         else infer_scene_model(body, self.bakery.stores))
-            boards = [p for p in PANELS if p.model == model]
-            if not boards:
-                raise ApiError(400, f"no model {model!r}; models are "
-                                    f"{', '.join(sorted({p.model for p in PANELS}))}")
-            panel = next((p for p in boards if p.stream_host), boards[0])
+                         else infer_scene_model(body, self.bakery.stores, self.scenes.list()))
+            panel = model_panel(model)
+            lookup = self._scene_lookup({name: {**body, "model": model}})
             scene = validate_scene({**body, "model": model}, self.fx, self.catalog,
-                                   self.scripts, panel)
+                                   self.scripts, panel, lookup=lookup, name=name)
+            # Every scene that plays this one is checked again with the new
+            # version in place: a deeper `calm` can push `evening`, which
+            # names it, past the depth or size limit, and that is refused
+            # here rather than found when `evening` next starts.
+            for other, raw in self.scenes.list().items():
+                if other == name or not scene_reaches(raw, name, lookup):
+                    continue
+                try:
+                    validate_scene(raw, self.fx, self.catalog, self.scripts,
+                                   model_panel(raw["model"]), lookup=lookup, name=other)
+                except ApiError as exc:
+                    raise ApiError(400, f"scene {other!r} plays {name!r}, and with this "
+                                        f"version it would not be valid: "
+                                        f"{exc.message}") from exc
             saved = self.scenes.put(name, scene, model)
             self._made("scene", name)
             self._json(200, {"name": name, "scene": saved})
         elif self.command == "DELETE":
+            self.scenes.get(name)                      # 404 first, as before
+            users = self.scenes.users(name)
+            rules = self.schedules.using_scene(name)
+            if users or rules:
+                raise ApiError(409, f"scene {name!r} is still used — "
+                               + "; ".join(filter(None, [
+                                   f"played by scene(s) {', '.join(users)}" if users else "",
+                                   f"started by schedule(s) "
+                                   f"{', '.join(r['label'] or r['id'] for r in rules)}"
+                                   if rules else ""]))
+                               + "; take it out of those first")
             self.scenes.delete(name)
             self.provenance.forget("scene", name)
             self._json(200, {"name": name, "deleted": True})
@@ -6045,22 +6827,26 @@ class Handler(BaseHTTPRequestHandler):
             runner.skip(-1)
         elif "scene" in body or "steps" in body:
             name = str(body.get("scene") or "")
-            raw = self.scenes.get(name) if name else body
-            scene = validate_scene(raw, self.fx, self.catalog, self.scripts,
-                                   store.panel, ctl_ok=store.slots is not None)
-            self._refuse_unplayable(store, scene, name)
+            if name:
+                scene = self.named_scene(store, name)
+            else:
+                scene = validate_scene(body, self.fx, self.catalog, self.scripts,
+                                       store.panel, ctl_ok=can_be_told(store),
+                                       lookup=self.scenes.get)
+                self.refuse_unplayable(store, scene, name)
             runner.start(name, scene)
         else:
             raise ApiError(400, 'nothing to do: send {"scene": NAME}, {"steps": [...]}, '
                                 'or one of stop/pause/resume/next/previous')
         self._json(200, {"panel": store.panel.id, "scene": runner.status()})
 
-    def _refuse_unplayable(self, store: Store, scene: dict, name: str):
+    @classmethod
+    def refuse_unplayable(cls, store: Store, scene: dict, name: str):
         """A scene none of whose steps this board can play would only cycle
         through skips; refuse it with what it would take instead. A scene
         with some steps missing starts and passes over those (the UI's "play
         without them"), so installing first is a choice, never a toll."""
-        plan = scene_plan(store, scene, self.catalog)
+        plan = scene_plan(store, scene, cls.catalog)
         if plan["playable"]:
             return
         what = ", ".join(f"{i['source']['kind']} {i['source']['name']}"
@@ -6078,12 +6864,10 @@ class Handler(BaseHTTPRequestHandler):
         scenes = self.scenes.list(store.panel.model)
         out = {}
         for name, scene in scenes.items():
-            out[name] = {**scene, "plan": scene_plan(store, scene, self.catalog)}
+            out[name] = {**scene, "plan": scene_plan(store, scene, self.catalog,
+                                                     lookup=self.scenes.get)}
         self._json(200, {"panel": store.panel.id, "model": store.panel.model,
-                         "scenes": out,
-                         "limits": {"step_min_seconds": STEP_MIN_SECONDS,
-                                    "step_max_seconds": STEP_MAX_SECONDS,
-                                    "max_steps": SCENE_MAX_STEPS}})
+                         "scenes": out, "limits": scene_limits()})
 
     def _presets_list(self):
         self._json(200, {"presets": self.presets.list()})
@@ -6219,8 +7003,11 @@ class Handler(BaseHTTPRequestHandler):
             steps = scene.get("steps") or []
             out["facts"] = {"saved_at": scene.get("saved_at"), "loop": scene.get("loop"),
                             "shuffle": scene.get("shuffle"),
-                            "seconds": sum(float(s.get("seconds") or 0) for s in steps),
+                            "seconds": scene_seconds(scene, self.scenes.get),
                             "steps": [{"kind": s.get("kind"), "name": s.get("name"),
+                                       "seconds": s.get("seconds"), "times": s.get("times")}
+                                      if s.get("kind") == "scene" else
+                                      {"kind": s.get("kind"), "name": s.get("name"),
                                        "seconds": s.get("seconds")} for s in steps]}
         # Made before this server kept a record: the file's own time is the
         # nearest fact there is, and it is the last write, not the first.
@@ -6242,7 +7029,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _used_by(self, kind: str, ident: str) -> dict:
         """Presets and scenes that name this visual. A preset is what becomes
-        an Apple Home input, so this is also "which inputs play it"."""
+        an Apple Home input, so this is also "which inputs play it". A scene
+        is used by the scenes that play it and the schedules that start it."""
+        if kind == "scene":
+            return {"presets": [], "scenes": self.scenes.users(ident),
+                    "schedules": [r["label"] or r["id"]
+                                  for r in self.schedules.using_scene(ident)]}
         if kind not in ("catalog", "fx", "live", "pattern"):
             return {"presets": [], "scenes": []}
 
@@ -6361,6 +7153,41 @@ class Handler(BaseHTTPRequestHandler):
 # M4's ESP32SPI link, not on this server.
 
 
+def schedule_act(rule: dict) -> tuple[str, str]:
+    """What a schedule rule does when its moment comes: exactly what Play,
+    Off and On do on the page (Handler.named_scene, power_off, power_on), so
+    the clock has no second meaning for any of them. A scene starts even
+    when the board is not connected — the runner keeps it, and it plays
+    when the board is back, which is what "at sunset, play calm" means to a
+    board that was unplugged at sunset. Off and On need the board, and say
+    so when it is not there."""
+    store = Handler.bakery.stores[rule["panel"]]
+    action = rule["action"]
+    if "scene" in action:
+        name = action["scene"]
+        scene = Handler.named_scene(store, name)
+        Handler.bakery.runners[store.panel.id].start(name, scene)
+        with store.change:
+            online = store.streams > 0
+        return "ok", (f"started scene {name}" if online else
+                      f"started scene {name}; {store.panel.id} is not connected, so it "
+                      f"plays when the board is back")
+    status, result = (Handler.power_on if action["power"] == "on"
+                      else Handler.power_off)(store, SHOW_WAIT_DEFAULT_S)
+    if status >= 400:
+        return "error", str(result.get("error") or f"answered {status}")
+    if result.get("already"):
+        return "ok", "already on"
+    parts = [f"turned {action['power']}"]
+    if result.get("started"):
+        parts.append(f"resumed scene {result['resumed']['scene']}")
+    elif result.get("landed") is False:
+        parts.append("sent; the board has not confirmed it yet")
+    if result.get("fallback"):
+        parts.append(result["fallback"])
+    return "ok", "; ".join(parts)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"),
@@ -6430,6 +7257,11 @@ def main():
         bakery.runners[panel.id] = runner
         store.scene_runner = runner
         runner.resume_saved()
+    # After the runners, so a rule whose moment came during the rollout acts
+    # on a board whose scene state is already back.
+    Handler.schedules = Schedules(data_dir / "schedules.json", act=schedule_act)
+    Handler.schedules.load()
+    Handler.schedules.start()
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
     log("[serve] led-visualsgen on http://%s:%d (data %s, ui %d bytes)"

@@ -18,8 +18,10 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from datetime import date, datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
@@ -114,6 +116,8 @@ def server(tmp_path_factory):
             lambda spec, _s=store: srv.resolve_step(_s, spec, srv.Handler.catalog))
         bakery.runners[panel.id] = runner
         store.scene_runner = runner
+    # Schedules as in main(), with the clock not started: tests call tick().
+    srv.Handler.schedules = srv.Schedules(data / "schedules.json", act=srv.schedule_act)
     # The firmware directory as the image has it: the repo's boards/ plus the
     # M4's compiled program, which only the Dockerfile builds (it needs the
     # board's own mpy-cross). Stand-in bytes are enough for the routes.
@@ -2470,6 +2474,306 @@ def test_a_scene_outlives_the_process_that_started_it(server, frame_port):
     assert jcall(server, "GET", "/p/s3/status")[2]["scene"] is None
     assert not path.exists()
     assert jcall(server, "DELETE", "/scenes/persisted")[0] == 200
+
+
+def _m4_with_slots(server, names):
+    """The M4 reporting gif slots, so steps naming them resolve as playable."""
+    m4 = server.bakery.stores["m4"]
+    saved = m4.slots
+    m4.slots = [{"kind": "black", "index": 0, "name": "black", "current": True}] + [
+        {"kind": "gif", "index": i + 2, "name": n, "current": False}
+        for i, n in enumerate(names)]
+    return m4, saved
+
+
+def test_a_scene_plays_another_scene_and_hands_back(server, monkeypatch, tmp_path):
+    """A nested scene plays through `times` times and then the outer scene
+    moves on: its own loop does not trap the runner, the status names where
+    in the nesting the panel is, readiness counts its shows, a restart
+    resumes inside it, and it cannot be deleted while something plays it."""
+    m4, saved = _m4_with_slots(server, ["a", "b", "c"])
+    runner, shown = m4.scene_runner, []
+    monkeypatch.setattr(runner, "show",
+                        lambda spec, wait, stop: shown.append(spec["name"]) or (200, {}))
+    gif = lambda n: {"kind": "gif", "name": n, "seconds": 10}
+    try:
+        assert jcall(server, "PUT", "/scenes/calm",
+                     {"model": "m4", "loop": True, "steps": [gif("a"), gif("b")]})[0] == 200
+        # No model: a scene that plays an M4 scene is an M4 scene.
+        status, _, body = jcall(server, "PUT", "/scenes/evening", {"loop": False, "steps": [
+            gif("c"), {"kind": "scene", "name": "calm", "times": 2},
+            {"kind": "black", "seconds": 10}]})
+        assert status == 200, body
+        assert body["scene"]["model"] == "m4"
+        assert body["scene"]["steps"][1] == {"kind": "scene", "name": "calm", "times": 2}
+
+        plan = jcall(server, "GET", "/p/m4/scenes")[2]["scenes"]["evening"]["plan"]
+        assert [s["how"] for s in plan["steps"]] == ["slot", "scene", "instant"]
+        assert plan["steps"][1]["times"] == 2 and plan["steps"][1]["plan"]["shows"] == 2
+        assert plan["shows"] == 4 and plan["ready"] is True and plan["lap_seconds"] == 60
+
+        assert jcall(server, "POST", "/p/m4/scene", {"scene": "evening"})[0] == 200
+        for k in range(1, 6):
+            assert wait_for(lambda: len(shown) == k), shown
+            if k == 4:
+                sc = runner.status()
+                assert sc["step"] == 4 and sc["of"] == 6
+                assert sc["path"] == [{"scene": "evening", "step": 2, "of": 3},
+                                      {"scene": "calm", "step": 1, "of": 2}]
+                fresh = server.mod.SceneRunner(m4, tmp_path / "scene.json",
+                                               lambda spec, wait, stop: (200, {}),
+                                               lambda spec: {"how": "slot"})
+                shutil.copy(runner.path, fresh.path)
+                fresh.resume_saved()
+                try:
+                    assert fresh.status()["path"] == sc["path"]
+                finally:
+                    fresh.cancel("test over")
+            jcall(server, "POST", "/p/m4/scene", {"next": True})
+        assert wait_for(lambda: len(shown) == 6)
+        assert shown == ["c", "a", "b", "a", "b", "black"]
+        jcall(server, "POST", "/p/m4/scene", {"next": True})   # past the end, no loop
+        assert runner.status()["playing"] is False and runner.status()["step"] == 6
+
+        status, _, body = jcall(server, "DELETE", "/scenes/calm")
+        assert status == 409 and "evening" in body["error"]
+        info = jcall(server, "GET", "/info/scene/calm")[2]
+        assert info["used_by"]["scenes"] == ["evening"]
+        assert jcall(server, "GET", "/info/scene/evening")[2]["facts"]["seconds"] == 60
+    finally:
+        jcall(server, "POST", "/p/m4/scene", {"stop": True})
+        m4.slots = saved
+        jcall(server, "DELETE", "/scenes/evening")
+        jcall(server, "DELETE", "/scenes/calm")
+
+
+def test_nested_scenes_refuse_loops_depth_size_and_other_models(server):
+    """Every way a nesting could make a runner that never finishes, or one
+    too big to lay out, is refused when it is saved — including an edit to a
+    scene that pushes a scene playing it past a limit."""
+    m4, saved = _m4_with_slots(server, ["a"])
+    mod, made = server.mod, []
+    one = [{"kind": "gif", "name": "a", "seconds": 10}]
+
+    def put(name, steps, model="m4"):
+        status, _, body = jcall(server, "PUT", f"/scenes/{name}",
+                                {"model": model, "steps": steps})
+        if status == 200:
+            made.append(name)
+        return status, body.get("error", "")
+
+    nest = lambda n, times=1: {"kind": "scene", "name": n, "times": times}
+    try:
+        assert put("d1", one)[0] == 200
+        for k in range(2, mod.SCENE_MAX_DEPTH + 1):
+            assert put(f"d{k}", [nest(f"d{k - 1}")])[0] == 200
+        status, err = put("d5", [nest("d4")])
+        assert status == 400 and "nests too deep" in err
+        # Deepening d1 would push d4, which plays it, past the limit.
+        assert put("leaf", one)[0] == 200
+        status, err = put("d1", [nest("leaf")])
+        assert status == 400 and "'d4' plays 'd1'" in err
+
+        status, err = put("d1", [nest("d3")])
+        assert status == 400 and "'d1' → 'd3' → 'd2' → 'd1' is a loop" in err
+        assert put("self", [nest("self")])[1].endswith("a scene cannot contain itself")
+
+        assert put("wide", one * mod.SCENE_MAX_STEPS)[0] == 200
+        status, err = put("huge", [nest("wide", mod.SCENE_MAX_TIMES)])
+        assert status == 400 and "one lap of this scene is 1280 shows" in err
+        assert put("ok-times", [nest("wide", 2)])[0] == 200
+        assert put("bad-times", [nest("wide", 0)])[0] == 400
+        status, err = put("timed", [{**nest("leaf"), "seconds": 30}])
+        assert status == 400 and "seconds has no meaning" in err
+        assert "no scene 'ghost'" in put("ghost-user", [nest("ghost")])[1]
+
+        assert jcall(server, "PUT", "/scenes/s3-only",
+                     {"model": "s3", "steps": [{"kind": "fx", "name": "aurora",
+                                                "seconds": 10}]})[0] == 200
+        made.append("s3-only")
+        status, err = put("crossed", [nest("s3-only")])
+        assert status == 400 and "written for model 's3'" in err
+    finally:
+        m4.slots = saved
+        for name in reversed(made):
+            jcall(server, "DELETE", f"/scenes/{name}")
+
+
+def test_an_outer_shuffle_moves_a_nested_scene_as_one_block(server):
+    """Shuffle reorders a scene's own items: a nested scene stays contiguous
+    and in its own order, and every lap holds every show exactly once per
+    pass."""
+    mod = server.mod
+    leaf = lambda n: {"kind": "gif", "name": n, "seconds": 10}
+    inner = {"steps": [leaf("i1"), leaf("i2"), leaf("i3")], "loop": True, "shuffle": False}
+    outer = {"steps": [leaf("o1"), {"kind": "scene", "name": "in", "times": 2, "scene": inner},
+                       leaf("o2"), leaf("o3")], "loop": True, "shuffle": True}
+    leaves, tree = mod.scene_tree(outer, "out")
+    names = [lf["spec"]["name"] for lf in leaves]
+    firsts = set()
+    for _ in range(200):
+        lap = [names[i] for i in mod.scene_lap(tree)]
+        assert sorted(lap) == sorted(["o1", "o2", "o3"] + ["i1", "i2", "i3"] * 2)
+        start = lap.index("i1")
+        assert lap[start:start + 6] == ["i1", "i2", "i3"] * 2
+        firsts.add(lap[0])
+    assert firsts == {"o1", "o2", "o3", "i1"}     # it does shuffle
+
+
+def test_sun_times_match_published_tables():
+    """Chicago's solstices against the US Naval Observatory's tables, to the
+    couple of minutes a sunset rule can tell apart; and the polar night,
+    which has no sunset to schedule by."""
+    mod = _load_server()
+    chicago = ZoneInfo("America/Chicago")
+    for day, rise, set_ in ((date(2026, 6, 21), "05:15", "20:29"),
+                            (date(2026, 12, 21), "07:15", "16:22")):
+        r, s = mod.sun_times(day, 41.88, -87.63)
+        for got, want in ((r, rise), (s, set_)):
+            local = got.astimezone(chicago)
+            assert local.date() == day
+            hh, mm = map(int, want.split(":"))
+            assert abs((local.hour * 60 + local.minute) - (hh * 60 + mm)) <= 3, (day, local)
+    assert mod.sun_times(date(2026, 12, 21), 78.2, 15.6) == (None, None)
+
+
+def test_a_schedule_fires_once_per_moment_and_says_what_it_missed(tmp_path):
+    """The clock is injected: a rule fires on the first tick at or after its
+    moment, never twice for one moment, still fires inside the grace after
+    a restart, records a moment it was too late for, keeps to its days and
+    to wall-clock time across a DST change, and an edit does not fire a
+    moment that passed before it."""
+    mod = _load_server()
+    chicago = ZoneInfo("America/Chicago")
+    clock = [datetime(2026, 10, 29, 12, 0, tzinfo=chicago)]
+    acted = []
+    sched = mod.Schedules(tmp_path / "schedules.json",
+                          act=lambda rule: acted.append(rule["id"]) or ("ok", "done"),
+                          clock=lambda: clock[0])
+    sched.set_site({"lat": 41.88, "lon": -87.63, "tz": "America/Chicago"})
+    rule = sched.create({"panel": "m4", "when": {"time": "21:30"},
+                         "action": {"power": "off"}}, lambda n: None)
+    rid = rule["id"]
+    assert rule["next_at"] == "2026-10-29T21:30:00-05:00"
+
+    def at(*args):
+        clock[0] = datetime(*args, tzinfo=chicago)
+        return sched.tick()
+
+    assert at(2026, 10, 29, 21, 29) == []
+    assert at(2026, 10, 29, 21, 30, 10) == [rid]
+    assert at(2026, 10, 29, 21, 31) == []
+    assert sched.view(rid)["last"]["result"] == "ok"
+    # Down over the moment, back four minutes later: still fires.
+    assert at(2026, 10, 30, 21, 34) == [rid]
+    # Back forty minutes later: too late, and it says so.
+    assert at(2026, 10, 31, 22, 10) == []
+    last = sched.view(rid)["last"]
+    assert last["result"] == "missed" and "21:30" in last["detail"]
+    # Across the fall-back change (Nov 1) 21:30 stays 21:30 local.
+    assert sched.view(rid)["next_at"] == "2026-11-01T21:30:00-06:00"
+    assert at(2026, 11, 1, 21, 30, 5) == [rid]
+    # Weekdays only: Saturday Nov 7 is skipped, Monday Nov 9 is next.
+    sched.replace(rid, {"panel": "m4", "when": {"time": "21:30"},
+                        "days": ["mon", "tue", "wed", "thu", "fri"],
+                        "action": {"power": "off"}}, lambda n: None)
+    clock[0] = datetime(2026, 11, 7, 12, 0, tzinfo=chicago)
+    assert sched.view(rid)["next_at"] == "2026-11-09T21:30:00-06:00"
+    # An edit at 21:45 does not fire the 21:30 that passed before it.
+    clock[0] = datetime(2026, 11, 9, 21, 45, tzinfo=chicago)
+    sched.replace(rid, {"panel": "m4", "when": {"time": "21:30"},
+                        "action": {"power": "off"}}, lambda n: None)
+    assert sched.tick() == []
+    # Sunset, fifteen minutes early: Nov 10 sunset in Chicago is ~16:35.
+    sun = sched.create({"panel": "m4", "when": {"sun": "sunset", "offset_minutes": -15},
+                        "action": {"power": "on"}}, lambda n: None)
+    nxt = datetime.fromisoformat(sun["next_at"])
+    assert nxt.date() == date(2026, 11, 10) and abs(nxt.hour * 60 + nxt.minute - 980) <= 3
+    assert acted == [rid] * 3 + []
+    # Persisted: a fresh store reads the same rules and last results.
+    again = mod.Schedules(tmp_path / "schedules.json", clock=lambda: clock[0])
+    again.load()
+    assert again.view(rid)["last"]["result"] == "ok" and again.site["tz"] == "America/Chicago"
+
+
+def test_schedules_api_checks_rules_and_acts_like_the_page(server):
+    """Rules are checked against the boards and scenes they name; a rule's
+    action is the page's own Play / Off; a scene a rule starts cannot be
+    deleted from under it; a board's status names its next scheduled act."""
+    m4, saved = _m4_with_slots(server, ["a"])
+    sched = server.mod.Handler.schedules
+    assert jcall(server, "PUT", "/scenes/nightly",
+                 {"model": "m4", "steps": [{"kind": "gif", "name": "a", "seconds": 60}]})[0] == 200
+    try:
+        bad = [({"panel": "m4", "when": {"time": "25:00"}, "action": {"power": "off"}}, "HH:MM"),
+               ({"panel": "m4", "when": {"sun": "sunset"}, "action": {"power": "off"}},
+                "location first"),
+               ({"panel": "m4", "when": {"time": "21:00"}, "action": {"scene": "ghost"}},
+                "no scene 'ghost'"),
+               ({"panel": "s3", "when": {"time": "21:00"}, "action": {"scene": "nightly"}},
+                "written for model 'm4'"),
+               ({"panel": "m4", "when": {"time": "21:00"}, "days": [],
+                 "action": {"power": "on"}}, "non-empty"),
+               ({"panel": "m4", "when": {"time": "21:00"}, "action": {"power": "dim"}},
+                "action is")]
+        for body, why in bad:
+            status, _, out = jcall(server, "POST", "/schedules", body)
+            assert status == 400 and why in out["error"], (body, out)
+        assert jcall(server, "PUT", "/site", {"lat": 91, "lon": 0})[0] == 400
+        assert jcall(server, "PUT", "/site", {"lat": 41.88})[0] == 400
+        site = jcall(server, "PUT", "/site", {"lat": 41.88, "lon": -87.63,
+                                              "tz": "America/Chicago"})[2]
+        assert site["tz_from"] == "site" and site["sun"]["sunset"]
+        dusk = jcall(server, "POST", "/schedules",
+                     {"label": "dusk", "panel": "m4", "when": {"sun": "sunset"},
+                      "action": {"power": "on"}})[2]["rule"]
+        status, _, out = jcall(server, "PUT", "/site", {"lat": None, "lon": None})
+        assert status == 400 and "dusk follow the sun" in out["error"]
+        assert jcall(server, "DELETE", f"/schedules/{dusk['id']}")[0] == 200
+
+        status, _, out = jcall(server, "POST", "/schedules",
+                               {"label": "night", "panel": "64x32", "when": {"time": "23:00"},
+                                "action": {"scene": "nightly"}})
+        assert status == 201, out
+        rule = out["rule"]
+        assert rule["panel"] == "m4" and rule["next_at"] and rule["last"] is None
+        nxt = jcall(server, "GET", "/status")[2]["panels"]["m4"]["schedule"]["next"]
+        assert nxt["id"] == rule["id"] and nxt["action"] == {"scene": "nightly"}
+        assert [r["id"] for r in jcall(server, "GET", "/schedules?panel=m4")[2]["rules"]] \
+            == [rule["id"]]
+        assert jcall(server, "GET", "/schedules?panel=s3")[2]["rules"] == []
+
+        status, _, out = jcall(server, "DELETE", "/scenes/nightly")
+        assert status == 409 and "night" in out["error"]
+
+        # Run now: the scene starts though the board holds no stream, and
+        # the rule says it will play when the board is back.
+        out = jcall(server, "POST", f"/schedules/{rule['id']}/run")[2]["rule"]
+        assert out["last"]["result"] == "ok" and "not connected" in out["last"]["detail"]
+        assert m4.scene_runner.status()["name"] == "nightly"
+        # Nor has it reported since a restart: still started, as a resumed
+        # scene would be — the first local run refused every step here.
+        m4.slots = None
+        jcall(server, "POST", "/p/m4/scene", {"stop": True})
+        out = jcall(server, "POST", f"/schedules/{rule['id']}/run")[2]["rule"]
+        assert out["last"]["result"] == "ok", out["last"]
+        assert m4.scene_runner.status()["name"] == "nightly"
+        # Off needs the board: the failure is the rule's to show.
+        off = jcall(server, "POST", "/schedules",
+                    {"panel": "m4", "when": {"time": "23:30"}, "action": {"power": "off"}})[2]
+        out = jcall(server, "POST", f"/schedules/{off['rule']['id']}/run")[2]["rule"]
+        assert out["last"]["result"] == "error" and "no /stream" in out["last"]["detail"]
+
+        assert jcall(server, "DELETE", f"/schedules/{rule['id']}")[0] == 200
+        assert jcall(server, "DELETE", f"/schedules/{off['rule']['id']}")[0] == 200
+        assert jcall(server, "GET", f"/schedules/{rule['id']}")[0] == 404
+    finally:
+        jcall(server, "POST", "/p/m4/scene", {"stop": True})
+        m4.slots = saved
+        for r in list(sched.rules):
+            sched.delete(r)
+        jcall(server, "DELETE", "/scenes/nightly")
+        jcall(server, "PUT", "/site", {"lat": None, "lon": None, "tz": None})
 
 
 def test_firmware_is_served_with_the_digests_the_board_checks(server):

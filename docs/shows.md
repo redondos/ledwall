@@ -89,9 +89,11 @@ curl -X POST $S/p/s3/scene -d '{"next":true}'     # also pause/resume/previous/s
 ```
 
 `GET /p/<panel>/status` grows a `scene` key — `{name, step, of, playing, loop,
-shuffle, current: {kind,name,seconds}, next_at, last_error, skipping}`, `null` when
-nothing is running. `step` is **1-based and names what is on the panel**, never
-what is coming, because it is printed next to a picture someone can see.
+shuffle, current: {kind,name,seconds}, path, next_at, last_error, skipping}`,
+`null` when nothing is running. `step` is **1-based and names what is on the
+panel**, never what is coming, because it is printed next to a picture someone
+can see. `path` (0.26.0) is where that is in the nesting, root first:
+`[{scene, step, of}, …]`, one entry for a flat scene.
 
 Four behaviours, each a decision rather than a default:
 
@@ -139,12 +141,90 @@ Four behaviours, each a decision rather than a default:
   dropping it to whatever is on flash (measured: step 2 before a restart, back
   up and running after it).
 
+### Scenes inside scenes (0.26.0)
+
+A step can name another saved scene: `{"kind": "scene", "name": "calm",
+"times": 2}`. One concept covers both "a sequence of scenes" and nesting — a
+sequence is just a scene whose steps are scenes — so there is no second
+object with its own list, runner, restart rule and Home input.
+
+- **A reference, not a copy.** What is saved is the name; editing `calm`
+  changes every scene that plays it, from the next time one starts (a running
+  scene keeps the expansion it started with).
+- **It plays through and hands back.** `times` (1–20) passes, then the outer
+  scene moves on. The inner scene's own `loop` is ignored — a nested loop would
+  never give the panel back; its `shuffle` applies, with a fresh order on each
+  pass. An outer `shuffle` moves a nested scene as one block and never mixes
+  its shows into the rest.
+- **Refused when saved, not discovered when played:** a scene that ends up
+  containing itself (the error names the loop, `'d1' → 'd3' → 'd2' → 'd1'`),
+  more than 4 levels counting the outer scene, more than 1,000 shows in one
+  lap once `times` is counted out, a scene of another model, a `seconds` on a
+  scene step (it lasts as long as its own steps). An edit that would push a
+  scene that plays it past one of those limits is refused too, naming that
+  scene. Deleting a scene another scene or a schedule uses is `409`, naming
+  them. `GET /scenes` advertises `max_depth`, `max_times`, `max_leaves`.
+- **Readiness counts shows, not passes.** A scene step's plan entry is
+  `{how: "scene", scene, times, plan}`; the totals (`ready`, `playable`,
+  `installs`, …) count each show the lap contains once, plus `shows` and
+  `lap_seconds` (the whole lap, `times` included).
+- `step`/`of` stay the place in the whole lap — `of` is every show, nested
+  ones and repeats counted out — and `path` says which scene that is in.
+
 Deliberately absent: **transitions**. A crossfade is only possible between
 things the *server* renders; there is no way to fade from a flash GIF to a live
 script, because the board owns one and the server owns the other. Faking it
-through a black step is worse than a clean cut. Also absent: **schedules**
-("start `evening` at sunset") — that belongs on top of scenes, not inside them,
-and is one cron away once this exists.
+through a black step is worse than a clean cut.
+
+## Schedules: when, on top of what (0.26.0)
+
+A scene is what plays; a schedule is when. Rules act on one board at a time
+of day — **start a scene**, **turn the board off**, **turn it on** — every day
+or on chosen days, at a wall-clock time (`{"time": "21:30"}`) or relative to
+the sun (`{"sun": "sunset", "offset_minutes": -15}`, ±180).
+
+```sh
+curl -X PUT $S/site -d '{"lat":41.9,"lon":-87.6,"tz":"America/Chicago"}'
+curl -X POST $S/schedules -d '{"label":"evening","panel":"s3",
+  "when":{"sun":"sunset","offset_minutes":-15},"action":{"scene":"evening"}}'
+curl -X POST $S/schedules -d '{"panel":"s3","when":{"time":"00:30"},
+  "days":["sun","mon","tue","wed","thu"],"action":{"power":"off"}}'
+curl -s $S/schedules                     # rules with next_at and last
+curl -X POST $S/schedules/<id>/run       # do it now, as the clock would
+```
+
+- **The site is where the wall is and which clock it reads.** Sunrise and
+  sunset are computed here (the sunrise equation; within a couple of minutes
+  of the published tables, pinned by a test against Chicago's solstices) —
+  the pod has no internet and needs none. The location is kept on the data
+  volume only, never in git or the chart; the page offers the browser's
+  location, rounded to 2 decimals (about a kilometre, a few seconds of
+  sunset). Time zone: the site's, else env `TZ`, else UTC (`tz_from` says
+  which); a wall-clock rule stays at 21:30 local across a DST change.
+- **One firing per moment, and it says what it did.** Each rule keeps `last`
+  — `ok`, `error` or `missed`, with the reason — because a rule that failed at
+  3 am and said so nowhere is a rule nobody trusts. The clock is read every
+  15 s. A moment that passed while the server was down still fires if it
+  comes back within 10 minutes (a rollout); later than that it is recorded
+  as missed rather than firing "evening" at 2 am. Editing a rule (or moving
+  the site) never fires a moment that passed before the edit.
+- **The actions are the page's own Play, Off and On** (`Handler.named_scene`,
+  `power_off`, `power_on`), so the clock has no second meaning for any of
+  them: Off remembers what it replaced, On puts it back. A scene starts even
+  when the board is not connected — the runner keeps it and it plays when the
+  board is back; Off and On need the board and record an error when it is
+  not there.
+- **A manual choice still wins until the next moment.** Choosing something by
+  hand cancels a scheduled scene as it cancels any scene; the schedule acts
+  again at its next time, not sooner.
+- Rules name scenes by name and are checked against them: the scene must
+  exist and be of the board's model, and a scene a rule starts cannot be
+  deleted from under it. `GET /p/<panel>/status` carries
+  `schedule.next` — the next thing the clock will do to that board.
+
+This also covers most of "auto-dark on a schedule" (`TODO.md` §0d.2): off in
+the small hours and a dim scene in the evening are two rules. A brightness cap
+per hour is not here: there is no board-level brightness to schedule.
 
 ## Live content: streams, effects on the server, live scripts
 
