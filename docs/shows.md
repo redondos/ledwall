@@ -177,9 +177,10 @@ object with its own list, runner, restart rule and Home input.
 > program stopping at a stream switch 14 minutes in, and the panel stayed blank
 > until it was reset by hand. The cause is unknown
 > ([incident](operations/incident-2026-11-10-boards-dark-after-0.28.0.md)).
-> Since 0.29.0 the S3 records an exception and resets itself after one, but a
-> hang still leaves it blank until the watchdog (#31) lands, so don't leave
-> random mode running unwatched until then.
+> Since 0.29.0 the S3 records an exception and resets itself after one, since
+> 0.32.0 it resets out of safe mode, and since 0.33.0 a hardware watchdog
+> resets it after 60 s without a frame (#31). The M4 has no watchdog yet, so
+> watch it in random mode.
 
 For "show me something different" without writing a scene. The board's
 Now page has a **Random** button that opens the mix sheet, and the API

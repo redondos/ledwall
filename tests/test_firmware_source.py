@@ -249,3 +249,48 @@ def test_the_s3_resets_out_of_safe_mode_a_few_times_and_says_why(tmp_path):
     env["safemode_install"]()
     assert (tmp_path / "safemode.py").read_text() == src
     assert not (tmp_path / "safemode.py.tmp").exists()
+
+
+def test_the_s3_arms_a_reset_watchdog_that_outlasts_its_longest_blocking_call():
+    """Issue #31: the S3 arms microcontroller.watchdog in RESET mode, feeds
+    it only through wdt_feed, says wdt=off when the build has no watchdog,
+    and no single blocking call it makes can outlast the timeout."""
+    import builtins
+    import types
+
+    path = ROOT / "boards" / "matrixportal-s3" / "code.py"
+    tree = ast.parse(path.read_text())
+    body = [n for n in tree.body
+            if (isinstance(n, ast.FunctionDef) and n.name in {"wdt_arm", "wdt_feed"})
+            or (isinstance(n, ast.Assign) and {t.id for t in n.targets if isinstance(t, ast.Name)}
+                & {"WDT_S", "WIFI_TIMEOUT_S", "HTTP_TIMEOUT_S", "IDLE_S", "wdt"})]
+    code = compile(ast.Module(body=body, type_ignores=[]), str(path), "exec")
+
+    def boot(has_watchdog):
+        feeds = []
+        dog = types.SimpleNamespace(timeout=None, mode=None, feed=lambda: feeds.append(1))
+        mode = types.SimpleNamespace(RESET="RESET", RAISE="RAISE")
+
+        def imp(name, *a):
+            if name == "watchdog":
+                if not has_watchdog:
+                    raise ImportError("no module named 'watchdog'")
+                return types.SimpleNamespace(WatchDogMode=mode)
+            return builtins.__import__(name, *a)
+
+        env = {"__builtins__": {**vars(builtins), "__import__": imp},
+               "microcontroller": types.SimpleNamespace(watchdog=dog)}
+        exec(code, env)
+        why = env["wdt_arm"]()
+        env["wdt_feed"]()
+        return env, dog, why, len(feeds)
+
+    env, dog, why, fed = boot(True)
+    assert why is None and env["wdt"] is dog
+    assert (dog.mode, dog.timeout, fed) == ("RESET", env["WDT_S"], 1)
+    # Wifi connect (fed per candidate) and the TLS request timeout are the
+    # longest single calls between feeds; keep a 2x margin under the timeout.
+    assert max(env["WIFI_TIMEOUT_S"], 8.0, env["HTTP_TIMEOUT_S"], env["IDLE_S"]) * 2 <= env["WDT_S"]
+
+    env, dog, why, fed = boot(False)
+    assert why and env["wdt"] is None and fed == 0     # plays on, reports wdt=off

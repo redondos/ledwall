@@ -189,6 +189,10 @@ STREAM_SILENCE_S = 60.0  # liveness: the server pings every 25 s, so two
 #   restarted); reconnect rather than trust it.
 HTTP_TIMEOUT_S = 3.0
 WIFI_TIMEOUT_S = 12.0
+WDT_S = 60.0  # hardware watchdog (issue #31): this long without a frame on
+#   the panel or a download chunk arriving resets the board. The longest
+#   single blocking call is one wifi connect (WIFI_TIMEOUT_S, fed between
+#   candidates) or an 8 s TLS request, well inside it.
 MAX_GIF_BYTES = 3 * 1024 * 1024  # 8MB S3 flash leaves room for 64x64 loops
 USB_SETTLE_S = 8.0  # how long the boot association below waits for USB
 #   enumeration before concluding "no host". usb_connected is False until
@@ -612,7 +616,42 @@ def boot_report():
     return _header_safe(" ".join(parts), 220)
 
 
-BOOT_REPORT = boot_report()
+wdt = None  # microcontroller.watchdog once armed
+
+
+def wdt_arm():
+    """Arm the hardware watchdog in RESET mode. None, or why it could not.
+
+    CircuitPython keeps a RESET-mode watchdog running after code.py dies of
+    an exception (shared-module/watchdog: only Ctrl-C and reloads disarm
+    it), so a hang and a stopped program both end in a reset. On the
+    ESP32-S3 that reset boots normally with reset=WATCHDOG; a panic that
+    lands in safe mode instead is /safemode.py's to reset out of.
+    """
+    global wdt
+    try:
+        from watchdog import WatchDogMode
+
+        w = microcontroller.watchdog
+        w.timeout = WDT_S
+        w.mode = WatchDogMode.RESET
+    except Exception as err:  # noqa: BLE001 - a build without watchdog still plays
+        print("boot: no watchdog (%r)" % (err,))
+        return repr(err)
+    wdt = w
+    print("boot: watchdog armed, %d s" % WDT_S)
+    return None
+
+
+def wdt_feed():
+    """Progress: a frame reached the panel or a download chunk arrived. Only
+    those feed it, so a loop that spins without either is still caught."""
+    if wdt is not None:
+        wdt.feed()
+
+
+# The report says so when the watchdog is missing; armed is the normal case.
+BOOT_REPORT = boot_report() + (" wdt=off" if wdt_arm() else "")
 print("boot: %s" % BOOT_REPORT)
 
 
@@ -667,6 +706,7 @@ def wifi_join(wifi, nets):
               % (len(seen), len(nets)))
     for rssi, ssid, password in ranked:
         try:
+            wdt_feed()  # each candidate may block WIFI_TIMEOUT_S
             # `or ""`: open networks store no password; connect() wants str.
             wifi.radio.connect(ssid, password or "", timeout=WIFI_TIMEOUT_S)
             return ssid
@@ -874,6 +914,7 @@ def srv_download(resp, length):
                 if len(head) == 6 and head not in (b"GIF87a", b"GIF89a"):
                     bad = True
                     break
+            wdt_feed()
             got += len(part)
             if got > length:
                 bad = True  # server oversold Content-Length; distrust the lot
@@ -1116,6 +1157,7 @@ def slot_pull(name, release=None):
                     if len(head) == 6 and head not in (b"GIF87a", b"GIF89a"):
                         bad = True
                         break
+                wdt_feed()
                 got += len(part)
                 if got > length:
                     bad = True
@@ -1241,6 +1283,7 @@ def fw_install(resp, length, want_adler, etag):
     with open(FW_TMP, "wb") as out:
         sink = SectorWriter(out)
         for part in resp.iter_content(1024):
+            wdt_feed()
             got += len(part)
             if got > length:
                 fw_fail("oversold its length")
@@ -1267,6 +1310,7 @@ def fw_install(resp, length, want_adler, etag):
                 if not part:
                     break
                 dst.write(part)
+                wdt_feed()
         os.remove(FW_PATH)
         os.rename(FW_TMP, FW_PATH)
     except OSError as err:
@@ -2386,6 +2430,7 @@ def stream_until_idle():
         t_hdr += b - a
         t_body += c - b
         t_blit += d - c
+        wdt_feed()
         frames += 1
         now = time.monotonic()
         if now - t0 >= 5:
@@ -2507,6 +2552,7 @@ def frame_account(label, work_t, now, delay):
     stream probes, reconnects and fetches land here - the freeze metric.
     """
     global fps_t, fps_shown, fps_worst, fps_late, fps_prev_t, fps_prev_delay
+    wdt_feed()  # every gif and fx frame comes through here
     work = now - work_t
     if work > fps_worst:
         fps_worst = work
@@ -2671,6 +2717,7 @@ def black_hold():
                 return 3
             continue
         fw_mark_healthy()
+        wdt_feed()
         time.sleep(0.05)
 
 
@@ -2854,9 +2901,10 @@ print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES
 # display and sockets were released, the panel went blank, and the board sat
 # there until someone reset it (2026-11-10, 50 min). Now it is recorded for
 # the next boot's X-Boot and the board resets itself, but only once this run
-# has been marked healthy (fw_healthy): a build that dies at every start
-# halts as before instead of reset-looping, and boot.py's rollback still
-# counts it. KeyboardInterrupt, SystemExit and reloads are BaseException and
+# has been marked healthy (fw_healthy). A build that dies at every start is
+# not reset here; the armed watchdog resets it WDT_S later (0.33.0), so it
+# retries once a minute and boot.py's rollback counts those boots instead of
+# waiting for someone to press reset. KeyboardInterrupt, SystemExit and reloads are BaseException and
 # pass straight through.
 try:
     while not supervisor.runtime.usb_connected \
