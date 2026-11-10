@@ -80,6 +80,13 @@ CTL_PORT = int(os.getenv("MATRIX_CTL_PORT") or "5002")  # remote carousel
 #   switching, see ctl_poll. 0 disables it.
 CTL_TIMEOUT_S = 0.5  # a connected control client may hold a frame this long
 NVM_SLOT = 2  # dedicated carousel slot; preserved across power loss
+# The last uncaught exception (issue #30): nvm[15] counts them, nvm[16:176]
+# holds b"LC" + length + the line crash_record wrote. Written only on a crash,
+# so it costs no wear in normal running, and it survives a power cycle, which
+# is how a stopped board usually gets fixed (2026-11-10: reset by hand).
+NVM_CRASH_COUNT = 15
+NVM_CRASH = 16
+NVM_CRASH_LEN = 160
 NVM_FW_TRIES = 3  # nvm[3]: boots since a self-update, cleared once this
 #   code.py has run long enough to be called healthy. boot.py restores
 #   /code.py.bak when it reaches its FW_TRIES, which is what stands between
@@ -427,10 +434,101 @@ def status_line():
     except Exception as err:  # noqa: BLE001
         link = "rssi=? pm=?(%s)" % (err,)
     return ("status ssid=%s %s url=%s srv_state=%s wifi_state=%s usb=%s "
-            "flash_ro=%s etag=%s gif=%s err=%s\n"
+            "flash_ro=%s etag=%s gif=%s err=%s boot[%s]\n"
             % (wifi_joined, link, srv_url, srv_state, wifi_state,
                supervisor.runtime.usb_connected, ro, srv_etag,
-               srv_gif_present(), srv_last_err or "none"))
+               srv_gif_present(), srv_last_err or "none", BOOT_REPORT))
+
+
+# ---- why the last run ended (issue #30) ------------------------------------
+#
+# 2026-11-10: both boards' programs stopped and stayed down until someone
+# reset them, and the reset destroyed the only evidence (the console). So the
+# board now says, on every /stream connect (X-Boot) and in `status`, why this
+# run started and what the last uncaught exception was. A hang raises nothing
+# and a C-level crash goes to safe mode, where code.py does not run: neither
+# is recorded here (the watchdog, issue #31, is the answer to both).
+
+def _enum_word(value):
+    """`microcontroller.ResetReason.POWER_ON` -> `POWER_ON`."""
+    return str(value).split(".")[-1]
+
+
+def _header_safe(text, limit):
+    """Printable ASCII on one line, at most `limit` characters."""
+    out = "".join(c if 32 <= ord(c) < 127 else "?" for c in str(text))
+    return out[:limit]
+
+
+def _crash_room():
+    return nvm is not None and len(nvm) >= NVM_CRASH + NVM_CRASH_LEN
+
+
+def crash_read():
+    """(count, line) of the last recorded crash; (0, "") when there is none."""
+    if not _crash_room():
+        return 0, ""
+    count = nvm[NVM_CRASH_COUNT]
+    raw = bytes(nvm[NVM_CRASH:NVM_CRASH + NVM_CRASH_LEN])
+    if count == 0xFF or raw[0:2] != b"LC":
+        return 0, ""
+    try:
+        return count, str(raw[3:3 + raw[2]], "utf-8")
+    except (UnicodeError, ValueError):
+        return count, "?"
+
+
+def crash_record(err):
+    """Write `err` where the next boot reports it: `Type: message @line N`.
+    Must never raise: it runs on the way down."""
+    try:
+        where = ""
+        try:
+            import traceback
+            text = "".join(traceback.format_exception(err))
+            at = text.rfind(", line ")
+            if at >= 0:
+                digits = ""
+                for c in text[at + 7:]:
+                    if not c.isdigit():
+                        break
+                    digits += c
+                where = " @line " + digits
+        except Exception:  # noqa: BLE001 - the type and message still help
+            pass
+        line = _header_safe("%s: %s%s" % (type(err).__name__, err, where),
+                            NVM_CRASH_LEN - 3)
+        if not _crash_room():
+            return
+        data = line.encode()
+        nvm[NVM_CRASH:NVM_CRASH + NVM_CRASH_LEN] = (
+            b"LC" + bytes([len(data)]) + data + bytes(NVM_CRASH_LEN - 3 - len(data)))
+        count = nvm[NVM_CRASH_COUNT]
+        # 0xFF is never-written flash; saturate at 254 rather than wrap.
+        nvm[NVM_CRASH_COUNT] = 1 if count == 0xFF else min(count + 1, 0xFE)
+    except Exception as werr:  # noqa: BLE001
+        print("crash: could not record (%s)" % (werr,))
+
+
+def boot_report():
+    """Why this run started, and the last crash: one header-safe line."""
+    parts = []
+    try:
+        parts.append("reset=%s" % _enum_word(microcontroller.cpu.reset_reason))
+    except Exception:  # noqa: BLE001 - diagnostics must never raise
+        parts.append("reset=?")
+    try:
+        parts.append("run=%s" % _enum_word(supervisor.runtime.run_reason))
+    except Exception:  # noqa: BLE001
+        parts.append("run=?")
+    count, last = crash_read()
+    if count:
+        parts.append("crashes=%d last=%s" % (count, last))
+    return _header_safe(" ".join(parts), 220)
+
+
+BOOT_REPORT = boot_report()
+print("boot: %s" % BOOT_REPORT)
 
 
 def wifi_networks():
@@ -1262,6 +1360,8 @@ def stream_connect():
         # The level it runs at, so the server can send the chosen one back
         # after a reboot reset it to 1.00 (dim_level lives in RAM).
         req += "X-Dim: %.2f\r\n" % dim_level
+        # Why this run started and the last uncaught exception (issue #30).
+        req += "X-Boot: %s\r\n" % BOOT_REPORT
         # Which code.py is running (absent until the first self-update) and
         # why the last update did not take, if one did not.
         if fw_etag:
@@ -2662,23 +2762,40 @@ print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES
 # write-protecting CIRCUITPY to an attached Mac for the session. Wait for
 # the flag (attached: flips in ~2 s, then one "server off" line) or the
 # settle window (wall power: spent dark, before association).
-while not supervisor.runtime.usb_connected \
-        and time.monotonic() < USB_SETTLE_S:
-    time.sleep(0.05)
-stream_service()
-_boot_drain = time.monotonic() + 0.6
-while srv_sock is not None and not srv_jump and time.monotonic() < _boot_drain:
-    time.sleep(0.05)
+# An exception that escapes from here used to stop code.py for good: the
+# display and sockets were released, the panel went blank, and the board sat
+# there until someone reset it (2026-11-10, 50 min). Now it is recorded for
+# the next boot's X-Boot and the board resets itself, but only once this run
+# has been marked healthy (fw_healthy): a build that dies at every start
+# halts as before instead of reset-looping, and boot.py's rollback still
+# counts it. KeyboardInterrupt, SystemExit and reloads are BaseException and
+# pass straight through.
+try:
+    while not supervisor.runtime.usb_connected \
+            and time.monotonic() < USB_SETTLE_S:
+        time.sleep(0.05)
     stream_service()
+    _boot_drain = time.monotonic() + 0.6
+    while srv_sock is not None and not srv_jump and time.monotonic() < _boot_drain:
+        time.sleep(0.05)
+        stream_service()
 
-# The frame port needs the radio, so bind it after the boot association
-# above: server mode may already have paid the ~11 s connect, and if it did
-# not, this is still the one place where a dark panel reads as booting
-# rather than as a freeze.
-tcp_listen()
-ctl_listen()
+    # The frame port needs the radio, so bind it after the boot association
+    # above: server mode may already have paid the ~11 s connect, and if it
+    # did not, this is still the one place where a dark panel reads as
+    # booting rather than as a freeze.
+    tcp_listen()
+    ctl_listen()
 
-while True:
-    gif_mode()  # returns when USB or TCP frame bytes arrive; with neither
-    #             transport available (no CDC port, no wifi) it never returns
-    stream_until_idle()
+    while True:
+        gif_mode()  # returns when USB or TCP frame bytes arrive; with neither
+        #             transport available (no CDC port, no wifi) it never returns
+        stream_until_idle()
+except Exception as crash:  # noqa: BLE001 - recorded, then reset or re-raised
+    print("crash: %r" % (crash,))
+    crash_record(crash)
+    if fw_healthy:
+        print("crash: recorded; resetting")
+        time.sleep(0.5)
+        microcontroller.reset()
+    raise

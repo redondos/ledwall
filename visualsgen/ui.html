@@ -3672,6 +3672,21 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     return h;
   }
 
+  /* The board's X-Boot (issue #30): why this run started, and its last
+     uncaught exception, which it keeps across power cycles. */
+  const BOOT_WORDS = { POWER_ON: "power on", RESET_PIN: "reset button", SOFTWARE: "software reset", WATCHDOG: "watchdog",
+    BROWNOUT: "brownout (power dipped)", DEEP_SLEEP_ALARM: "wake from sleep", STARTUP: "start", AUTO_RELOAD: "file changed",
+    SUPERVISOR_RELOAD: "reload", REPL_RELOAD: "reload from the console" };
+  function bootRow(boot) {
+    if (!boot || !boot.report) return "";
+    const r = String(boot.report), get = (k) => { const m = new RegExp("(?:^| )" + k + "=(\\S+)").exec(r); return m ? m[1] : ""; };
+    const reset = get("reset"), run = get("run"), crashes = get("crashes"), at = r.indexOf(" last=");
+    const started = [BOOT_WORDS[reset] || reset, run && run !== "STARTUP" ? BOOT_WORDS[run] || run : ""].filter(Boolean).join(" · ");
+    const crash = at >= 0 ? r.slice(at + 6) : "";
+    return `<div><dt>Last start</dt><dd>${esc(started || r)}<small>${esc(ago(boot.at))}</small></dd></div>`
+      + (crash ? `<div><dt>Last crash</dt><dd>${esc(crash)}<small>${esc(crashes)} recorded on the board</small></dd></div>` : "");
+  }
+
   /* The board itself: what it is called, what runs on it, and the verbs
      that are about the board rather than about what it shows. */
   function boardCardHTML(id) {
@@ -3690,6 +3705,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
         <dl class="kv boardfacts">
           <div><dt>Model</dt><dd>${esc(p.label)}<small>${p.width}×${p.height} · ${p.fx ? "native effects" : "slots only"}${p.stream ? " · frame port" : ""}</small></dd></div>
           <div><dt>Firmware</dt><dd>${esc(fwLine)}${fw.error && fw.running ? `<small>${esc(fw.error)}</small>` : ""}</dd></div>
+          ${bootRow(st.boot)}
           ${gifErr ? `<div><dt>Last GIF error</dt><dd>${esc(gifErr.error)}<small>${esc(ago(gifErr.at))}</small></dd></div>` : ""}
           ${said2 ? `<div><dt>Last slot error</dt><dd>${esc(said2.error)}<small>${esc(ago(said2.at))}</small></dd></div>` : ""}</dl>
         <div class="rowbtns">

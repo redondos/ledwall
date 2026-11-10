@@ -170,7 +170,7 @@ class FakeBoard:
 
     def __init__(self, server, panel="s3", etag=None, slots=SLOTS, knobs=None,
                  firmware=None, fw_error=None, slot_error=None, gif_error=None,
-                 dim=None):
+                 dim=None, boot=None):
         self.sock = socket.create_connection(("127.0.0.1", server.port), timeout=10)
         req = (f"GET /p/{panel}/stream HTTP/1.1\r\nHost: x\r\n"
                f"X-Flash-Free: 2000000\r\n")
@@ -190,6 +190,8 @@ class FakeBoard:
             req += f"X-Gif-Error: {gif_error}\r\n"
         if firmware is not None:  # the ETag of the code.py it self-installed
             req += f"X-Firmware: {firmware}\r\n"
+        if boot is not None:  # why this run started, last crash (issue #30)
+            req += f"X-Boot: {boot}\r\n"
         if etag:
             req += f"If-None-Match: {etag}\r\n"
         self.sock.sendall((req + "\r\n").encode())
@@ -2743,6 +2745,24 @@ def test_a_schedule_can_start_a_random_mix(server, frame_port):
     finally:
         jcall(server, "POST", "/p/s3/scene", {"stop": True})
         assert jcall(server, "DELETE", f"/schedules/{rule['id']}")[0] == 200
+
+
+def test_a_board_says_why_its_run_started_and_its_last_crash(server):
+    """X-Boot (issue #30) lands in /status as the board sent it, and a change
+    is logged; a board without it leaves the field alone."""
+    report = "reset=SOFTWARE run=STARTUP crashes=2 last=OSError: [Errno 104] @line 2371"
+    board = FakeBoard(server, boot=report)
+    try:
+        assert wait_for(lambda: (jcall(server, "GET", "/p/s3/status")[2].get("boot") or {})
+                        .get("report") == report)
+        assert jcall(server, "GET", "/p/s3/status")[2]["boot"]["at"]
+    finally:
+        drop(board, server)
+    board = FakeBoard(server)                       # older firmware: no header
+    try:
+        assert jcall(server, "GET", "/p/s3/status")[2]["boot"]["report"] == report
+    finally:
+        drop(board, server)
 
 
 def _m4_with_slots(server, names):

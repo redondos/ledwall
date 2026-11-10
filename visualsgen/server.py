@@ -1804,6 +1804,10 @@ class Store:
         # One reusable pattern render, only while its snapshot is current.
         self._last_bake: tuple[dict, Snapshot] | None = None
         self.device: dict | None = None  # {"flash_free": int, "last_seen": iso}
+        # The board's X-Boot (issue #30): why its current run started and its
+        # last uncaught exception. In memory; the board re-sends it on every
+        # connect, and keeps the crash in its own nvm across power cycles.
+        self.boot: dict | None = None
         self._device_persisted = 0.0
         # Carousel state and the remote-control relay, both under `change`:
         # slots is the device's X-Slots report from its last /stream connect
@@ -1960,6 +1964,7 @@ class Store:
         })
         out["name"] = self.name
         out["device"] = self.device
+        out["boot"] = self.boot
         out["wear"] = self.wear.summary()
         out["slots"] = self.slots
         out["slots_at"] = self.slots_at
@@ -2167,6 +2172,19 @@ class Store:
             self.fetched = {"etag": etag, "at": _now_iso()}
             self.board_etag = etag
             self.change.notify_all()
+
+    def note_boot(self, header: str):
+        """The board's X-Boot: `reset=… run=…[ crashes=N last=Type: msg @line L]`,
+        kept verbatim (it is a diagnostic for people) and logged when it
+        changes, so a crash leaves a server log line with a timestamp even
+        when nobody is looking at /status."""
+        report = "".join(c for c in header.strip() if 32 <= ord(c) < 127)[:240]
+        with self.change:
+            changed = not self.boot or self.boot["report"] != report
+            if changed:
+                self.boot = {"report": report, "at": _now_iso()}
+        if changed:
+            log(f"[boot:{self.panel.id}] {report}")
 
     def note_firmware(self, header: str, error: str = ""):
         """Record the ETag of the code.py the board says it is running (its
@@ -5808,6 +5826,9 @@ class Handler(BaseHTTPRequestHandler):
         # None = cannot dim on the board; a line = this connection's own first
         # words (see Store.note_dim for why not the shared queue).
         dim_line = store.note_dim(self.headers.get("X-Dim"))
+        boot = self.headers.get("X-Boot")
+        if boot is not None:  # absent = firmware older than issue #30
+            store.note_boot(boot)
         running = self.headers.get("X-Firmware")
         fw_error = self.headers.get("X-Firmware-Error")
         if running is not None or fw_error is not None:  # absent = never

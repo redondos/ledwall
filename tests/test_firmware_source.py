@@ -90,3 +90,50 @@ def test_every_global_a_function_writes_exists_at_import(path: Path):
         f"{path.relative_to(ROOT)}: declared global but never initialised at "
         f"module level: " + ", ".join(f"{n} (in {fn}())" for n, fn in sorted(missing.items()))
     )
+
+
+def test_the_s3_records_a_crash_and_reports_it_on_the_next_boot():
+    """The crash record (issue #30), run for real: the functions are lifted
+    out of the S3's code.py and executed against a fake nvm, so a wrong slice
+    length or a counter that wraps fails here instead of on the wall."""
+    import types
+
+    path = ROOT / "boards" / "matrixportal-s3" / "code.py"
+    tree = ast.parse(path.read_text())
+    wanted = {"_enum_word", "_header_safe", "_crash_room", "crash_read",
+              "crash_record", "boot_report"}
+    consts = {"NVM_CRASH_COUNT", "NVM_CRASH", "NVM_CRASH_LEN"}
+    body = [n for n in tree.body
+            if (isinstance(n, ast.FunctionDef) and n.name in wanted)
+            or (isinstance(n, ast.Assign) and {t.id for t in n.targets
+                                               if isinstance(t, ast.Name)} & consts)]
+    assert {n.name for n in body if isinstance(n, ast.FunctionDef)} == wanted
+
+    nvm = bytearray(b"\xff" * 256)                     # never-written flash
+    env = {
+        "nvm": nvm,
+        "microcontroller": types.SimpleNamespace(
+            cpu=types.SimpleNamespace(reset_reason="microcontroller.ResetReason.SOFTWARE")),
+        "supervisor": types.SimpleNamespace(
+            runtime=types.SimpleNamespace(run_reason="supervisor.RunReason.STARTUP")),
+    }
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), env)
+
+    assert env["boot_report"]() == "reset=SOFTWARE run=STARTUP"   # nothing recorded yet
+    try:
+        # Not an OSError: CPython maps errnos to subclasses per platform
+        # (104 is ConnectionResetError on Linux only), and the type is the point.
+        raise RuntimeError("socket gone \n with a newline")
+    except RuntimeError as err:
+        env["crash_record"](err)
+    count, line = env["crash_read"]()
+    assert count == 1 and line.startswith("RuntimeError: socket gone") and "@line " in line
+    assert "\n" not in line and all(32 <= ord(c) < 127 for c in line)
+    assert env["boot_report"]().endswith("crashes=1 last=" + line)
+
+    env["crash_record"](ValueError("x" * 500))            # longer than the slot
+    count, line = env["crash_read"]()
+    assert count == 2 and line.startswith("ValueError: x") and len(line) <= 157
+    nvm[env["NVM_CRASH_COUNT"]] = 0xFE
+    env["crash_record"](ValueError("again"))
+    assert env["crash_read"]()[0] == 0xFE                  # saturates, never wraps to 0xFF
