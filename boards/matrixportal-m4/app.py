@@ -98,6 +98,14 @@ STREAM_RETRY_S = 10.0  # first reconnect delay; doubles per consecutive
 #   failure (10 -> 20 -> 40 -> 60), because a black-holed server costs
 #   HTTP_TIMEOUT_S of frozen panel per attempt. Any success resets it.
 STREAM_RETRY_MAX_S = 60.0
+NET_RESET_AFTER = 6  # consecutive failed stream connects (~4 min on the
+#   ladder) before the ESP32 co-processor is hard-reset and rejoins WiFi,
+NET_RESET_EVERY = 15  # then again every this many (~15 min at the cap).
+#   Issue #35: after a server restart the M4 stayed off the network until a
+#   person reset it, while the S3 came straight back. A hand reset also
+#   resets the ESP32, and NINA 1.2.2 is known to leak sockets the far end
+#   closed (nina-fw#77, "No socket available"), so this does that part
+#   itself. Costs one WIFI_TIMEOUT_S-bounded freeze per reset.
 STREAM_SILENCE_S = 60.0  # liveness: the server pings every 25 s, so two
 #   missed pings and change means the hold is dead (NAT reaped it, the pod
 #   restarted); reconnect rather than trust it.
@@ -275,6 +283,9 @@ else:
     SRV_HOST, SRV_PORT = None, 0
 srv_session = None  # adafruit_requests.Session, built lazily by srv_connect
 srv_pool = None  # esp32spi SocketPool, stashed by srv_connect for raw sockets
+srv_esp = None  # the ESP_SPIcontrol, kept so srv_esp_reset can reset it
+net_resets = 0  # ESP32 resets this run, reported in X-Boot
+net_last = None  # the last stream-connect failure, reported with them
 srv_state = 0  # 0 = untried, 1 = ready, -1 = off for the rest of this session
 srv_etag = None  # last etag we successfully stored, from /server.etag
 srv_jump = False  # a fresh bake landed: jump the carousel to the server slot
@@ -343,7 +354,7 @@ def flash_writable():
 
 def srv_connect():
     """Bring up the ESP32 co-processor and an HTTP session. False = give up."""
-    global srv_session, srv_state, srv_pool
+    global srv_session, srv_state, srv_pool, srv_esp
     ssid = os.getenv("CIRCUITPY_WIFI_SSID")
     password = os.getenv("CIRCUITPY_WIFI_PASSWORD")
     if not ssid:
@@ -361,6 +372,7 @@ def srv_connect():
             digitalio.DigitalInOut(board.ESP_RESET),
             digitalio.DigitalInOut(board.ESP_GPIO0),
         )
+        srv_esp = esp
         if not esp.is_connected:
             esp.connect_AP(ssid, password, timeout_s=WIFI_TIMEOUT_S)
         srv_pool = adafruit_connection_manager.get_radio_socketpool(esp)
@@ -377,6 +389,45 @@ def srv_connect():
     srv_state = 1
     gc.collect()
     return True
+
+
+def net_reset_due(fails):
+    """True on the failed connect that should reset the ESP32 (#35)."""
+    return (fails >= NET_RESET_AFTER
+            and (fails - NET_RESET_AFTER) % NET_RESET_EVERY == 0)
+
+
+def srv_esp_reset():
+    """Free every socket, hard-reset the ESP32 and rejoin WiFi. Never raises.
+
+    The pool and session stay valid: both wrap srv_esp, which survives its
+    own reset(). Constructing a new ESP_SPIcontrol is not an option, its
+    pins are still held by this one.
+    """
+    global net_resets
+    net_resets += 1
+    print("srv: resetting the ESP32 (%d), last failure: %s" % (net_resets, net_last))
+    try:
+        import adafruit_connection_manager
+
+        adafruit_connection_manager.connection_manager_close_all(srv_pool)
+    except Exception as err:  # noqa: BLE001 - the reset below frees them anyway
+        print("srv: close_all failed (%s)" % err)
+    try:
+        srv_esp.reset()
+        srv_esp.connect_AP(os.getenv("CIRCUITPY_WIFI_SSID"),
+                           os.getenv("CIRCUITPY_WIFI_PASSWORD"),
+                           timeout_s=WIFI_TIMEOUT_S)
+    except Exception as err:  # noqa: BLE001 - esp32spi raises its own types;
+        #   the ladder retries and the next reset comes NET_RESET_EVERY later
+        print("srv: ESP32 reset did not rejoin (%s)" % err)
+
+
+def net_note():
+    """The X-Boot suffix for #35: empty until the ESP32 has been reset."""
+    if not net_resets:
+        return ""
+    return " net=esp-reset x%d last=%s" % (net_resets, net_last)
 
 
 def srv_drop_tmp():
@@ -1231,6 +1282,7 @@ def stream_connect():
     (~350-450 ms, printed) and happen once per NEW/BYE/failure, not per tick.
     """
     global srv_sock, srv_last_rx, srv_line_len, srv_got_new, srv_got_bye
+    global net_last
     sk = None
     resp = bytearray()
     end = -1
@@ -1256,7 +1308,7 @@ def stream_connect():
         # server's cue to send the chosen one again.
         req += "X-Dim: %.2f\r\n" % dim_level
         # Why this run started and the last uncaught exception (issue #30).
-        req += "X-Boot: %s\r\n" % BOOT_REPORT
+        req += "X-Boot: %s%s\r\n" % (BOOT_REPORT, net_note())
         # Which code.py is actually running, so the server can say whether a
         # self-update has been taken instead of inferring it from a log line.
         # Absent on a board that has never updated itself.
@@ -1291,6 +1343,7 @@ def stream_connect():
             except Exception:  # noqa: BLE001 - close on a wedged ESP raises
                 #   RuntimeError, not OSError; nothing here may escape
                 pass
+        net_last = ("%s: %s" % (type(err).__name__, err))[:60]
         print("srv: stream connect failed (%s)" % err)
         return 0
     if not resp.startswith(b"HTTP/1.1 200"):
@@ -1349,6 +1402,8 @@ def stream_service(release=None):
                 # Server alive but pre-/stream: stay useful as a slow poller.
                 srv_fetch(release, may_install)
             srv_fails += 1
+            if got == 0 and net_reset_due(srv_fails):
+                srv_esp_reset()
             backoff = min(STREAM_RETRY_S * (2 ** (srv_fails - 1)),
                           STREAM_RETRY_MAX_S)
             srv_next = time.monotonic() + backoff
