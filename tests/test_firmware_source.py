@@ -103,7 +103,10 @@ def test_a_board_records_a_crash_and_reports_it_on_the_next_boot(rel):
     tree = ast.parse(path.read_text())
     wanted = {"_enum_word", "_header_safe", "_crash_room", "crash_read",
               "crash_record", "boot_report"}
-    consts = {"NVM_CRASH_COUNT", "NVM_CRASH", "NVM_CRASH_LEN"}
+    # The S3's boot_report also reads the safe-mode record (0.32.0).
+    wanted |= {"safemode_read"} & {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    consts = {"NVM_CRASH_COUNT", "NVM_CRASH", "NVM_CRASH_LEN",
+              "NVM_SM_TOTAL", "NVM_SM", "NVM_SM_LEN"}
     body = [n for n in tree.body
             if (isinstance(n, ast.FunctionDef) and n.name in wanted)
             or (isinstance(n, ast.Assign) and {t.id for t in n.targets
@@ -190,3 +193,59 @@ def test_the_m4_resets_its_esp32_after_failed_connects_and_says_so():
     finally:
         del sys.modules["adafruit_connection_manager"]
     assert env["net_note"]() == " net=esp-reset x2 last=OSError: No sockets available"
+
+
+def test_the_s3_resets_out_of_safe_mode_a_few_times_and_says_why(tmp_path):
+    """Issue #30's safe-mode half, run for real: the safemode.py that code.py
+    installs is executed against a fake nvm, from the copy the server actually
+    serves (stripped), so the cap on resets, the reasons it refuses, and the
+    X-Boot report are checked on the bytes the board gets."""
+    import types
+
+    from ledwall.firmware import strip_source
+
+    path = ROOT / "boards" / "matrixportal-s3" / "code.py"
+    tree = ast.parse(strip_source(path.read_text()))
+    wanted = {"_enum_word", "_header_safe", "_crash_room", "crash_read",
+              "safemode_read", "safemode_install", "boot_report"}
+    consts = {"NVM_CRASH_COUNT", "NVM_CRASH", "NVM_CRASH_LEN", "NVM_SM_RUN",
+              "NVM_SM_TOTAL", "NVM_SM", "NVM_SM_LEN", "SAFEMODE_SRC"}
+    body = [n for n in tree.body
+            if (isinstance(n, ast.FunctionDef) and n.name in wanted)
+            or (isinstance(n, ast.Assign) and {t.id for t in n.targets
+                                               if isinstance(t, ast.Name)} & consts)]
+    nvm = bytearray(b"\xff" * 256)                      # never-written flash
+    env = {"nvm": nvm, "os": __import__("os"), "flash_writable": lambda: True,
+           "SAFEMODE_PATH": str(tmp_path / "safemode.py"),
+           "microcontroller": types.SimpleNamespace(
+               cpu=types.SimpleNamespace(reset_reason="microcontroller.ResetReason.SOFTWARE")),
+           "supervisor": types.SimpleNamespace(
+               runtime=types.SimpleNamespace(run_reason="supervisor.RunReason.STARTUP"))}
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), env)
+    src = env["SAFEMODE_SRC"]
+    assert (env["NVM_SM_RUN"], env["NVM_SM_TOTAL"], env["NVM_SM"], env["NVM_SM_LEN"]) == (4, 5, 176, 24)
+
+    import builtins
+
+    def safe_mode(reason):
+        resets = []
+        fakes = {   # what safemode.py imports, standing in for CircuitPython's
+            "microcontroller": types.SimpleNamespace(nvm=nvm, reset=lambda: resets.append(1)),
+            "supervisor": types.SimpleNamespace(runtime=types.SimpleNamespace(
+                safe_mode_reason="supervisor.SafeModeReason." + reason)),
+            "time": types.SimpleNamespace(sleep=lambda s: None)}
+        exec(compile(src, "safemode.py", "exec"), {
+            "__builtins__": {**vars(builtins), "__import__": lambda name, *a: fakes[name]}})
+        return bool(resets)
+
+    assert env["boot_report"]() == "reset=SOFTWARE run=STARTUP"
+    assert [safe_mode("HARD_FAULT") for _ in range(4)] == [True, True, True, False]
+    assert env["boot_report"]().endswith("safemode=4 last=HARD_FAULT")
+    nvm[env["NVM_SM_RUN"]] = 0                          # what a healthy run does
+    assert safe_mode("BROWNOUT") is True
+    assert safe_mode("PROGRAMMATIC") is False           # recorded, never reset out of
+    assert env["safemode_read"]() == (6, "PROGRAMMATIC")
+
+    env["safemode_install"]()
+    assert (tmp_path / "safemode.py").read_text() == src
+    assert not (tmp_path / "safemode.py.tmp").exists()

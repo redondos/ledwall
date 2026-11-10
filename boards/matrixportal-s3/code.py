@@ -87,6 +87,48 @@ NVM_SLOT = 2  # dedicated carousel slot; preserved across power loss
 NVM_CRASH_COUNT = 15
 NVM_CRASH = 16
 NVM_CRASH_LEN = 160
+# Safe mode (issue #30; incident-2026-11-10-s3-dark-9h-frame-streams): a
+# crash below Python ends code.py with no exception to record, and the board
+# then sat in safe mode, dark, for 9.5 hours. CircuitPython runs /safemode.py
+# in safe mode (never for a USER button entry): it records the reason here
+# and resets the board, at most 3 times in a row without a healthy run.
+# code.py installs that file from SAFEMODE_SRC (the over-the-air update only
+# replaces code.py) and clears the run once healthy (fw_mark_healthy).
+NVM_SM_RUN = 4  # safe-mode entries since the last healthy run
+NVM_SM_TOTAL = 5  # all of them, saturating at 254; reported in X-Boot
+NVM_SM = 176  # b"SM" + length + the reason's name
+NVM_SM_LEN = 24
+SAFEMODE_PATH = "/safemode.py"
+# The nvm offsets inside are NVM_SM_RUN, NVM_SM_TOTAL and NVM_SM above.
+SAFEMODE_SRC = "\n".join((
+    'import microcontroller',
+    'import supervisor',
+    'import time',
+    '',
+    'TRIES = 3',
+    'RESET_ON = ("BROWNOUT", "GC_ALLOC_OUTSIDE_VM", "HARD_FAULT", "INTERRUPT_ERROR",',
+    '            "NLR_JUMP_FAIL", "NO_HEAP", "SDK_FATAL_ERROR", "STACK_OVERFLOW",',
+    '            "WATCHDOG")',
+    'reason = str(supervisor.runtime.safe_mode_reason).split(".")[-1]',
+    'run = TRIES',
+    'nvm = microcontroller.nvm',
+    'try:',
+    '    run = nvm[4]',
+    '    run = 0 if run == 0xFF else run',
+    '    total = nvm[5]',
+    '    total = 0 if total == 0xFF else total',
+    '    nvm[4] = min(run + 1, 0xFE)',
+    '    nvm[5] = min(total + 1, 0xFE)',
+    '    name = reason.encode()[:21]',
+    '    nvm[176:200] = b"SM" + bytes([len(name)]) + name + bytes(21 - len(name))',
+    'except Exception as err:',
+    '    print("safemode: could not record (%s)" % err)',
+    'print("safemode: %s, %d in a row" % (reason, run + 1))',
+    'if reason in RESET_ON and run < TRIES:',
+    '    time.sleep(5)',
+    '    microcontroller.reset()',
+    '',
+)) + "\n"
 NVM_FW_TRIES = 3  # nvm[3]: boots since a self-update, cleared once this
 #   code.py has run long enough to be called healthy. boot.py restores
 #   /code.py.bak when it reaches its FW_TRIES, which is what stands between
@@ -510,6 +552,46 @@ def crash_record(err):
         print("crash: could not record (%s)" % (werr,))
 
 
+def safemode_read():
+    """(count, reason) of the safe-mode entries /safemode.py recorded;
+    (0, "") when there are none."""
+    if nvm is None or len(nvm) < NVM_SM + NVM_SM_LEN:
+        return 0, ""
+    count = nvm[NVM_SM_TOTAL]
+    raw = bytes(nvm[NVM_SM:NVM_SM + NVM_SM_LEN])
+    if count == 0xFF or raw[0:2] != b"SM":
+        return 0, ""
+    try:
+        return count, str(raw[3:3 + raw[2]], "utf-8")
+    except (UnicodeError, ValueError):
+        return count, "?"
+
+
+def safemode_install():
+    """Make /safemode.py SAFEMODE_SRC. Called once per healthy run; a no-op
+    when it already matches or the host owns the flash. Never raises."""
+    try:
+        with open(SAFEMODE_PATH) as f:
+            if f.read() == SAFEMODE_SRC:
+                return
+    except OSError:
+        pass
+    if not flash_writable():
+        return
+    tmp = SAFEMODE_PATH + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            f.write(SAFEMODE_SRC)
+        try:
+            os.remove(SAFEMODE_PATH)
+        except OSError:
+            pass
+        os.rename(tmp, SAFEMODE_PATH)
+        print("boot: installed %s" % SAFEMODE_PATH)
+    except OSError as err:
+        print("boot: cannot install %s (%s)" % (SAFEMODE_PATH, err))
+
+
 def boot_report():
     """Why this run started, and the last crash: one header-safe line."""
     parts = []
@@ -524,6 +606,9 @@ def boot_report():
     count, last = crash_read()
     if count:
         parts.append("crashes=%d last=%s" % (count, last))
+    count, why = safemode_read()
+    if count:
+        parts.append("safemode=%d last=%s" % (count, why))
     return _header_safe(" ".join(parts), 220)
 
 
@@ -1266,6 +1351,9 @@ def fw_mark_healthy():
     if nvm[NVM_FW_TRIES] != 0:
         nvm[NVM_FW_TRIES] = 0
         print("srv: this firmware is healthy; rollback counter cleared")
+    if nvm[NVM_SM_RUN] not in (0, 0xFF):
+        nvm[NVM_SM_RUN] = 0  # safemode.py may reset out of the next crash
+    safemode_install()
 
 
 def stream_line(line):
