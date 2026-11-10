@@ -113,7 +113,10 @@ def server(tmp_path_factory):
                                                             srv.Handler.catalog,
                                                             srv.Handler.scripts,
                                                             srv.Handler.fx, stop),
-            lambda spec, _s=store: srv.resolve_step(_s, spec, srv.Handler.catalog))
+            lambda spec, _s=store: srv.resolve_step(_s, spec, srv.Handler.catalog),
+            lambda cfg, avoid, _p=panel: srv.random_scene(_p, cfg, srv.Handler.fx,
+                                                          srv.Handler.catalog,
+                                                          srv.Handler.scripts, avoid))
         bakery.runners[panel.id] = runner
         store.scene_runner = runner
     # Schedules as in main(), with the clock not started: tests call tick().
@@ -2583,6 +2586,163 @@ def test_a_scene_outlives_the_process_that_started_it(server, frame_port):
     assert jcall(server, "GET", "/p/s3/status")[2]["scene"] is None
     assert not path.exists()
     assert jcall(server, "DELETE", "/scenes/persisted")[0] == 200
+
+
+def test_a_catalog_gif_streams_as_frames_without_touching_flash(server, frame_port):
+    gifs = [s for s in jcall(server, "GET", "/p/s3/shows")[2]["shows"]
+            if s["kind"] == "stream" and s["name"].startswith("gif:")]
+    assert gifs and all(set(s["knobs"]) == {"fps", "cap"} for s in gifs)
+    name = gifs[0]["name"]
+    status, _, body = jcall(server, "POST", "/p/s3/show",
+                            {"kind": "stream", "name": name, "wait": 5})
+    assert status == 200 and body["landed"], body
+    st = jcall(server, "GET", "/p/s3/status")[2]
+    assert st["now"]["kind"] == "stream" and st["now"]["name"] == name
+    status, hdrs, data = call(server, "GET", "/p/s3/now.gif")
+    assert status == 200 and hdrs["X-Now"] == f"stream {name}"
+    assert data == server.mod.Handler.catalog.asset(name[4:], "s3").read_bytes()
+    for bad in ({"kind": "stream", "name": "gif:no-such-thing"},
+                {"kind": "stream", "name": name, "knobs": {"SPEED": 1}}):
+        assert jcall(server, "POST", "/p/s3/show", bad)[0] == 400, bad
+    jcall(server, "POST", "/p/s3/show", {"kind": "stream", "name": "stop"})
+
+
+def test_a_gif_source_plays_at_the_gifs_own_speed(server, tmp_path):
+    live, Geometry = server.mod.live, server.mod.geometry.Geometry
+    path = tmp_path / "t.gif"
+    path.write_bytes(_tiny_gif((64, 64), frames=4))      # 4 frames x 120 ms
+    src = live.GifSource(path, Geometry(64, 64))
+    assert src.period == pytest.approx(0.48)
+    assert src.frame(0.0).shape == (64, 64, 3)
+    assert np.array_equal(src.frame(0.13), src.frames[1])
+    assert np.array_equal(src.frame(0.48 + 0.25), src.frames[2])   # loops
+    with pytest.raises(ValueError):
+        live.GifSource(path, Geometry(64, 32))                     # wrong geometry
+
+
+def test_random_knobs_stay_inside_each_knobs_range(server):
+    import random as _random
+    rng = _random.Random(1)
+    schema = {
+        **server.mod.STREAM_BASE_KNOBS,
+        "SPEED": {"type": "float", "default": 1.0, "min": 0.2, "max": 3.0, "step": 0.1},
+        "PEAK": {"type": "int", "default": 200, "min": 60, "max": 255, "step": 1},
+        "MODE": {"type": "enum", "default": "a", "options": ["a", "b", "c"]},
+        "MESSAGE": {"type": "str", "default": "hi", "max": 20},
+    }
+    draws = [server.mod.random_knobs(schema, rng) for _ in range(200)]
+    assert all(set(d) == {"SPEED", "PEAK", "MODE"} for d in draws)
+    assert all(0.2 <= d["SPEED"] <= 3.0 and 60 <= d["PEAK"] <= 255 for d in draws)
+    assert all(isinstance(d["PEAK"], int) for d in draws)
+    assert {d["MODE"] for d in draws} == {"a", "b", "c"}
+    assert len({d["SPEED"] for d in draws}) > 5                   # it really varies
+
+
+def test_random_mode_draws_a_new_lap_and_follows_the_scene_rules(server, frame_port, monkeypatch):
+    """Random mode is a scene of streamed things only: a fresh lap when one
+    ends, never opening on what is up, and the usual scene rules."""
+    monkeypatch.setattr(server.mod, "SCENE_LAND_WAIT_S", 0.0)
+    for bad in ({"random": {"min_seconds": 2}}, {"random": {"min_seconds": 90, "max_seconds": 60}},
+                {"random": {"loud": True}}, {"random": "yes"},
+                {"random": {"pool": {"videos": 1}}}, {"random": {"pool": {"gifs": 0}}},
+                {"random": {"pool": {"gifs": 11}}}, {"random": {"weights": {"gif:peace": -1}}},
+                {"random": {"pool": {"gifs": 1}, "weights": {
+                    f"gif:{it['id']}": 0 for it in server.mod.Handler.catalog.items}}}):
+        assert jcall(server, "POST", "/p/s3/scene", bad)[0] == 400, bad
+    assert jcall(server, "POST", "/p/m4/scene", {"random": True})[0] == 400   # no frame port
+
+    status, _, body = jcall(server, "POST", "/p/s3/scene",
+                            {"random": {"min_seconds": 30, "max_seconds": 40}})
+    assert status == 200, body
+    sc = body["scene"]
+    assert sc["name"] == "random" and sc["random"]["pool"] == {
+        "patterns": 1.0, "effects": 1.0, "scripts": 1.0, "gifs": 1.0, "baked": 1.0}
+    runner = server.bakery.runners["s3"]
+    steps = [lf["spec"] for lf in runner._state["leaves"]]
+    assert {s["kind"] for s in steps} <= {"stream", "live"}
+    assert "text" not in {s["name"] for s in steps} and len(steps) == sc["of"]
+    assert all(30 <= s["seconds"] <= 40 for s in steps)
+
+    # Past the last step, a new lap is drawn and it never opens on a repeat.
+    first_lap = runner._state["scene"]
+    for _ in range(sc["of"] - 1):
+        jcall(server, "POST", "/p/s3/scene", {"next": True})
+    last = jcall(server, "GET", "/p/s3/status")[2]["scene"]
+    assert last["step"] == sc["of"]
+    nxt = jcall(server, "POST", "/p/s3/scene", {"next": True})[2]["scene"]
+    assert nxt["step"] == 1 and nxt["current"]["name"] != last["current"]["name"]
+    assert runner._state["scene"] is not first_lap and nxt["random"] == sc["random"]
+
+    # Off remembers random mode, not one of its picks; a manual show cancels it.
+    # (The fake frame port takes one connection, so the panel is pinned on.)
+    store = server.bakery.stores["s3"]
+    store.now = lambda: {"kind": "stream", "name": "plasma", "knobs": {}}
+    try:
+        assert server.mod.resume_target(store) == {"random": sc["random"]}
+    finally:
+        del store.now                                # the class's method again
+    jcall(server, "POST", "/p/s3/show", {"kind": "stream", "name": "plasma", "wait": 0})
+    assert jcall(server, "GET", "/p/s3/status")[2]["scene"] is None
+
+
+def test_random_pool_categories_and_weights_decide_what_comes_up(server, frame_port):
+    import random as _random
+    mod, h = server.mod, server.mod.Handler
+    panel = mod.PANEL_INDEX["s3"]
+    cats = {c["id"]: c for c in jcall(server, "GET", "/p/s3/random")[2]["categories"]}
+    assert list(cats) == ["patterns", "effects", "scripts", "gifs", "baked"]
+    assert {i["key"] for i in cats["baked"]["items"]} == {
+        "gif:0-particles", "gif:1-lastcall-particles", "gif:2-lastcall-sweep",
+        "gif:3-lastcall-plasma", "gif:4-lastcall-fire"}
+    assert "live:clock" in {i["key"] for i in cats["scripts"]["items"]}
+    assert jcall(server, "GET", "/p/m4/random")[0] == 400
+
+    def lap(raw, seed=3):
+        cfg = mod.random_config(raw)
+        sc = mod.random_scene(panel, cfg, h.fx, h.catalog, h.scripts, rng=_random.Random(seed))
+        return [mod.random_key(s) for s in sc["steps"]]
+
+    gen = lap({"pool": {"patterns": 1, "effects": 1, "scripts": 1}})
+    assert gen and not any(k.startswith("gif:") for k in gen)
+    gifs = lap({"pool": {"gifs": 1}})
+    assert len(gifs) == min(mod.RANDOM_LAP_MAX, max(len(cats["gifs"]["items"]), 8))
+    assert all(k in {i["key"] for i in cats["gifs"]["items"]} for k in gifs)
+    baked = lap({"pool": {"baked": 1}})
+    assert len(baked) == 8 and set(baked) <= {i["key"] for i in cats["baked"]["items"]}
+    # Nothing comes back within RANDOM_NO_REPEAT picks while there is choice.
+    for keys in (gen, gifs, baked):
+        n = min(mod.RANDOM_NO_REPEAT, len(set(keys)) - 1)
+        assert all(keys[i] not in keys[max(0, i - n):i] for i in range(len(keys))), keys
+    # An item weighing 0 never plays; a heavy category takes most of the lap.
+    assert "fx:aurora" not in lap({"pool": {"effects": 1}, "weights": {"fx:aurora": 0}})
+    mixed = lap({"pool": {"patterns": 1, "gifs": 9}}, seed=11)
+    assert sum(k.startswith("gif:") for k in mixed) > 2 * sum(not k.startswith("gif:") for k in mixed)
+
+
+def test_a_schedule_can_start_a_random_mix(server, frame_port):
+    sched_body = {"label": "mix", "panel": "s3", "when": {"time": "20:00"},
+                  "action": {"random": {"pool": {"effects": 2, "scripts": 1}, "min_seconds": 20}}}
+    bad = dict(sched_body, panel="m4")
+    status, _, out = jcall(server, "POST", "/schedules", bad)
+    assert status == 400 and "no frame port" in out["error"]
+    status, _, out = jcall(server, "POST", "/schedules",
+                           dict(sched_body, action={"random": {"pool": {"nope": 1}}}))
+    assert status == 400
+    status, _, out = jcall(server, "POST", "/schedules", sched_body)
+    assert status == 201, out
+    rule = out["rule"]
+    assert rule["action"]["random"]["pool"]["effects"] == 2.0
+    assert rule["action"]["random"]["pool"]["gifs"] == 0.0
+    try:
+        out = jcall(server, "POST", f"/schedules/{rule['id']}/run")[2]["rule"]
+        assert out["last"]["result"] == "ok" and "random mix" in out["last"]["detail"], out["last"]
+        sc = server.bakery.runners["s3"].status()
+        assert sc["name"] == "random" and sc["random"] == rule["action"]["random"]
+        steps = [lf["spec"] for lf in server.bakery.runners["s3"]._state["leaves"]]
+        assert all(s["kind"] == "live" or s["name"].startswith("fx:") for s in steps)
+    finally:
+        jcall(server, "POST", "/p/s3/scene", {"stop": True})
+        assert jcall(server, "DELETE", f"/schedules/{rule['id']}")[0] == 200
 
 
 def _m4_with_slots(server, names):
