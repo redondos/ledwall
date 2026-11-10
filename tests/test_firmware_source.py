@@ -121,11 +121,13 @@ def test_the_s3_records_a_crash_and_reports_it_on_the_next_boot():
 
     assert env["boot_report"]() == "reset=SOFTWARE run=STARTUP"   # nothing recorded yet
     try:
-        raise OSError(104, "ECONNRESET \n with a newline")
-    except OSError as err:
+        # Not an OSError: CPython maps errnos to subclasses per platform
+        # (104 is ConnectionResetError on Linux only), and the type is the point.
+        raise RuntimeError("socket gone \n with a newline")
+    except RuntimeError as err:
         env["crash_record"](err)
     count, line = env["crash_read"]()
-    assert count == 1 and line.startswith("OSError: ") and "@line " in line
+    assert count == 1 and line.startswith("RuntimeError: socket gone") and "@line " in line
     assert "\n" not in line and all(32 <= ord(c) < 127 for c in line)
     assert env["boot_report"]().endswith("crashes=1 last=" + line)
 
