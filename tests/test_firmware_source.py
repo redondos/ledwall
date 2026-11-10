@@ -138,3 +138,55 @@ def test_a_board_records_a_crash_and_reports_it_on_the_next_boot(rel):
     nvm[env["NVM_CRASH_COUNT"]] = 0xFE
     env["crash_record"](ValueError("again"))
     assert env["crash_read"]()[0] == 0xFE                  # saturates, never wraps to 0xFF
+
+
+def test_the_m4_resets_its_esp32_after_failed_connects_and_says_so():
+    """Issue #35, run for real against a fake ESP32: the reset fires on the
+    6th failed connect and every 15th after, frees the tracked sockets
+    first, survives an ESP32 that will not rejoin, and shows up in X-Boot."""
+    import types
+
+    path = ROOT / "boards" / "matrixportal-m4" / "app.py"
+    tree = ast.parse(path.read_text())
+    wanted = {"net_reset_due", "srv_esp_reset", "net_note"}
+    consts = {"NET_RESET_AFTER", "NET_RESET_EVERY", "WIFI_TIMEOUT_S"}
+    body = [n for n in tree.body
+            if (isinstance(n, ast.FunctionDef) and n.name in wanted)
+            or (isinstance(n, ast.Assign) and {t.id for t in n.targets
+                                               if isinstance(t, ast.Name)} & consts)]
+    assert {n.name for n in body if isinstance(n, ast.FunctionDef)} == wanted
+
+    calls = []
+
+    class Esp:
+        rejoin = True
+
+        def reset(self):
+            calls.append("reset")
+
+        def connect_AP(self, ssid, password, timeout_s):
+            calls.append(("join", ssid, timeout_s))
+            if not self.rejoin:
+                raise ConnectionError("No such ssid")
+
+    cm = types.ModuleType("adafruit_connection_manager")
+    cm.connection_manager_close_all = lambda pool: calls.append(("close_all", pool))
+    env = {"srv_esp": Esp(), "srv_pool": "pool", "net_resets": 0, "net_last": None,
+           "os": types.SimpleNamespace(getenv=lambda k: {"CIRCUITPY_WIFI_SSID": "home"}.get(k))}
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), env)
+
+    due = [n for n in range(1, 40) if env["net_reset_due"](n)]
+    assert due == [6, 21, 36]
+    assert env["net_note"]() == ""                        # X-Boot unchanged until a reset
+
+    import sys
+    sys.modules["adafruit_connection_manager"] = cm
+    try:
+        env["net_last"] = "OSError: No sockets available"
+        env["srv_esp_reset"]()
+        assert calls == [("close_all", "pool"), "reset", ("join", "home", env["WIFI_TIMEOUT_S"])]
+        env["srv_esp"].rejoin = False
+        env["srv_esp_reset"]()                              # must not raise
+    finally:
+        del sys.modules["adafruit_connection_manager"]
+    assert env["net_note"]() == " net=esp-reset x2 last=OSError: No sockets available"

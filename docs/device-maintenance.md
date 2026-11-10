@@ -196,7 +196,12 @@ project's traffic profile:
 - TLS/cert modernisation → we speak plain HTTP to a pinned LAN IP;
 - the "no socket available" exhaustion fix (3.3.0's headline, nina-fw#77) →
   the client holds one socket for life (`socknum 0` on every probe) and
-  already ladders reconnects;
+  already ladders reconnects. **Reopened 2026-11-10 (#35):** after a server
+  restart the M4 stayed offline until reset by hand, which #77's leak of
+  remotely closed sockets would explain but nothing has confirmed. Since
+  0.31.0 the board hard-resets the ESP32 after 6 failed connects and reports
+  it as `net=esp-reset xN last=…` in `X-Boot`: a `last=` naming socket
+  exhaustion is trigger 3 below;
 - hostname/mDNS work → sidestepped by the packed-IP resolve path;
 - possible sustained-UDP robustness → unused; the ArtNet path was abandoned
   for USB serial because 1.2.2 wedges ([Why this exists](../README.md#why-this-exists)).
