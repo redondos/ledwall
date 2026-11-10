@@ -45,6 +45,19 @@ after `gif liquid-surface` at 03:08:37. This is the M4's known weak spot
 (opening a gif under heap pressure, incidents 2026-10-25 and 2026-10-26), but
 that is a guess, not a finding.
 
+**Update, 04:48 the same night: it happened again, and the trigger is the
+server restart** ([#35](https://github.com/redondos/ledwall/issues/35)).
+Deploying 0.29.0 restarted the server pod at 04:48:07. The S3 reconnected
+within 15 s; the M4 made **no request at all** to the new pod, and
+`media_player.led_m4` went from available (since the 04:12 reset) to
+unavailable at 04:48. That makes two restarts and two M4 losses in one night.
+Random mode touches only the S3, so the M4's part of this incident is the
+restart, not random mode. Earlier restarts never showed it because the M4 was
+unpowered from 11-03 to 11-09. And since the M4's loader already resets it after any
+uncaught exception (when a `code.py.bak` exists), a board that stays silent
+for an hour points at a hang, most likely in its ESP32SPI reconnect path,
+not an exception.
+
 **The cause of either stop is not established.** Both boards were reset
 before anyone looked at a console, and neither firmware records why it last
 stopped. What is established is the S3's trigger window, the absence of
@@ -109,6 +122,8 @@ Server lines are from `kubectl -n visuals logs deploy/led-visualsgen
 | ~04:11:50 | **Owner resets the M4** |
 | 04:11:56 | M4 holds its stream again (firmware check at 04:12:27, also boot +30 s) |
 | 04:13 / 04:14 | HA: both TVs available |
+| 04:48:07 | led-visualsgen 0.29.0 pod starts (the S3 crash-report release). The S3 reconnects in 15 s and updates its firmware at 04:48:59 |
+| 04:48 | HA: `LED M4` unavailable again; the M4 makes no request to the new pod ([#35](https://github.com/redondos/ledwall/issues/35)) |
 
 ## Root cause, at the layer that enforces it
 
@@ -155,7 +170,10 @@ curl -s http://led-visualsgen.visuals.svc.cluster.local:8080/p/s3/status | jq '.
   S3 stopped. My post-deploy check looked at Home Assistant's logs, not at
   either board. A watch on `status.panels.*.streams` and the S3's frame
   acceptance for the next 30 minutes would have caught both stops within
-  minutes.
+  minutes. I then repeated the mistake on the 0.29.0 deploy (04:48): I
+  watched the S3 take its firmware and never looked at the M4, which had
+  dropped at the same minute; I found it 11 minutes later only because the
+  next deploy needed an M4 baseline.
 - **By monitoring.** `LedPanelDisconnected` waits **1 h**, tuned on
   2026-10-28 to ride out the S3's routine 30 s drops. The 7-day count above
   shows nothing between 10 minutes and the real outages, so the hour bought
@@ -204,6 +222,10 @@ kubectl -n visuals logs deploy/led-visualsgen --since=10m | grep -c 'not listeni
   the board within about a minute instead of waiting for a person. This is an
   OTA firmware change to both boards. The M4 has burned a night on a bad OTA
   before (2026-10-26), so it ships S3 first, with the boot.py rollback in place.
+- **[#35](https://github.com/redondos/ledwall/issues/35) The M4 stops talking to the server after a server restart.** Until
+  fixed, every led-visualsgen rollout needs an M4 reset afterwards. 0.30.0
+  gives the M4 `X-Boot` (#30) so the next stop leaves a record; the watchdog
+  (#31) is what would bring it back without a person.
 - **Random mode** (tracked in #30): it is still the suspected trigger for
   the S3. An exception is now recorded and recovered from, but a hang is not
   until #31 lands, so a supervised run of an hour or more should come before
@@ -213,6 +235,9 @@ kubectl -n visuals logs deploy/led-visualsgen --since=10m | grep -c 'not listeni
 
 - Did the S3 stop on an exception, a hang, or a C-level crash into safe mode?
   Unknown; the reset cleared the evidence.
-- Is there a common cause (WiFi, the server's pod and Home Assistant's pod
-  restarting minutes apart and re-announcing their WiFi addresses) behind two
-  stops 12 minutes apart? Nothing measured supports or rules it out.
+- Is there a common cause behind the two boards? For the M4, the server
+  restart (above). For the S3, nothing points there: it came through both
+  restarts and stopped 15 minutes after the first one, at a stream switch.
+- What does the M4 do in the reconnect path after a restart: a socket the
+  ESP32 never frees, a blocking call with no timeout? Unknown until #35 is
+  looked at with a console or `X-Boot`.
