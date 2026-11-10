@@ -3103,7 +3103,7 @@ def visual_on(store: "Store", catalog: Catalog) -> tuple[tuple[str, str] | None,
         how = "streamed from the server"
         if kind == "live":
             return ("live", name), how
-        return (("fx", name[3:]) if name.startswith("fx:") else ("pattern", name)), how
+        return stream_content(name), how
     reported = store.slots is not None
     how = "reported by the board" if reported else "the loop it fetched (it reports nothing else)"
     if kind == "fx":
@@ -3540,8 +3540,207 @@ def step_content(spec: dict) -> tuple[str, str] | None:
     if kind in ("catalog", "pattern", "fx", "live"):
         return kind, name
     if kind == "stream":
-        return ("fx", name[3:]) if name.startswith("fx:") else ("pattern", name)
+        return stream_content(name)
     return None
+
+
+def stream_content(name: str) -> tuple[str, str]:
+    """The library item a `stream` name plays: fx:<effect>, gif:<catalog id>,
+    or a pattern."""
+    if name.startswith("fx:"):
+        return "fx", name[3:]
+    if name.startswith("gif:"):
+        return "catalog", name[4:]
+    return "pattern", name
+
+
+# Random mode (0.28.0): "show me something different" without writing a
+# scene. The pool is everything the server can stream to a board, sorted into
+# categories that can each be switched off or weighted: the patterns, the
+# effects under the simulator and the live scripts (generative: no two
+# minutes alike), the catalog's art GIFs, and its baked loops (the numbered
+# flash playlist, generator output frozen into a GIF). A lap draws a category
+# by its weight, then an item in it by the item's own weight, never repeating
+# one of the last few picks; each pick gets a random hold and, for effects and
+# scripts, knobs drawn around the defaults. When the lap ends the next one is
+# drawn afresh. Only streamed content, on purpose: it writes nothing to any
+# board's flash however long it runs. It is a scene to the runner
+# (status.scene, next/pause/stop, a manual show cancels it, it survives a
+# restart, off and on bring it back) carrying its recipe under `random`.
+RANDOM_SCENE_NAME = "random"
+RANDOM_CATEGORIES = {   # id -> (label, group)
+    "patterns": ("Patterns", "generative"),
+    "effects": ("Effects", "generative"),
+    "scripts": ("Live scripts", "generative"),
+    "gifs": ("GIFs", "gif"),
+    "baked": ("Baked loops", "gif"),
+}
+RANDOM_DEFAULTS = {"min_seconds": 60.0, "max_seconds": 300.0, "knobs": True,
+                   "pool": {c: 1.0 for c in RANDOM_CATEGORIES}, "weights": {}}
+RANDOM_WEIGHT_MAX = 10.0
+RANDOM_MAX_WEIGHTS = 500
+RANDOM_LAP_MAX = 40     # picks per lap; a lap is redrawn when it ends anyway
+RANDOM_NO_REPEAT = 4    # a pick does not come back within this many picks
+RANDOM_SKIP_PATTERNS = ("text",)   # a text stream needs words someone wrote
+CATALOG_BAKED = re.compile(r"^\d+-")   # the flash playlist: 0-particles … 4-lastcall-fire
+
+
+def _random_weight(v, what: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not 0 <= v <= RANDOM_WEIGHT_MAX:
+        raise ApiError(400, f"random {what} is a weight from 0 (off) to {RANDOM_WEIGHT_MAX:g}")
+    return float(v)
+
+
+def random_config(raw) -> dict:
+    """A random-mode recipe from a request, normalized: `true` or
+    {min_seconds, max_seconds, knobs, pool, weights}. `pool` maps a category to
+    its weight; a category it leaves out is off (it is a set of checkboxes),
+    and omitting `pool` means every category at 1. `weights` maps an item
+    key (random_key) to its weight inside its category, 0 = never; items it
+    does not name weigh 1, and a key naming nothing is kept (a deleted
+    script may come back). 400 on anything else."""
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ApiError(400, 'random wants true or {"min_seconds", "max_seconds", '
+                            '"knobs", "pool", "weights"}')
+    extra = set(raw) - set(RANDOM_DEFAULTS)
+    if extra:
+        raise ApiError(400, f"random takes {', '.join(RANDOM_DEFAULTS)}, "
+                            f"not {', '.join(sorted(extra))}")
+    cfg = {"min_seconds": RANDOM_DEFAULTS["min_seconds"],
+           "max_seconds": RANDOM_DEFAULTS["max_seconds"]}
+    for key in ("min_seconds", "max_seconds"):
+        v = raw.get(key, cfg[key])
+        if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                or not STEP_MIN_SECONDS <= v <= STEP_MAX_SECONDS:
+            raise ApiError(400, f"random {key} must be "
+                                f"{STEP_MIN_SECONDS:g}..{STEP_MAX_SECONDS:g}")
+        cfg[key] = float(v)
+    if cfg["min_seconds"] > cfg["max_seconds"]:
+        raise ApiError(400, "random min_seconds is more than max_seconds")
+    if not isinstance(raw.get("knobs", True), bool):
+        raise ApiError(400, "random knobs is true or false")
+    cfg["knobs"] = raw.get("knobs", True)
+    pool = raw.get("pool")
+    if pool is None:
+        pool = dict(RANDOM_DEFAULTS["pool"])
+    if not isinstance(pool, dict):
+        raise ApiError(400, f"random pool maps categories ({', '.join(RANDOM_CATEGORIES)}) "
+                            f"to weights")
+    unknown = set(pool) - set(RANDOM_CATEGORIES)
+    if unknown:
+        raise ApiError(400, f"random pool has no category {', '.join(sorted(unknown))}; "
+                            f"it has {', '.join(RANDOM_CATEGORIES)}")
+    cfg["pool"] = {c: _random_weight(pool.get(c, 0), f"pool.{c}") for c in RANDOM_CATEGORIES}
+    if not any(cfg["pool"].values()):
+        raise ApiError(400, "random pool switches every category off; nothing to play")
+    weights = raw.get("weights") or {}
+    if not isinstance(weights, dict) or len(weights) > RANDOM_MAX_WEIGHTS:
+        raise ApiError(400, f"random weights maps item keys to weights "
+                            f"(at most {RANDOM_MAX_WEIGHTS})")
+    for k in weights:
+        if not isinstance(k, str) or not 0 < len(k) <= 80:
+            raise ApiError(400, "random weights keys are item keys (GET /p/<panel>/random)")
+    cfg["weights"] = {k: _random_weight(v, f"weight of {k}") for k, v in sorted(weights.items())}
+    return cfg
+
+
+def random_key(spec: dict) -> str:
+    """How random mode names one item: the stream name (`plasma`, `fx:aurora`,
+    `gif:peace`), or `live:<id>` for a script."""
+    return ("live:" if spec["kind"] == "live" else "") + spec["name"]
+
+
+def random_pool(panel: Panel, fx_catalog: dict, catalog: Catalog,
+                scripts: "LiveLibrary") -> dict:
+    """Every item random mode can pick on this panel, by category: {cat:
+    [{key, title, spec, schema}]}. `schema` is the knob schema random draws
+    from (None = no knobs to draw)."""
+    if panel.stream_host is None:
+        raise ApiError(400, f"random mode streams from the server, and {panel.id} "
+                            f"has no frame port")
+    out = {c: [] for c in RANDOM_CATEGORIES}
+    for n in PATTERNS:
+        if n not in RANDOM_SKIP_PATTERNS:
+            out["patterns"].append({"spec": {"kind": "stream", "name": n}, "title": n,
+                                    "schema": None})
+    for n, info in fx_catalog.items():
+        out["effects"].append({"spec": {"kind": "stream", "name": "fx:" + n}, "title": n,
+                               "schema": info["knobs"]})
+    for it in scripts.public():
+        out["scripts"].append({"spec": {"kind": "live", "name": it["id"]}, "title": it["id"],
+                               "schema": it["knobs"]})
+    for it in catalog.items:
+        if panel.id in it["assets"]:
+            cat = "baked" if CATALOG_BAKED.match(it["id"]) else "gifs"
+            out[cat].append({"spec": {"kind": "stream", "name": "gif:" + it["id"]},
+                             "title": it["name"], "schema": None})
+    for items in out.values():
+        for e in items:
+            e["key"] = random_key(e["spec"])
+    return out
+
+
+def random_knobs(schema: dict, rng) -> dict:
+    """Settings drawn for one appearance of an effect or script. Numbers come
+    from a triangular distribution peaked at the default, so most draws look
+    like the author's tuning and some reach the ends of the slider; choices
+    are uniform. Text and event knobs keep their defaults, and so do the
+    stream's own fps and cap (a random cap would read as a dim board)."""
+    out = {}
+    for key, spec in schema.items():
+        if key in STREAM_BASE_KNOBS:
+            continue
+        if spec["type"] in ("int", "float"):
+            out[key] = live.coerce(spec, rng.triangular(spec["min"], spec["max"],
+                                                        spec["default"]))
+        elif spec["type"] == "enum":
+            out[key] = rng.choice(spec["options"])
+    return out
+
+
+def random_scene(panel: Panel, cfg: dict, fx_catalog: dict, catalog: Catalog,
+                 scripts: "LiveLibrary", avoid: tuple[str, str] | None = None,
+                 rng=random) -> dict:
+    """One lap of random mode for this panel. Each pick is a category drawn
+    by its pool weight, then an item in it by its own weight, leaving out the
+    last RANDOM_NO_REPEAT picks so the same thing does not come straight
+    back; a category with nothing left to offer sits that pick out. So the
+    pool weights are the share each category gets of the screen, however
+    many items it holds. `avoid` is the (kind, name) on the panel now, which
+    the lap does not open on. Each step goes through validate_show_spec like
+    any scene step."""
+    pool = random_pool(panel, fx_catalog, catalog, scripts)
+    items = {c: [(e, cfg["weights"].get(e["key"], 1.0)) for e in pool[c]]
+             for c in RANDOM_CATEGORIES if cfg["pool"][c] > 0}
+    items = {c: [(e, w) for e, w in es if w > 0] for c, es in items.items()}
+    items = {c: es for c, es in items.items() if es}
+    total = sum(len(es) for es in items.values())
+    if not total:
+        on = [RANDOM_CATEGORIES[c][0].lower() for c in RANDOM_CATEGORIES if cfg["pool"][c] > 0]
+        raise ApiError(400, f"random mode has nothing to play on {panel.id}: "
+                            f"{', '.join(on)} hold nothing it can stream, or every "
+                            f"item in them weighs 0")
+    recent = [random_key({"kind": avoid[0], "name": avoid[1]})] if avoid else []
+    keep = min(RANDOM_NO_REPEAT, total - 1)
+    steps = []
+    for _ in range(min(RANDOM_LAP_MAX, max(total, 8))):
+        recent = recent[-keep:] if keep else []
+        fresh = {c: [(e, w) for e, w in es if e["key"] not in recent] for c, es in items.items()}
+        fresh = {c: es for c, es in fresh.items() if es} or items
+        cats = list(fresh)
+        cat = rng.choices(cats, weights=[cfg["pool"][c] for c in cats])[0]
+        entry = rng.choices([e for e, _ in fresh[cat]], weights=[w for _, w in fresh[cat]])[0]
+        raw = dict(entry["spec"])
+        if cfg["knobs"] and entry["schema"]:
+            raw["knobs"] = random_knobs(entry["schema"], rng)
+        seconds = round(rng.uniform(cfg["min_seconds"], cfg["max_seconds"]), 1)
+        steps.append({**validate_show_spec(raw, fx_catalog, catalog, scripts),
+                      "seconds": min(cfg["max_seconds"], max(cfg["min_seconds"], seconds))})
+        recent.append(entry["key"])
+    return {"steps": steps, "loop": True, "shuffle": False, "random": dict(cfg)}
 
 
 # How a step reaches one board, cheapest first. `slot` and the three before it
@@ -3687,11 +3886,12 @@ class SceneRunner:
       of dropping it to whatever is on flash.
     """
 
-    def __init__(self, store: "Store", path: Path, show, resolve):
+    def __init__(self, store: "Store", path: Path, show, resolve, reroll=None):
         self.store = store
         self.path = path          # $DATA_DIR/<panel>/scene.json
         self.show = show          # (spec, wait, stop) -> (status, result)
         self.resolve = resolve    # spec -> resolve_step(store, spec, catalog)
+        self.reroll = reroll      # (random cfg, avoid) -> the next random-mode lap
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._state: dict | None = None   # None = nothing running
@@ -3714,6 +3914,7 @@ class SceneRunner:
                 "playing": st["playing"],
                 "loop": st["scene"]["loop"],
                 "shuffle": st["scene"]["shuffle"],
+                "random": st["scene"].get("random"),
                 "current": {"kind": current["kind"], "name": current["name"],
                             "seconds": current["seconds"]} if current else None,
                 # Root first; a flat scene has one entry. `step`/`of` above
@@ -3839,6 +4040,24 @@ class SceneRunner:
         a UI that prints "step 2 of 5" next to the thing it can see."""
         st = self._state
         nxt = st["at"] + delta
+        if nxt >= len(st["order"]) and st["scene"].get("random") and self.reroll:
+            # Random mode: the next lap is drawn afresh — order, dwells and
+            # knobs — never opening on what is on the panel now. A draw that
+            # fails (a library changed under it) replays the last lap.
+            cur = st["leaves"][st["order"][st["at"]]]["spec"]
+            try:
+                scene = self.reroll(st["scene"]["random"], (cur["kind"], cur["name"]))
+            except Exception as exc:                   # never kill the thread
+                log(f"[scene] {self.store.panel.id}: cannot draw a random lap "
+                    f"({exc}); replaying the last one")
+            else:
+                st["scene"] = scene
+                st["leaves"], st["tree"] = scene_tree(scene, st["name"])
+                st["order"] = scene_lap(st["tree"])
+            st["at"] = 0
+            st["shown"] = False
+            st["next_at"] = None
+            return
         if nxt >= len(st["order"]) or nxt < 0:
             if not st["scene"]["loop"]:
                 st["playing"] = False       # a finished scene holds its last step
@@ -4156,8 +4375,8 @@ class Schedules:
         if not isinstance(days, list) or not days or not all(d in SCHEDULE_DAYS for d in days):
             raise ApiError(400, f"days is a non-empty list of {', '.join(SCHEDULE_DAYS)}")
         action = body.get("action")
-        shapes = ('action is {"scene": NAME}, {"power": "off"|"on"} or '
-                  '{"brightness": 0.3}')
+        shapes = ('action is {"scene": NAME}, {"random": true|{…}}, '
+                  '{"power": "off"|"on"} or {"brightness": 0.3}')
         if not isinstance(action, dict) or len(action) != 1:
             raise ApiError(400, shapes)
         if "scene" in action:
@@ -4168,6 +4387,11 @@ class Schedules:
             if model != panel.model:
                 raise ApiError(400, f"scene {name!r} is written for model {model!r}; "
                                     f"{panel.id} is {panel.model!r}")
+        elif "random" in action:
+            if panel.stream_host is None:
+                raise ApiError(400, f"random mode streams from the server, and "
+                                    f"{panel.id} has no frame port")
+            action = {"random": random_config(action["random"])}
         elif "brightness" in action:
             action = {"brightness": brightness_level(action["brightness"])}
         elif action.get("power") not in ("on", "off"):
@@ -4779,6 +5003,11 @@ def shows_for(store: Store, fx_catalog: dict, catalog: Catalog,
                              notes=info["notes"],
                              knobs={**STREAM_BASE_KNOBS, **info["knobs"]},
                              current=is_running("stream", "fx:" + name)))
+        for it in catalog.items:
+            if store.panel.id in it["assets"]:
+                out.append(entry("stream", "gif:" + it["id"], title=it["name"],
+                                 tags=it["tags"], knobs=dict(STREAM_BASE_KNOBS),
+                                 current=is_running("stream", "gif:" + it["id"])))
         for it in scripts.public():
             out.append(entry("live", it["id"], doc=it["doc"], origin=it["origin"],
                              notes=it.get("notes", ""),
@@ -4838,9 +5067,12 @@ def validate_show_spec(spec, fx_catalog: dict, catalog: Catalog,
                 schema = stream_knob_schema()
             elif name.startswith("fx:") and name[3:] in fx_catalog:
                 schema = {**STREAM_BASE_KNOBS, **fx_catalog[name[3:]]["knobs"]}
+            elif name.startswith("gif:") and catalog.get(name[4:]) is not None:
+                schema = dict(STREAM_BASE_KNOBS)
             else:
                 raise ApiError(400, f"stream wants one of {', '.join(PATTERNS)}, "
-                                    f"{', '.join('fx:' + n for n in fx_catalog)}, or stop")
+                                    f"{', '.join('fx:' + n for n in fx_catalog)}, "
+                                    f"gif:<catalog id>, or stop")
         else:
             info = scripts.get(name)
             if info is None:
@@ -4916,6 +5148,14 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
         try:
             if kind == "live":
                 source = live.ScriptSource(scripts.path(name), store.panel.geo, source_knobs)
+            elif name.startswith("gif:"):
+                # A catalog GIF played as frames: the board shows it without
+                # a byte written to its flash.
+                path = catalog.asset(name[4:], store.panel.id)
+                if path is None:
+                    raise ApiError(400, f"catalog entry {name[4:]!r} has no "
+                                        f"{store.panel.geometry} asset for {store.panel.id}")
+                source = live.GifSource(path, store.panel.geo)
             elif name.startswith("fx:"):
                 source = live.FxSource(name[3:], store.panel.geo,
                                        float(knobs.get("fps", STREAM_FPS_DEFAULT)), source_knobs)
@@ -5108,6 +5348,9 @@ def resume_target(store: Store) -> dict | None:
         return None
     runner = getattr(store, "scene_runner", None)
     scene = runner.status() if runner else None
+    # Random mode is started again from its recipe, with a fresh draw.
+    if scene and scene.get("random"):
+        return {"random": scene["random"]}
     # An unsaved scene (POST /scene {"steps": …}) has no name to start again
     # by, so it falls through to whichever of its steps is up.
     if scene and scene.get("name"):
@@ -5407,6 +5650,7 @@ class Handler(BaseHTTPRequestHandler):
                 "gifs": self._gifs,
                 "health": self._health,
                 "scenes": self._scenes_one,
+                "random": self._random_one,
                 "examples": self._examples_one,
                 "brightness": self._brightness,
             },
@@ -6063,6 +6307,20 @@ class Handler(BaseHTTPRequestHandler):
         fallback = None
         if target is None:
             fallback = "nothing was saved for this panel"
+        elif "random" in target:
+            try:
+                scene = random_scene(store.panel, random_config(target["random"]),
+                                     cls.fx, cls.catalog, cls.scripts)
+            except ApiError as exc:
+                if exc.status != 400:
+                    raise
+                fallback = f"random mode cannot run now: {exc.message}"
+            else:
+                cls.bakery.runners[store.panel.id].start(RANDOM_SCENE_NAME, scene)
+                return 200, {"panel": store.panel.id, "started": True,
+                             "resumed": {"random": scene["random"]}, "fallback": None,
+                             "scene": cls.bakery.runners[store.panel.id].status(),
+                             "power": store.power_status()}
         elif "scene" in target:
             name = str(target["scene"])
             try:
@@ -6704,6 +6962,11 @@ class Handler(BaseHTTPRequestHandler):
         elif kind == "stream" and name.startswith("fx:"):
             data = self.previewer.render(name[3:], {k: v for k, v in (now.get("knobs") or {}).items()
                                                     if k not in STREAM_BASE_KNOBS})
+        elif kind == "stream" and name.startswith("gif:"):
+            path = self.catalog.asset(name[4:], store.panel.id)
+            if path is None:
+                raise ApiError(404, f"no {store.panel.id} asset for catalog {name[4:]!r}")
+            data = path.read_bytes()
         elif kind == "stream":
             if name not in PATTERNS:
                 raise ApiError(404, f"no preview for stream {name!r}")
@@ -6963,6 +7226,10 @@ class Handler(BaseHTTPRequestHandler):
             runner.skip(1)
         elif body.get("previous"):
             runner.skip(-1)
+        elif "random" in body:
+            scene = random_scene(store.panel, random_config(body["random"]),
+                                 self.fx, self.catalog, self.scripts)
+            runner.start(RANDOM_SCENE_NAME, scene)
         elif "scene" in body or "steps" in body:
             name = str(body.get("scene") or "")
             if name:
@@ -6993,6 +7260,19 @@ class Handler(BaseHTTPRequestHandler):
                             f"is on {store.panel.id} yet: it needs {what}. "
                             f"Install them (POST /p/{store.panel.id}/gifs), "
                             f"see GET /p/{store.panel.id}/scenes for sizes")
+
+    def _random_one(self, store: Store):
+        """GET /p/<panel>/random: what random mode can pick on this board,
+        by category, with the keys `weights` takes; 400 with no frame port."""
+        pool = random_pool(store.panel, self.fx, self.catalog, self.scripts)
+        self._json(200, {
+            "panel": store.panel.id,
+            "categories": [{"id": c, "label": label, "group": group,
+                            "items": [{"key": e["key"], "title": e["title"]} for e in pool[c]]}
+                           for c, (label, group) in RANDOM_CATEGORIES.items()],
+            "defaults": RANDOM_DEFAULTS,
+            "limits": {"weight_max": RANDOM_WEIGHT_MAX, "step_min_seconds": STEP_MIN_SECONDS,
+                       "step_max_seconds": STEP_MAX_SECONDS, "lap_max": RANDOM_LAP_MAX}})
 
     def _scenes_one(self, store: Store):
         """GET /p/<panel>/scenes: this board's model's scenes, each resolved
@@ -7317,6 +7597,13 @@ def schedule_act(rule: dict) -> tuple[str, str]:
         return "ok", (f"started scene {name}" if online else
                       f"started scene {name}; {store.panel.id} is not connected, so it "
                       f"plays when the board is back")
+    if "random" in action:
+        # Like a scene: started even with the board away, played when it
+        # is back. The draw happens now, against the library as it is.
+        scene = random_scene(store.panel, random_config(action["random"]), Handler.fx,
+                             Handler.catalog, Handler.scripts)
+        Handler.bakery.runners[store.panel.id].start(RANDOM_SCENE_NAME, scene)
+        return "ok", f"started a random mix, {len(scene['steps'])} picks a lap"
     status, result = (Handler.power_on if action["power"] == "on"
                       else Handler.power_off)(store, SHOW_WAIT_DEFAULT_S)
     if status >= 400:
@@ -7325,7 +7612,9 @@ def schedule_act(rule: dict) -> tuple[str, str]:
         return "ok", "already on"
     parts = [f"turned {action['power']}"]
     if result.get("started"):
-        parts.append(f"resumed scene {result['resumed']['scene']}")
+        resumed = result["resumed"]
+        parts.append("resumed the random mix" if "random" in resumed
+                     else f"resumed scene {resumed['scene']}")
     elif result.get("landed") is False:
         parts.append("sent; the board has not confirmed it yet")
     if result.get("fallback"):
@@ -7398,7 +7687,9 @@ def main():
             store, data_dir / panel.id / "scene.json",
             lambda spec, wait, stop, _s=store: run_show(_s, spec, wait, Handler.catalog,
                                                         Handler.scripts, Handler.fx, stop),
-            lambda spec, _s=store: resolve_step(_s, spec, Handler.catalog))
+            lambda spec, _s=store: resolve_step(_s, spec, Handler.catalog),
+            lambda cfg, avoid, _p=panel: random_scene(_p, cfg, Handler.fx, Handler.catalog,
+                                                      Handler.scripts, avoid))
         bakery.runners[panel.id] = runner
         store.scene_runner = runner
         runner.resume_saved()

@@ -171,6 +171,71 @@ object with its own list, runner, restart rule and Home input.
 - `step`/`of` stay the place in the whole lap — `of` is every show, nested
   ones and repeats counted out — and `path` says which scene that is in.
 
+### Random mode (0.28.0)
+
+For "show me something different" without writing a scene. The board's
+Now page has a **Random** button that opens the mix sheet, and the API
+equivalent is:
+
+```sh
+curl -X POST $S/p/s3/scene -d '{"random": true}'
+curl -X POST $S/p/s3/scene -d '{"random": {"min_seconds": 30, "max_seconds": 120, "knobs": true,
+  "pool": {"patterns": 1, "effects": 3, "scripts": 1},
+  "weights": {"fx:gray_scott": 0, "live:clock": 2}}}'
+curl -s $S/p/s3/random       # the categories and item keys this board can pick from
+```
+
+- **The pool is everything the server can stream, in five categories**:
+
+  | category | what | group |
+  |---|---|---|
+  | `patterns` | the generators live (`text` left out: it needs someone's words) | generative |
+  | `effects` | every effect under the simulator, `stream fx:<name>` | generative |
+  | `scripts` | every live script | generative |
+  | `gifs` | the catalog's art GIFs played as frames, `stream gif:<id>` | GIF |
+  | `baked` | the numbered flash playlist (`0-particles` … `4-lastcall-fire`): generator output frozen into a GIF, recognised by the `<digit>-` id prefix | GIF |
+
+- **`pool` is the checkboxes and their weights.** It maps a category to a
+  weight from 0 to 10; a category it leaves out is off, and no `pool` at all
+  means every category at 1. The weight is the category's **share of the
+  screen**, however many items it holds: with everything at 1 each category
+  gets a fifth, so the 25 art GIFs no longer crowd out 3 effects. The sheet
+  has quick picks for Everything, Generative, GIFs and Baked loops, and
+  shows each category's share.
+- **`weights` weighs single items inside their category**, by the key
+  `GET /p/<panel>/random` lists (`plasma`, `fx:aurora`, `gif:peace`,
+  `live:clock`): 0 = never, items it does not name weigh 1. A key that names
+  nothing is kept, so a script deleted and re-added keeps its weight.
+- **A lap is up to 40 picks** (at least 8), each a category drawn by its
+  weight and then an item in it by its own weight, never one of the last 4
+  picks while there is anything else to choose. Each pick is held for a
+  random time between `min_seconds` and `max_seconds` (defaults 60 and 300;
+  the scene step bounds apply).
+- **Knobs are drawn too** (`knobs: true`, the default). For each effect and
+  script, numbers come from a triangular distribution peaked at the
+  default, so most picks look like the author's tuning and some reach the
+  ends of a slider. Choices are uniform. Text and event knobs keep their
+  defaults, and so do `fps` and `cap`.
+- **A new lap is drawn when one ends**: fresh order, holds and knobs. A new
+  lap never opens on what is on the panel now.
+- **Streamed only, so it never writes flash**, however long it runs. That
+  makes it S3-only: the M4 has no frame port and gets a `400`.
+- **It is a scene to the runner.** `status.scene` reports it with
+  `name: "random"` and its recipe under `random`. Next, previous, pause and
+  stop work as usual, a manual show cancels it, and it survives a restart.
+  Off remembers `{"random": …}` rather than whichever pick was up, so On
+  starts a fresh draw.
+- **A schedule rule can start one**: `{"action": {"random": {…}}}` takes the
+  same recipe (the rule sheet's *Play a random mix* shows the same form),
+  and is refused on a board with no frame port. Like a scene rule it starts
+  even when the board is away, and it draws against the library as it is
+  when the rule fires.
+
+`stream gif:<catalog id>` also works on its own through `/show`. It plays
+the board's catalog asset over the frame port at the GIF's own frame
+timing, with no install and no flash write, and `now.gif` serves that
+asset.
+
 Deliberately absent: **transitions**. A crossfade is only possible between
 things the *server* renders; there is no way to fade from a flash GIF to a live
 script, because the board owns one and the server owns the other. Faking it
@@ -294,6 +359,7 @@ the hand (UI sliders, hermes, curl) with no black gap.
 | source | what it is for | where the code lives | adding one |
 |---|---|---|---|
 | `stream` *pattern* | the five generators, live instead of baked; `text`/`bg` are knobs | `ledwall/gen/patterns.py` | a new generator = `PATTERNS` + `make_test_renderer` |
+| `stream gif:<id>` (0.28.0) | a catalog GIF played as frames: no install, no flash write, the GIF's own timing | `catalog/` via `ledwall/live.py` `GifSource` | add it to the catalog; it is streamable on every board with a frame port |
 | `stream fx:<name>` | an on-board effect rendered on the server: no allocation budget, full rate, a place to try an effect before it goes to the board | `fx/*.py` via `ledwall/fxsim.py` | drop a file in `fx/` (contract: `fx/README.md`); it appears in both places |
 | `live <id>` | **anything else** — clocks, countdowns, tickers, "what's playing", data pushed in through `str` knobs | `live/*.py` (seed) and `$DATA_DIR/live/` (user) via `ledwall/live.py` | `PUT /live/<id>.py` (hermes does this) or a file in `live/` (contract: `live/README.md`) |
 

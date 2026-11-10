@@ -604,6 +604,12 @@ body.reordering, body.reordering * { cursor: grabbing !important; user-select: n
 .sh-sec > h3 .faint { font: 600 12.5px/1 var(--text); }
 .why { font-size: 12.5px; color: var(--ink-2); margin-top: 3px; }
 .sh-actions { display: grid; gap: 10px; margin-top: 18px; }
+/* Random mix: a category or item, its share, its weight. */
+.rnd-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; align-items: center; margin-top: 6px; }
+.rnd-row .chip { justify-self: start; }
+.rnd-row select { min-height: 36px; }
+.rnd-group { margin-top: 12px; }
+.rnd-hold { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .sh-actions .btn { min-height: 50px; border-radius: 16px; font: 700 16px/1 var(--display); }
 .sh-actions .btn.solid { box-shadow: 0 14px 30px -14px var(--accent); }
 .fine { margin-top: 12px; text-align: center; font-size: 12.5px; color: var(--ink-3); }
@@ -2017,6 +2023,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   }
 
   const isFxStream = (name) => String(name || "").indexOf("fx:") === 0;
+  /* A catalog GIF played as frames from the server: "gif:<catalog id>". */
+  const isGifStream = (name) => String(name || "").indexOf("gif:") === 0;
 
   /* The running stream, when it is healthy: a script that died is not it. */
   function runningStream(id) {
@@ -2044,6 +2052,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       const tail = typeof fps === "number" ? " \u00b7 " + fmtSeconds(fps) + " fps" : "";
       if (now.kind === "live") return now.name + " \u2014 live script" + tail;
       if (isFxStream(now.name)) return now.name.slice(3) + " \u2014 effect, rendered on the server" + tail;
+      if (isGifStream(now.name)) return showTitle(now) + " \u2014 GIF streamed from the server" + tail;
       return now.name + " \u2014 live from the server" + tail;
     }
     if (now.kind === "black") return "off";
@@ -2095,6 +2104,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       return cid ? state.catalog.get(cid).name : name;
     }
     if (spec.kind === "stream" && isFxStream(name)) return name.slice(3);
+    if (spec.kind === "stream" && isGifStream(name)) {
+      const item = state.catalog.get(name.slice(4));
+      return item ? item.name : name.slice(4);
+    }
     return name;
   }
 
@@ -2845,7 +2858,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
      a path (inside a nested block that is the block), else the lap position,
      which for a flat scene is the same thing. */
   const rootStep = (sc) => Number(sc && Array.isArray(sc.path) && sc.path.length ? sc.path[0].step : sc && sc.step) || 0;
-  const sceneLabel = (sc) => { const np = nestPath(sc); return np ? np.names : sc.name || "a scene"; };
+  const sceneLabel = (sc) => { if (sc.random) return "Random mix"; const np = nestPath(sc); return np ? np.names : sc.name || "a scene"; };
   /* "step 2 of 3"; inside a nested scene the inner position, with the place
      in the whole lap kept beside it. */
   function sceneStepWords(sc) {
@@ -2860,7 +2873,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
      list (under shuffle they differ). */
   function sceneText(sc) {
     const np = nestPath(sc);
-    const bits = [np ? "scene " + np.names : sc.name ? "scene " + sc.name : "a scene"];
+    const bits = [sc.random ? "random mix \u00b7 " + randomWords(sc.random) : np ? "scene " + np.names : sc.name ? "scene " + sc.name : "a scene"];
     if (np) {
       if (np.of > 0 && np.step > 0) bits.push(np.step + " of " + np.of);
       if (Number(sc.of) > 0 && Number(sc.step) > 0) bits.push("lap " + sc.step + "/" + sc.of);
@@ -3163,7 +3176,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const playing = sc ? sc.playing !== false : !!st.now;
     const wide = p.width > p.height;
     const subj = currentSubject(id);
-    const editable = sc && sc.name && (state.pscenes[id] || {})[sc.name];
+    const editable = sc && !sc.random && sc.name && (state.pscenes[id] || {})[sc.name];
     const head = sc ? (playing ? "Scene playing on " : "Scene paused on ") : st.now ? "On " : "Nothing on ";
     let h = `<div class="ambient" aria-hidden="true">${screen(id)}</div>
     <div class="now-grid ${wide ? "wide" : ""}">
@@ -3193,7 +3206,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     }
     const hasBlack = showsOf(id).some((s) => s.kind === "black");
     h += `<div class="secondary">
-          ${sc ? `<button class="btn" data-a="sceneCmd" data-cmd="stop">${ic("stop")}Stop scene</button>` : ""}
+          ${sc ? `<button class="btn" data-a="sceneCmd" data-cmd="stop">${ic("stop")}${sc.random ? "Stop random" : "Stop scene"}</button>` : ""}
+          ${p.stream && !(sc && sc.random) ? `<button class="btn" data-a="random" title="Everything the server can stream, shuffled, a new pick every few minutes; nothing is written to flash">${ic("sparkle")}Random</button>` : ""}
           ${runningStream(id) ? `<button class="btn" data-a="stopStream" ${state.busy[id] ? "disabled" : ""}>${ic("stop")}Stop stream</button>` : ""}
           ${subj ? `<button class="btn" data-a="tune" data-kind="${esc(subj.kind)}" data-name="${esc(subj.name)}">${ic("tune")}Tune</button>` : ""}
           ${hasBlack && !(st.now && st.now.kind === "black") ? `<button class="btn" data-a="show" data-kind="black" data-name="black" ${state.busy[id] ? "disabled" : ""}>${ic("moon")}Black</button>` : ""}
@@ -3712,6 +3726,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   function ruleAction(a) {
     a = a || {};
     if (a.scene) return "Play " + a.scene;
+    if (a.random) return "Random mix \u00b7 " + randomWords(a.random);
     if (a.power === "off") return "Turn off";
     if (a.power === "on") return "Turn on";
     if (typeof a.brightness === "number") return "Brightness " + pctWords(brightPct(a.brightness));
@@ -4629,7 +4644,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const sel = a && focusSig && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd] : null;
     sh.dataset.kind = k;
     sh.className = "sheet" + (S.sheet.phase === "run" ? " flowing" : "");
-    sh.innerHTML = `<div class="grab"></div>` + ({ switcher: switcherHTML, appearance: appearanceSheetHTML, install: installHTML, play: playHTML, picker: pickerHTML, rule: ruleHTML })[k](S.sheet);
+    sh.innerHTML = `<div class="grab"></div>` + ({ switcher: switcherHTML, appearance: appearanceSheetHTML, install: installHTML, play: playHTML, picker: pickerHTML, rule: ruleHTML, random: randomHTML })[k](S.sheet);
     sh.hidden = false;
     $("scrim").hidden = false;
     sh.scrollTop = keep ? y : 0;
@@ -5115,6 +5130,126 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       ${textNote}`;
   }
 
+  /* ---------------------------------------------------------- random mix */
+
+  /* What random mode can pick comes from the server (GET /p/<id>/random), so
+     the categories and what is in each are never guessed here. */
+  const RPOOL = {}, RPOOL_PENDING = {};
+  const RND_KEY = "visualsgen.random";
+  const RND_LABEL = { patterns: "Patterns", effects: "Effects", scripts: "Live scripts", gifs: "GIFs", baked: "Baked loops" };
+  const RND_PRESETS = { all: ["Everything", Object.keys(RND_LABEL)], generative: ["Generative", ["patterns", "effects", "scripts"]],
+    gifs: ["GIFs", ["gifs"]], baked: ["Baked loops", ["baked"]] };
+  const RND_W = [1, 2, 3, 5];
+  async function loadRandomPool(id) {
+    if ((RPOOL[id] && !RPOOL[id].error) || RPOOL_PENDING[id]) return;
+    RPOOL_PENDING[id] = true;
+    const r = await api(P(id) + "/random", null, LIST_TIMEOUT_MS);
+    RPOOL_PENDING[id] = false;
+    RPOOL[id] = r && r.ok ? r.body : { error: r ? errText(r) : "no reply from the server" };
+    if (S.sheet && S.sheet.id === id) renderSheet(true);
+  }
+  function lastRecipe() { try { return JSON.parse(localStorage.getItem(RND_KEY) || "null"); } catch (e) { return null; } }
+  function randomForm(cfg) {
+    cfg = cfg && typeof cfg === "object" ? cfg : {};
+    const pool = cfg.pool || { patterns: 1, effects: 1, scripts: 1, gifs: 1, baked: 1 };
+    return { pool: Object.assign({}, pool), weights: Object.assign({}, cfg.weights || {}),
+      min: String(cfg.min_seconds != null ? cfg.min_seconds : 60), max: String(cfg.max_seconds != null ? cfg.max_seconds : 300),
+      knobs: cfg.knobs !== false, items: false, last: {} };
+  }
+  /* The form as POST /scene {random} and a schedule rule take it: a category
+     left out is off, an item left out weighs 1. */
+  function randomRecipe(f) {
+    const pool = {}, weights = {};
+    Object.keys(f.pool).forEach((c) => { if (Number(f.pool[c]) > 0) pool[c] = Number(f.pool[c]); });
+    Object.keys(f.weights).forEach((k) => { if (Number(f.weights[k]) !== 1) weights[k] = Number(f.weights[k]); });
+    return { min_seconds: Number(f.min), max_seconds: Number(f.max), knobs: !!f.knobs, pool, weights };
+  }
+  function randomWhyBad(f) {
+    const lo = Number(f.min), hi = Number(f.max);
+    if (!(lo >= 5) || !(hi >= 5)) return "a hold is at least 5 seconds";
+    if (lo > hi) return "the shortest hold is longer than the longest";
+    if (!Object.keys(f.pool).some((c) => Number(f.pool[c]) > 0)) return "switch at least one category on";
+    return "";
+  }
+  /* The recipe in words: "everything", "generative", "gifs + baked loops". */
+  function randomWords(cfg) {
+    const pool = cfg && cfg.pool;
+    if (!pool) return "everything";
+    const on = Object.keys(pool).filter((c) => Number(pool[c]) > 0).sort();
+    for (const k of Object.keys(RND_PRESETS)) {
+      if (RND_PRESETS[k][1].slice().sort().join() === on.join()) return k === "all" ? "everything" : RND_PRESETS[k][0].toLowerCase();
+    }
+    return on.map((c) => (RND_LABEL[c] || c).toLowerCase()).join(" + ");
+  }
+  /* The random form being edited: the Random sheet's, or a rule's. */
+  function rndForm() { const sh = S.sheet; return !sh ? null : sh.kind === "random" ? sh.form : sh.kind === "rule" ? sh.form.random : null; }
+
+  function randomFormHTML(id, f) {
+    const pool = RPOOL[id];
+    if (!pool) return `<p class="note">reading what ${esc(boardName(id))} can stream \u2026</p>`;
+    if (pool.error) return `<p class="note bad">${esc(pool.error)}</p>`;
+    const cats = pool.categories || [];
+    const wOf = (key) => (key in f.weights ? Number(f.weights[key]) : 1);
+    const live = cats.filter((c) => Number(f.pool[c.id]) > 0 && c.items.some((it) => wOf(it.key) > 0));
+    const sum = live.reduce((a, c) => a + Number(f.pool[c.id]), 0);
+    const isPreset = (k) => cats.every((c) => (Number(f.pool[c.id]) > 0) === RND_PRESETS[k][1].includes(c.id));
+    let h = `<div class="field"><span>Play</span><div class="segctl" role="group" aria-label="Quick pick">${Object.keys(RND_PRESETS).map((k) =>
+      `<button type="button" data-a="rndPreset" data-k="${k}" aria-pressed="${isPreset(k)}">${RND_PRESETS[k][0]}</button>`).join("")}</div></div>`;
+    h += `<div class="field"><span>Categories \u00b7 the weight sets each one's share of the screen</span>` + cats.map((c) => {
+      const on = Number(f.pool[c.id]) > 0, w = on ? Number(f.pool[c.id]) : 1;
+      const share = !on ? "off" : live.includes(c) && sum ? Math.round(100 * w / sum) + "%" : "nothing to play";
+      return `<div class="rnd-row"><button type="button" class="chip" data-a="rndCat" data-c="${esc(c.id)}" aria-pressed="${on}" ${c.items.length ? "" : "disabled"}>${on ? ic("check", "xs") : ""}${esc(c.label)} <span class="k">${c.items.length}</span></button>
+        <span class="lbl num">${share}</span>
+        <select data-in="rw-${esc(c.id)}" aria-label="${esc(c.label)} weight" ${on ? "" : "disabled"}>${RND_W.concat(RND_W.includes(w) ? [] : [w]).map((x) =>
+          `<option value="${x}" ${x === w ? "selected" : ""}>\u00d7${x}</option>`).join("")}</select></div>`;
+    }).join("") + `</div>`;
+    const changed = Object.keys(f.weights).filter((k) => Number(f.weights[k]) !== 1).length;
+    h += `<div class="field"><button type="button" class="btn quiet sm" data-a="rndItems" aria-expanded="${!!f.items}">${f.items ? "Hide" : "Weigh"} individual items${changed ? " \u00b7 " + plural(changed, "change") : ""}</button>`;
+    if (f.items) {
+      h += cats.filter((c) => c.items.length).map((c) => `<div class="lbl rnd-group">${esc(c.label)}${Number(f.pool[c.id]) > 0 ? "" : " \u00b7 off"}</div>` + c.items.map((it) =>
+        `<div class="rnd-row"><span class="ell">${esc(it.title)}</span><span></span><select data-in="iw-${esc(it.key)}" aria-label="${esc(it.title)} weight">${[0, 1, 2, 3].map((x) =>
+          `<option value="${x}" ${x === wOf(it.key) ? "selected" : ""}>${x ? "\u00d7" + x : "never"}</option>`).join("")}</select></div>`).join("")).join("");
+    }
+    h += `</div><div class="rnd-hold"><label class="field"><span>Shortest hold (s)</span><input type="number" data-in="rn-min" min="5" step="5" inputmode="numeric" value="${esc(f.min)}"></label>
+      <label class="field"><span>Longest hold (s)</span><input type="number" data-in="rn-max" min="5" step="5" inputmode="numeric" value="${esc(f.max)}"></label></div>
+      <div class="toggles"><button type="button" class="tog" role="switch" aria-checked="${!!f.knobs}" data-a="rndKnobs"><span>Vary effect and script settings</span><span class="tk"></span></button></div>`;
+    return h;
+  }
+
+  function openRandom(id) {
+    const sc = (state.status[id] || {}).scene;
+    openSheet("random", { id, msg: "", bad: false, busy: false, form: randomForm(sc && sc.random ? sc.random : lastRecipe()) });
+    loadRandomPool(id);
+  }
+  function randomHTML(sh) {
+    const id = sh.id, sc = (state.status[id] || {}).scene, pool = RPOOL[id];
+    return sheetHead(esc(boardName(id)) + " \u00b7 random mix", "Random mix", "Picks at random from what the server can stream, by the weights below \u00b7 nothing is written to flash")
+      + randomFormHTML(id, sh.form)
+      + `<p class="say ${sh.bad ? "bad" : ""}" role="status">${esc(sh.msg)}</p>
+      <div class="sh-actions"><button class="btn solid" data-a="rndStart" ${sh.busy || !pool || pool.error ? "disabled" : ""}>${ic("sparkle")}${sc && sc.random ? "Restart with these" : "Start"}</button></div>`;
+  }
+  async function startRandom() {
+    const sh = S.sheet;
+    if (!sh || sh.kind !== "random" || sh.busy) return;
+    const why = randomWhyBad(sh.form);
+    if (why) { sh.msg = why; sh.bad = true; renderSheet(true); return; }
+    const recipe = randomRecipe(sh.form), id = sh.id;
+    try { localStorage.setItem(RND_KEY, JSON.stringify(recipe)); } catch (e) { /* not remembered; it still starts */ }
+    sh.busy = true; sh.msg = "starting \u2026"; sh.bad = false; renderSheet(true);
+    const r = await postJson(P(id) + "/scene", { random: recipe }, LIST_TIMEOUT_MS);
+    sh.busy = false;
+    if (!r || !r.ok) {
+      sh.msg = r ? errText(r) : "no reply from the server; nothing changed"; sh.bad = true;
+      if (S.sheet === sh) renderSheet(true);
+      return;
+    }
+    if (state.status[id]) state.status[id].scene = r.body.scene || null;
+    if (S.sheet === sh) closeSheet(true);
+    said(id, "random mix: " + randomWords(recipe));
+    repaint(true);
+    setTimeout(refreshStatus, 800);
+  }
+
   /* ---------------------------------------------------------- rule sheet */
 
   function openRule(id, rule) {
@@ -5124,7 +5259,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       label: rule ? rule.label || "" : "",
       mode: w.sun ? "sun" : "time", time: w.time || "21:00", sun: w.sun || "sunset", offset: String(Math.round(Number(w.offset_minutes) || 0)),
       days: rule ? DAYS.filter((d) => (rule.days || []).includes(d)) : DAYS.slice(),
-      action: typeof a.brightness === "number" ? "brightness" : a.scene ? "scene:" + a.scene : a.power ? "power:" + a.power : scenes.length ? "scene:" + scenes[0] : "power:off",
+      random: randomForm(a.random || lastRecipe()),
+      action: typeof a.brightness === "number" ? "brightness" : a.random ? "random" : a.scene ? "scene:" + a.scene : a.power ? "power:" + a.power : scenes.length ? "scene:" + scenes[0] : "power:off",
       /* Only a starting point for the slider once Brightness is picked; a new
          rule still starts as a scene or power rule. */
       bright: String(typeof a.brightness === "number" ? brightPct(a.brightness) : 30),
@@ -5157,15 +5293,22 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
         <div class="rowbtns" style="margin-top:4px">${[["every", "Every day"], ["weekdays", "Weekdays"], ["weekends", "Weekends"]].map(([k, n]) =>
           `<button type="button" class="btn quiet sm" data-a="ruleDays" data-k="${k}" data-f="days-${k}">${n}</button>`).join("")}</div></div>
       <label class="field"><span>Action</span><select data-f="action">${scenes.length ? `<optgroup label="Play a ${M} scene">${scenes.map((n) => opt("scene:" + n, "Play " + n)).join("")}</optgroup>` : ""}
+        ${panelOf(id).stream ? `<optgroup label="Random">${opt("random", "Play a random mix")}</optgroup>` : ""}
         <optgroup label="Power">${opt("power:off", "Turn off")}${opt("power:on", "Turn on")}</optgroup>
         <optgroup label="Brightness">${opt("brightness", "Set brightness")}</optgroup></select>
-        <small>${f.action === "brightness"
+        <small>${f.action === "random"
+          ? "Each time it fires it draws a fresh mix from what the server can stream then; nothing is written to flash."
+          : f.action === "brightness"
           ? "It stays at this level until you or another rule change it: dimming at night is two rules, e.g. 30\u00a0% at sunset and 100\u00a0% at sunrise."
           : "Turn off is the board's Off (black, and it remembers what it replaced); Turn on puts that back."}</small></label>`;
     if (f.action === "brightness") {
       h += `<label class="field"><span>Brightness \u00b7 <b data-bright-val="rule">${pctWords(f.bright)}</b></span>
         <input type="range" data-f="bright" min="${BRIGHT_MIN}" max="100" step="${BRIGHT_STEP}" value="${esc(f.bright)}">
         <small>Below about 20\u00a0% this panel loses its dark colours to black.</small></label>`;
+    }
+    if (f.action === "random") {
+      if (!RPOOL[id]) loadRandomPool(id);
+      h += randomFormHTML(id, f.random);
     }
     h += `
       <div class="toggles"><button type="button" class="tog" role="switch" aria-checked="${!!f.enabled}" data-a="ruleEnabled" data-f="enabled"><span>Enabled</span><span class="tk"></span></button></div>
@@ -5190,13 +5333,15 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     }
     if (!f.days.length) return "pick at least one day";
     if (!f.action) return "pick what it does";
+    if (f.action === "random") return randomWhyBad(f.random);
     const pct = Number(f.bright);
     if (f.action === "brightness" && !(pct >= BRIGHT_MIN && pct <= 100)) return "a brightness is 5 to 100 %";
     return "";
   }
   function ruleBody(id, f) {
     const at = f.action.indexOf(":"), k = at < 0 ? f.action : f.action.slice(0, at), v = f.action.slice(at + 1);
-    const action = k === "brightness" ? { brightness: Number(f.bright) / 100 } : k === "scene" ? { scene: v } : { power: v };
+    const action = k === "brightness" ? { brightness: Number(f.bright) / 100 } : k === "random" ? { random: randomRecipe(f.random) }
+      : k === "scene" ? { scene: v } : { power: v };
     return { label: f.label.trim(), panel: id,
       when: f.mode === "sun" ? { sun: f.sun, offset_minutes: Number(f.offset) || 0 } : { time: f.time },
       days: DAYS.filter((d) => f.days.includes(d)), action, enabled: !!f.enabled };
@@ -6033,6 +6178,27 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     appearance: () => openSheet("appearance"),
     pref: (d) => setAppearance({ [d.k]: d.v }),
     sceneCmd: (d) => { const id = d.b || S.board; sceneCommand(id, { [d.cmd]: true }, SCENE_WORDS[d.cmd]); },
+    random: () => openRandom(S.board),
+    rndStart: () => startRandom(),
+    rndPreset: (d) => {
+      const f = rndForm();
+      if (!f || !RND_PRESETS[d.k]) return;
+      Object.keys(RND_LABEL).forEach((c) => {
+        const w = Number(f.pool[c]) || 0;
+        if (w > 0) f.last[c] = w;
+        f.pool[c] = RND_PRESETS[d.k][1].includes(c) ? (w || f.last[c] || 1) : 0;
+      });
+      renderSheet(true);
+    },
+    rndCat: (d) => {
+      const f = rndForm();
+      if (!f) return;
+      const w = Number(f.pool[d.c]) || 0;
+      if (w > 0) { f.last[d.c] = w; f.pool[d.c] = 0; } else f.pool[d.c] = f.last[d.c] || 1;
+      renderSheet(true);
+    },
+    rndKnobs: () => { const f = rndForm(); if (f) { f.knobs = !f.knobs; renderSheet(true); } },
+    rndItems: () => { const f = rndForm(); if (f) { f.items = !f.items; renderSheet(true); } },
     show: (d) => { if (d.close) closeSheet(true); postShow(S.board, { kind: d.kind, name: d.name }, showTitle({ kind: d.kind, name: d.name })); },
     preset: (d) => postShow(S.board, { preset: d.name }, d.name),
     power: (d) => { const id = d.b || S.board, p = (state.status[id] || {}).power; if (p && typeof p.on === "boolean") powerCommand(id, !p.on); },
@@ -6160,6 +6326,15 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 
   document.addEventListener("change", (e) => {
     const t = e.target, sh = S.sheet;
+    const rf = rndForm(), rk = t.dataset && t.dataset.in;
+    if (rf && rk && /^(rw|iw)-/.test(rk)) {
+      const key = rk.slice(3), v = Number(t.value);
+      if (rk[0] === "r") rf.pool[key] = v;
+      else if (v === 1) delete rf.weights[key];
+      else rf.weights[key] = v;
+      renderSheet(true);
+      return;
+    }
     if (t.dataset.rep != null && sh && sh.kind === "install") {
       sh.victim = t.dataset.rep;
       renderSheet(true);
@@ -6196,6 +6371,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 
   document.addEventListener("input", (e) => {
     const t = e.target, k = t.dataset && t.dataset.in, sh = S.sheet;
+    if ((k === "rn-min" || k === "rn-max") && rndForm()) rndForm()[k.slice(3)] = t.value;
     if (k === "libq") { S.q = t.value; $("libgrid").innerHTML = libGrid(S.board); }
     if (k === "pickq") { const q = t.value.trim().toLowerCase(); qsa("#sheet .prow-wrap").forEach((r) => { r.hidden = !!q && !r.dataset.t.includes(q); }); }
     if (k === "ename" && state.draft) {

@@ -368,6 +368,47 @@ class FxSource:
         pass
 
 
+class GifSource:
+    """A finished GIF played over the frame port instead of from flash: every
+    frame decoded once (Pillow composites each one onto the last, so frames
+    are whole pictures), then picked by the stream's clock against the GIF's
+    own frame durations — the loop runs at its authored speed whatever the
+    stream's fps. No knobs of its own."""
+
+    MIN_FRAME_S = 0.02   # browsers' clamp: a 0 or 10 ms delay plays as ~100 ms elsewhere
+
+    def __init__(self, path: Path, geo: Geometry):
+        from PIL import Image, ImageSequence
+        frames, ends, t = [], [], 0.0
+        with Image.open(path) as img:
+            for fr in ImageSequence.Iterator(img):
+                rgb = fr.convert("RGB")
+                if rgb.size != (geo.width, geo.height):
+                    raise ValueError(f"{path.name} is {rgb.size[0]}x{rgb.size[1]}, "
+                                     f"the panel is {geo.width}x{geo.height}")
+                frames.append(np.asarray(rgb, dtype=np.uint8).copy())
+                t += max((fr.info.get("duration") or 100) / 1000.0, self.MIN_FRAME_S)
+                ends.append(t)
+        if not frames:
+            raise ValueError(f"{path.name} has no frames")
+        self.frames = frames
+        self.ends = np.array(ends)
+        self.period = t
+        self.knobs: dict = {}
+        self.values: dict = {}
+        self.fps = None
+
+    def set(self, key: str, value):
+        raise KeyError(key)
+
+    def frame(self, t: float) -> np.ndarray:
+        i = int(np.searchsorted(self.ends, t % self.period, side="right"))
+        return self.frames[min(i, len(self.frames) - 1)]
+
+    def close(self):
+        pass
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) == 4 and argv[0] == "--worker":
