@@ -92,13 +92,14 @@ def test_every_global_a_function_writes_exists_at_import(path: Path):
     )
 
 
-def test_the_s3_records_a_crash_and_reports_it_on_the_next_boot():
+@pytest.mark.parametrize("rel", ["matrixportal-s3/code.py", "matrixportal-m4/app.py"])
+def test_a_board_records_a_crash_and_reports_it_on_the_next_boot(rel):
     """The crash record (issue #30), run for real: the functions are lifted
-    out of the S3's code.py and executed against a fake nvm, so a wrong slice
-    length or a counter that wraps fails here instead of on the wall."""
+    out of each board's firmware and executed against a fake nvm, so a wrong
+    slice length or a counter that wraps fails here instead of on the wall."""
     import types
 
-    path = ROOT / "boards" / "matrixportal-s3" / "code.py"
+    path = ROOT / "boards" / rel
     tree = ast.parse(path.read_text())
     wanted = {"_enum_word", "_header_safe", "_crash_room", "crash_read",
               "crash_record", "boot_report"}

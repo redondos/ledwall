@@ -92,6 +92,14 @@ class OnDiskGif:
         self.img = self.bitmap = None
 
 
+class Bitmap:
+    """The two 64x32 RGB565 blend buffers app.py makes at import (0.27.0):
+    allocated for real, so the heap numbers carry their 8 KB."""
+
+    def __init__(self, w, h, colors):
+        self.buf = bytearray(w * h * (2 if colors > 256 else 1))
+
+
 class _Runtime:
     usb_connected = False
 
@@ -118,8 +126,11 @@ class os:
 
 for _name, _mod in dict(
         board=board,
+        # app.py imports it for the brightness blend (0.27.0); the probe was
+        # written before that and failed at import until 2026-11-10.
+        bitmaptools=_Mod(alphablend=lambda *a, **k: None),
         digitalio=_Mod(Pull=Pull, DigitalInOut=DigitalInOut),
-        displayio=_Mod(release_displays=lambda: None, Group=Group, TileGrid=TileGrid,
+        displayio=_Mod(release_displays=lambda: None, Group=Group, TileGrid=TileGrid, Bitmap=Bitmap,
                        ColorConverter=ColorConverter, Colorspace=Colorspace),
         framebufferio=_Mod(FramebufferDisplay=FramebufferDisplay),
         rgbmatrix=_Mod(RGBMatrix=RGBMatrix),
