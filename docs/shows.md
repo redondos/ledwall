@@ -173,6 +173,13 @@ object with its own list, runner, restart rule and Home input.
 
 ### Random mode (0.28.0)
 
+> **Caution (2026-11-10):** the first unattended run ended with the S3's
+> program stopping at a stream switch 14 minutes in, and the panel stayed blank
+> until it was reset by hand. The cause is unknown
+> ([incident](operations/incident-2026-11-10-boards-dark-after-0.28.0.md)).
+> Don't leave random mode running unwatched until the firmware can report why it
+> stopped (#30) and resets itself (#31).
+
 For "show me something different" without writing a scene. The board's
 Now page has a **Random** button that opens the mix sheet, and the API
 equivalent is:
