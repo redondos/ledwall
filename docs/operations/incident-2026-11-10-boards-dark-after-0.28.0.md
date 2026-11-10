@@ -178,35 +178,36 @@ kubectl -n visuals logs deploy/led-visualsgen --since=10m | grep -c 'not listeni
 
 ## Prevention
 
-**Landed with this write-up:**
+**Landed (same night):**
 
 - This document, and its line in `docs/components.md`.
-
-**Opened, not merged yet:**
-
-- **Alert: homelab #1930.** `LedPanelDisconnected` waits 15 min instead of
-  1 h, justified by the 7-day count above (it would have fired at about
-  03:36 for both boards and at no other time that week), and its
-  description and runbook no longer claim a disconnected board keeps
+- **Alert: homelab #1930** (merged 04:53Z). `LedPanelDisconnected` waits
+  15 min instead of 1 h, justified by the 7-day count above (it would have
+  fired at about 03:36 for both boards and at no other time that week), and
+  its description and runbook no longer claim a disconnected board keeps
   playing from flash.
+- **S3: why the last run ended, and recovery from an exception**: 0.29.0,
+  ledwall #33, deployed by homelab #1933 and installed over the air by the
+  S3 at 04:48:59Z. On every connect it sends `X-Boot` with its reset and run
+  reason and its last uncaught exception, which it keeps in nvm across power
+  cycles (shown in `status.boot` and on the Health page). An exception that
+  escapes its main loop is recorded and the board resets itself, once that
+  run was healthy. Verified on the board: `boot[reset=SOFTWARE run=STARTUP]`.
 
 **Open, each with an issue:**
 
-- **[#30](https://github.com/redondos/ledwall/issues/30) Firmware, both boards: record why the last run ended.** Report
-  `microcontroller.cpu.reset_reason` and `supervisor.runtime.safe_mode_reason`
-  in the `status` line and as a header on the first `/stream` connect, and keep
-  the last uncaught exception in `alarm.sleep_memory` (no flash write) so the
-  next boot can report it. Without this, the next stop is as unexplained as
-  this one.
+- **[#30](https://github.com/redondos/ledwall/issues/30) The rest of "why the last run ended".** The M4, and the
+  two stops the S3 change cannot see: a hang (no exception) and a C-level
+  crash into safe mode, where code.py does not run (needs a `safemode.py`).
 - **[#31](https://github.com/redondos/ledwall/issues/31) Firmware, both boards: a hardware watchdog.** `microcontroller.watchdog`
   in RESET mode, fed by the main loop, so a stopped or wedged program resets
   the board within about a minute instead of waiting for a person. This is an
   OTA firmware change to both boards. The M4 has burned a night on a bad OTA
   before (2026-10-26), so it ships S3 first, with the boot.py rollback in place.
-- **Random mode** (tracked in #30): until the firmware can say why it
-  stopped, random mode is the suspected trigger for the S3. It should not run
-  unattended for long until #30 lands and a supervised run of an hour or
-  more has passed.
+- **Random mode** (tracked in #30): it is still the suspected trigger for
+  the S3. An exception is now recorded and recovered from, but a hang is not
+  until #31 lands, so a supervised run of an hour or more should come before
+  it is left unattended again.
 
 ## Open questions
 
