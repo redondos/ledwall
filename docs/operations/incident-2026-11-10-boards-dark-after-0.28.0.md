@@ -227,7 +227,9 @@ kubectl -n visuals logs deploy/led-visualsgen --since=10m | grep -c 'not listeni
   gives the M4 `X-Boot` (#30) so the next stop leaves a record; the watchdog
   (#31) is what would bring it back without a person.
 - **Random mode** (tracked in #30): it is still the suspected trigger for
-  the S3. An exception is now recorded and recovered from, but a hang is not
+  the S3. **Superseded at 08:52 the same day:** the S3 stopped again under a
+  scene with no random mode, so the suspect is frame-stream switching; see
+  [incident-2026-11-10-s3-dark-9h-frame-streams](incident-2026-11-10-s3-dark-9h-frame-streams.md). An exception is now recorded and recovered from, but a hang is not
   until #31 lands, so a supervised run of an hour or more should come before
   it is left unattended again.
 
