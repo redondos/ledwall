@@ -62,6 +62,12 @@ GIF_FALLBACK = "/play.gif"  # single-gif layout, still supported
 NVM_SLOT = 2  # nvm[0] = weather display's metric flag, nvm[1] = the retired
 #   playlist-index slot (pre-carousel firmware); using a fresh byte means an
 #   old value can never be misread as a carousel position.
+# The last uncaught exception (issue #30), as on the S3: nvm[15] counts them,
+# nvm[16:176] holds b"LC" + length + the line crash_record wrote. Written
+# only on a crash, so no wear in normal running; survives a power cycle.
+NVM_CRASH_COUNT = 15
+NVM_CRASH = 16
+NVM_CRASH_LEN = 160
 NVM_FW_TRIES = 3  # nvm[3]: boots since a self-update, cleared once this
 #   code.py has run long enough to be called healthy. boot.py restores
 #   /code.py.bak when it reaches FW_MAX_TRIES, which is the only thing
@@ -1046,6 +1052,98 @@ def fw_check():
     microcontroller.reset()
 
 
+# ---- why the last run ended (issue #30) ------------------------------------
+#
+# Same as the S3 (boards/matrixportal-s3/code.py): X-Boot on every /stream
+# connect says why this run started and what the last uncaught exception was.
+# The M4 already resets after one: the loader's _fail does it whenever a
+# code.py.bak exists. What it never had is the record, so on 2026-11-10 its
+# 63 minutes of silence left nothing behind. Line numbers in the record are
+# the stripped file's (ledwall.firmware.strip_source reproduces it). A hang
+# and a crash into safe mode are not recorded here (issue #31).
+
+def _enum_word(value):
+    """`microcontroller.ResetReason.POWER_ON` -> `POWER_ON`."""
+    return str(value).split(".")[-1]
+
+
+def _header_safe(text, limit):
+    """Printable ASCII on one line, at most `limit` characters."""
+    out = "".join(c if 32 <= ord(c) < 127 else "?" for c in str(text))
+    return out[:limit]
+
+
+def _crash_room():
+    return nvm is not None and len(nvm) >= NVM_CRASH + NVM_CRASH_LEN
+
+
+def crash_read():
+    """(count, line) of the last recorded crash; (0, "") when there is none."""
+    if not _crash_room():
+        return 0, ""
+    count = nvm[NVM_CRASH_COUNT]
+    raw = bytes(nvm[NVM_CRASH:NVM_CRASH + NVM_CRASH_LEN])
+    if count == 0xFF or raw[0:2] != b"LC":
+        return 0, ""
+    try:
+        return count, str(raw[3:3 + raw[2]], "utf-8")
+    except (UnicodeError, ValueError):
+        return count, "?"
+
+
+def crash_record(err):
+    """Write `err` where the next boot reports it: `Type: message @line N`.
+    Must never raise: it runs on the way down."""
+    try:
+        where = ""
+        try:
+            import traceback
+            text = "".join(traceback.format_exception(err))
+            at = text.rfind(", line ")
+            if at >= 0:
+                digits = ""
+                for c in text[at + 7:]:
+                    if not c.isdigit():
+                        break
+                    digits += c
+                where = " @line " + digits
+        except Exception:  # noqa: BLE001 - the type and message still help
+            pass
+        line = _header_safe("%s: %s%s" % (type(err).__name__, err, where),
+                            NVM_CRASH_LEN - 3)
+        if not _crash_room():
+            return
+        data = line.encode()
+        nvm[NVM_CRASH:NVM_CRASH + NVM_CRASH_LEN] = (
+            b"LC" + bytes([len(data)]) + data + bytes(NVM_CRASH_LEN - 3 - len(data)))
+        count = nvm[NVM_CRASH_COUNT]
+        # 0xFF is never-written flash; saturate at 254 rather than wrap.
+        nvm[NVM_CRASH_COUNT] = 1 if count == 0xFF else min(count + 1, 0xFE)
+    except Exception as werr:  # noqa: BLE001
+        print("crash: could not record (%s)" % (werr,))
+
+
+def boot_report():
+    """Why this run started, and the last crash: one header-safe line."""
+    parts = []
+    try:
+        parts.append("reset=%s" % _enum_word(microcontroller.cpu.reset_reason))
+    except Exception:  # noqa: BLE001 - diagnostics must never raise
+        parts.append("reset=?")
+    try:
+        parts.append("run=%s" % _enum_word(supervisor.runtime.run_reason))
+    except Exception:  # noqa: BLE001
+        parts.append("run=?")
+    count, last = crash_read()
+    if count:
+        parts.append("crashes=%d last=%s" % (count, last))
+    return _header_safe(" ".join(parts), 220)
+
+
+BOOT_REPORT = boot_report()
+print("boot: %s" % BOOT_REPORT)
+
+
 def fw_mark_healthy():
     """Clear boot.py's rollback counter once this code.py has proved it runs.
 
@@ -1157,6 +1255,8 @@ def stream_connect():
         # The level it runs at: 1.00 after every reboot, which is the
         # server's cue to send the chosen one again.
         req += "X-Dim: %.2f\r\n" % dim_level
+        # Why this run started and the last uncaught exception (issue #30).
+        req += "X-Boot: %s\r\n" % BOOT_REPORT
         # Which code.py is actually running, so the server can say whether a
         # self-update has been taken instead of inferring it from a log line.
         # Absent on a board that has never updated itself.
@@ -1786,15 +1886,22 @@ print("matrix-stream ready: %dx%d, %d bytes/frame" % (WIDTH, HEIGHT, FRAME_BYTES
 # write-protecting CIRCUITPY to an attached Mac for the session. Wait for
 # the flag (attached: flips in ~2 s, then one "server off" line) or the
 # settle window (wall power: spent dark, before association).
-while not supervisor.runtime.usb_connected \
-        and time.monotonic() < USB_SETTLE_S:
-    time.sleep(0.05)
-stream_service()
-_boot_drain = time.monotonic() + 0.6
-while srv_sock is not None and not srv_jump and time.monotonic() < _boot_drain:
-    time.sleep(0.05)
+# A crash is recorded for the next boot's X-Boot, then re-raised: the
+# loader's _fail resets the board (when a code.py.bak exists) exactly as
+# before, so this changes what is remembered, not what happens.
+try:
+    while not supervisor.runtime.usb_connected \
+            and time.monotonic() < USB_SETTLE_S:
+        time.sleep(0.05)
     stream_service()
+    _boot_drain = time.monotonic() + 0.6
+    while srv_sock is not None and not srv_jump and time.monotonic() < _boot_drain:
+        time.sleep(0.05)
+        stream_service()
 
-while True:
-    gif_mode()  # returns only when stream bytes arrive (never, with no CDC)
-    stream_until_idle()
+    while True:
+        gif_mode()  # returns only when stream bytes arrive (never, with no CDC)
+        stream_until_idle()
+except Exception as crash:  # noqa: BLE001 - recorded, then the loader's _fail
+    crash_record(crash)
+    raise
