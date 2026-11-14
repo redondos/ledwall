@@ -319,6 +319,22 @@ body.is-edit .view { padding-bottom: 190px; }
 .mini-txt small { font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mini-on { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700; color: var(--accent); letter-spacing: .02em; }
 .mini-tl { display: none; }
+
+/* ---------- Play's preview strip (phone): the picture, kept in sight while the controls scroll ---------- */
+.pstrip { position: fixed; left: 0; right: 0; top: var(--top); z-index: 29; display: grid; grid-template-columns: auto minmax(0, 1fr) 24px; grid-template-areas: "th tx ch";
+  align-items: center; gap: 12px; width: 100%; padding: 6px 14px; text-align: left; color: var(--ink); background: var(--surface); border-bottom: 1px solid var(--hair);
+  box-shadow: var(--shadow); visibility: hidden; transform: translateY(-110%); transition: transform .2s cubic-bezier(.2,.9,.25,1), visibility .2s; }
+.pstrip.on { visibility: visible; transform: none; }
+.ps-thumb { grid-area: th; display: flex; }
+.pstrip .screen.sm { height: 44px; border-radius: 8px; }
+.ps-big { grid-area: big; display: none; }
+.ps-big .screen { width: 100%; max-width: min(340px, 100%); margin: 0 auto; }
+.pstrip.wide .ps-big .screen { max-width: 100%; }
+.ps-chev { grid-area: ch; display: grid; place-items: center; color: var(--ink-2); transition: transform .2s; }
+.pstrip.open { grid-template-columns: minmax(0, 1fr) 24px; grid-template-areas: "big big" "tx ch"; row-gap: 10px; padding: 10px 14px 12px; }
+.pstrip.open .ps-thumb { display: none; }
+.pstrip.open .ps-big { display: block; }
+.pstrip.open .ps-chev { transform: rotate(180deg); }
 .ringbtn { position: relative; display: grid; place-items: center; width: 44px; height: 44px; flex: none; border-radius: 50%; }
 .ringbtn svg.ring { position: absolute; inset: 0; }
 .ring .bg { stroke: var(--hair); } .ring .fg { stroke: var(--accent); transition: stroke-dashoffset 1s linear; }
@@ -737,9 +753,13 @@ body.is-edit .toast { bottom: calc(160px + env(safe-area-inset-bottom)); }
   .toast, body.is-edit .toast { bottom: 110px; margin-left: calc(var(--rail) / 2); }
   .large { font-size: 40px; margin-top: 14px; }
   .homegrid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 28px; align-items: start; }
-  .now-grid { display: grid; grid-template-columns: minmax(0, 400px) minmax(0, 1fr); gap: 48px; align-items: center; padding-top: 20px; }
+  .now-grid { display: grid; grid-template-columns: minmax(0, 400px) minmax(0, 1fr); gap: 48px; align-items: start; padding-top: 20px; }
   .now-grid.wide { grid-template-columns: minmax(0, 560px) minmax(0, 1fr); }
   .now-grid > .dev { margin: 0; max-width: 100%; }
+  /* The picture follows the page: the whole platform pins under the top bar, and scrolls inside itself
+     when a scene makes it taller than the window, so no control under it becomes unreachable. */
+  .now-grid > .platform { align-self: start; position: sticky; top: calc(var(--top) + 16px); max-height: calc(100vh - var(--top) - 32px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+  .pstrip { display: none; }
   .scards { grid-template-columns: repeat(auto-fill, minmax(440px, 1fr)); }
   .lrows { grid-template-columns: 1fr 1fr; }
   .healthgrid { grid-template-columns: 1.1fr 1fr; align-items: start; }
@@ -825,7 +845,9 @@ body.is-edit .toast { bottom: calc(160px + env(safe-area-inset-bottom)); }
 
   & .now-grid > .dev { max-width: 100%; width: 100%; margin-top: 12px; }
   & .bcard { border-radius: 8px; }
-  & .platform, & .fxcard { --accent: var(--sign); --on-accent: var(--on-sign); --ink: var(--flap); --ink-2: var(--board-ink-2); --ink-3: #8F8B80;
+  & .pstrip { border-bottom: 0; }
+  & .pstrip b { font: 800 15px/1.2 var(--display); font-stretch: 78%; letter-spacing: .05em; text-transform: uppercase; }
+  & .platform, & .fxcard, & .pstrip { --accent: var(--sign); --on-accent: var(--on-sign); --ink: var(--flap); --ink-2: var(--board-ink-2); --ink-3: #8F8B80;
     --hair: rgba(244,241,232,.14); --hair-2: rgba(244,241,232,.3); --surface: var(--board); --surface-2: var(--tile); color: var(--flap); }
   & .platform .pl-pic { width: 100%; max-width: min(196px, 50vw); margin: 0 auto; }
   @media (min-width: 1024px) { & .platform .pl-pic { max-width: 100%; } }
@@ -1333,7 +1355,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   };
   /* UI state: where you are and what is open. */
   const S = { home: false, board: "", section: "now", edit: null, filter: "all", q: "", sheet: null,
-    opener: null, lastHash: null, drag: null, settling: false, ks: null, held: false, mtab: {}, flapKey: {}, flapAt: {}, owner: { owner: false, via: null, configured: false } };
+    opener: null, lastHash: null, drag: null, settling: false, ks: null, held: false, mtab: {}, flapKey: {}, flapAt: {}, owner: { owner: false, via: null, configured: false },
+    strip: { on: false, open: false }, stripIO: null };
   const FLAP_MS = 1200;
 
   /* ------------------------------------------------------------- prefs */
@@ -2285,7 +2308,39 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     state.deferred = false;
     paintSay();
     tickScenes();
+    bindStrip();
     afterRender();
+  }
+
+  /* The strip shows once the big picture is mostly under the top bar and hides when it comes back (and
+     shrinks with it). Its state lives in S, so a poll's re-render keeps it as it was. */
+  function bindStrip() {
+    if (S.stripIO) { S.stripIO.disconnect(); S.stripIO = null; }
+    const view = $("view"), pic = qs(".now-grid .pl-pic", view), el = qs(".pstrip", view);
+    if (!pic || !el) { S.strip.on = S.strip.open = false; return; }
+    const top = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--top")) || 58;
+    S.stripIO = new IntersectionObserver(([e]) => {
+      const on = e.intersectionRatio < 0.2 && e.boundingClientRect.top < top;
+      if (on === S.strip.on) return;
+      S.strip.on = on;
+      if (!on) S.strip.open = false;
+      paintStrip(el);
+    }, { rootMargin: `-${top}px 0px 0px 0px`, threshold: [0, 0.2] });
+    S.stripIO.observe(pic);
+    let y0 = null;
+    el.addEventListener("touchstart", (e) => { y0 = e.touches[0].clientY; }, { passive: true });
+    el.addEventListener("touchend", (e) => {
+      if (y0 !== null && S.strip.open && e.changedTouches[0].clientY - y0 < -30) { S.strip.open = false; paintStrip(el); }
+      y0 = null;
+    }, { passive: true });
+  }
+
+  function paintStrip(el) {
+    el.classList.toggle("on", S.strip.on);
+    el.classList.toggle("open", S.strip.open);
+    el.setAttribute("aria-expanded", String(S.strip.open));
+    const hint = qs("[data-strip-hint]", el);
+    if (hint) hint.textContent = S.strip.open ? "Tap to shrink" : "Tap to see it bigger";
   }
 
   /* Re-render the page and put focus back on the control that had it. */
@@ -2843,12 +2898,18 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const playing = sc ? sc.playing !== false : !!st.now;
     const wide = p.width > p.height;
     const subj = currentSubject(id);
+    const title = sc ? sceneLabel(sc) : st.now ? showTitle(st.now) : describeNow(id);
+    /* Phones: the picture again, pinned under the top bar once the big one scrolls away (bindStrip). */
+    let h = `<button type="button" class="pstrip ${wide ? "wide" : ""} ${S.strip.on ? "on" : ""} ${S.strip.open ? "open" : ""}" data-a="strip" aria-expanded="${S.strip.open}" aria-label="Preview of ${esc(boardName(id))}: ${esc(title)}">
+      <span class="ps-thumb">${screen(id, "sm")}</span><span class="ps-big">${screen(id)}</span>
+      <span class="mini-txt"><b>${esc(title)}</b><small data-strip-hint>${S.strip.open ? "Tap to shrink" : "Tap to see it bigger"}</small></span>
+      <span class="ps-chev" aria-hidden="true">${ic("chevD", "s")}</span></button>`;
     /* One platform: the picture, the title on flaps, the board's own report and every control on one board-black block. */
-    let h = `<div class="now-grid ${wide ? "wide" : ""}">
+    h += `<div class="now-grid ${wide ? "wide" : ""}">
       <section class="dev platform" aria-label="${esc(boardName(id))} now">
         <div class="dev-top">${led(online(id) ? "on pulse" : "red")}<span class="lbl hi">${esc(sizeWord(id))} · ${esc(boardName(id))}</span><span class="grow"></span><span class="lbl num">${p.width}×${p.height}</span></div>
         <div class="pl-pic">${screen(id, "", "live view of " + boardName(id))}</div>
-        <h1 class="np-title">${flaps(id, sc ? sceneLabel(sc) : st.now ? showTitle(st.now) : describeNow(id))}</h1>
+        <h1 class="np-title">${flaps(id, title)}</h1>
         <div class="stamprow">${stamp(id)}<span class="evid">${esc(evidence(id))}</span></div>
           ${sc ? `<p class="sceneline ${sc.last_error ? "bad" : ""}" data-scene-line="${id}">${esc(sceneText(sc))}</p>` : ""}
           ${sayLine(id, "np-say").replace("<p ", "<p data-stream ")}<pre class="trace" data-trace></pre>`;
@@ -5981,6 +6042,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   }
 
   const A = {
+    strip: (d, el) => { S.strip.open = !S.strip.open; paintStrip(el); },
     signOut: async () => {
       const r = await api("/owner", { method: "DELETE" }, LIST_TIMEOUT_MS);
       if (r && r.ok) S.owner = r.body;
