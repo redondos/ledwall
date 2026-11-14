@@ -799,7 +799,7 @@ body.is-edit .toast { bottom: calc(160px + env(safe-area-inset-bottom)); }
   & .devbtn .homeic { background: var(--tile); color: var(--flap); border-radius: 4px; }
   & .backcrumb, & .backcrumb .bc-name, & .backcrumb .ic, & .backcrumb .bc-sec, & .backcrumb .bc-dot { color: var(--on-sign); }
   & .backcrumb .bc-sec { text-transform: uppercase; font-stretch: 78%; letter-spacing: .06em; }
-  & .tabs { grid-template-columns: repeat(3, 1fr); padding-top: 0; background: var(--board); border-top: 0; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  & .tabs { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; padding-top: 0; background: var(--board); border-top: 0; -webkit-backdrop-filter: none; backdrop-filter: none; }
   & .tab { padding-top: 10px; color: var(--board-ink-2); }
   & .tab span { font: 700 11.5px/1 var(--text); font-stretch: 78%; letter-spacing: .13em; text-transform: uppercase; }
   & .tab.on { color: var(--sign); box-shadow: inset 0 3px 0 var(--sign); }
@@ -1020,6 +1020,13 @@ body[data-board="m4"] .lmain .art { height: 46px; }
 
 /* fields */
 .field { display: grid; gap: 6px; margin-top: 12px; min-width: 0; }
+.signin { max-width: 380px; margin-top: 18px; }
+.signin-said { min-height: 1.4em; margin: 8px 0 0; font-size: 13px; color: var(--bad); }
+.signin-said:empty { visibility: hidden; }
+.signin-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.owner-line { justify-content: space-between; }
+.owner-line button, .linkbtn { font-weight: 700; text-decoration: underline; text-underline-offset: 3px; color: inherit; }
+.subnav .signout { margin-left: auto; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
 .field > span { font-size: 12.5px; font-weight: 650; color: var(--ink-2); }
 .field small { font-size: 12px; color: var(--ink-3); }
 .inp, .field input:not([type=range]):not([type=file]), .field select, .knob input[type=text], .knob select {
@@ -1258,6 +1265,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     ["schedule", "Schedule", "clock"], ["health", "Board", "health"]];
   const SEC_TITLE = Object.fromEntries(SECTIONS.filter((s) => s[0] !== "manage").concat(MANAGE).map((s) => [s[0], s[1]]));
   const isManage = (sec) => MANAGE.some((m) => m[0] === sec);
+  /* Manage is the owner's: the server refuses its writes to anyone else
+     (403), so a guest is not shown the tab at all. */
+  const isOwner = () => !!S.owner.owner;
+  const secs = () => SECTIONS.filter(([k]) => k !== "manage" || isOwner());
   const groupOf = (sec, edit) => edit != null || isManage(sec) ? "manage" : sec;
 
   const state = {
@@ -1296,7 +1307,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   };
   /* UI state: where you are and what is open. */
   const S = { home: false, board: "", section: "now", edit: null, filter: "all", q: "", sheet: null,
-    opener: null, lastHash: null, drag: null, settling: false, ks: null, held: false, mtab: {}, flapKey: {}, flapAt: {} };
+    opener: null, lastHash: null, drag: null, settling: false, ks: null, held: false, mtab: {}, flapKey: {}, flapAt: {}, owner: { owner: false, via: null, configured: false } };
   const FLAP_MS = 1200;
 
   /* ------------------------------------------------------------- prefs */
@@ -1335,6 +1346,10 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
              user sees what actually answered instead of "unknown error". */
           body = { error: text.trim().split("\n")[0].slice(0, 300) };
         }
+      }
+      if (res.status === 403 && /^owner only/.test((body || {}).error || "") && S.owner.owner) {
+        S.owner = { owner: false, via: null, configured: S.owner.configured };
+        setTimeout(() => render(), 0);
       }
       return { ok: res.ok, status: res.status, body: body || {} };
     } catch (_) {
@@ -2236,6 +2251,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     let html;
     if (!state.booted) html = "";
     else if (S.home) html = homeHTML();
+    else if ((S.edit !== null || isManage(S.section)) && !isOwner()) html = signInHTML(id);
     else if (S.edit !== null) html = editorHTML(id);
     else html = (isManage(S.section) ? manageNav(id) : "") + ({ now: nowHTML, scenes: (b) => scenesHTML(b, false), sceneadmin: (b) => scenesHTML(b, true),
       onboard: onboardHTML, library: libraryHTML, health: healthHTML, schedule: scheduleHTML })[S.section](id);
@@ -2360,14 +2376,14 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
           <span class="txt"><b>${esc(boardName(id))} ${eq(online(id) && !!(state.status[id] || {}).now)}</b><small>${esc(shortStatus(id))}</small></span><span class="rb-n num">${slotCount(id)}/${maxFiles(id)}</span></button>`;
         if (sel) {
           const grp = groupOf(S.section, S.edit);
-          h += `<nav class="rsecs" aria-label="${esc(boardName(id))} sections">${SECTIONS.map(([k, t, icn]) =>
+          h += `<nav class="rsecs" aria-label="${esc(boardName(id))} sections">${secs().map(([k, t, icn]) =>
             `<button class="rl ${grp === k ? "on" : ""}" data-go="${secHash(id, k)}" ${grp === k ? 'aria-current="page"' : ""}>${ic(icn)}<span>${t}</span></button>`
             + (k === "manage" && grp === "manage" ? `<div class="rsubs">${MANAGE.map(([m, mt]) => `<button class="rl rsub ${S.section === m ? "on" : ""}" data-go="${hashFor(id, m)}" ${S.section === m && S.edit === null ? 'aria-current="page"' : ""}><span>${mt}</span>${m === "sceneadmin" && S.edit !== null ? `<span class="rl-sub" data-draft-name>› ${esc(draftName())}</span>` : ""}</button>`).join("")}</div>` : "")).join("")}</nav>`;
         }
         h += `</div>`;
       });
     });
-    return h + `<div class="rail-foot">${appearanceHTML("rail")}<p class="rail-note">${led(on ? "on" : "red")}<span>Server · ${on} of ${plural(state.registry.length, "board")} online</span></p></div>`;
+    return h + `<div class="rail-foot">${ownerLine()}${appearanceHTML("rail")}<p class="rail-note">${led(on ? "on" : "red")}<span>Server · ${on} of ${plural(state.registry.length, "board")} online</span></p></div>`;
   }
 
   function headHTML() {
@@ -2401,12 +2417,32 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   function tabsHTML() {
     if (S.home) return "";
     const grp = groupOf(S.section, S.edit);
-    return SECTIONS.map(([k, t, icn]) => `<button class="tab ${grp === k ? "on" : ""}" data-go="${secHash(S.board, k)}" ${grp === k ? 'aria-current="page"' : ""}>${ic(icn)}<span>${t}</span></button>`).join("");
+    return secs().map(([k, t, icn]) => `<button class="tab ${grp === k ? "on" : ""}" data-go="${secHash(S.board, k)}" ${grp === k ? 'aria-current="page"' : ""}>${ic(icn)}<span>${t}</span></button>`).join("");
   }
   /* The owner's pages, one row of tabs at the top of each. */
   function manageNav(id) {
     return `<nav class="subnav" aria-label="Manage ${esc(boardName(id))}">${MANAGE.map(([m, t, icn]) =>
-      `<button class="${S.section === m ? "on" : ""}" data-go="${hashFor(id, m)}" ${S.section === m ? 'aria-current="page"' : ""}>${ic(icn, "s")}<span>${t}</span></button>`).join("")}</nav>`;
+      `<button class="${S.section === m ? "on" : ""}" data-go="${hashFor(id, m)}" ${S.section === m ? 'aria-current="page"' : ""}>${ic(icn, "s")}<span>${t}</span></button>`).join("")}${S.owner.via === "cookie" ? `<button class="signout" data-a="signOut">Sign out</button>` : ""}</nav>`;
+  }
+  /* Where the owner signs in: any Manage address, for a guest. */
+  function signInHTML(id) {
+    const head = pageHead("Manage", "Owner sign-in", `Installs, slots, scene editing, the schedule and the board's settings are the owner's. Guests play and tune from Play and Scenes.`);
+    if (!S.owner.configured) return head + `<p class="note">This server has no owner password, so nobody can sign in here. The owner manages it through <code>kubectl port-forward</code>.</p>`;
+    return head + `<form class="signin" data-form="signIn" autocomplete="on">
+      <label class="field"><span>Password</span><input type="password" name="password" autocomplete="current-password" required></label>
+      <p class="signin-said" role="status" aria-live="polite"></p>
+      <div class="signin-row"><button class="btn solid" type="submit">Sign in</button><button class="btn" type="button" data-go="${hashFor(id, "now")}">Back to Play</button></div></form>`;
+  }
+  /* The rail's account line: how this browser is the owner, or the way in. */
+  function ownerLine() {
+    const v = S.owner.via, id = S.board || (state.registry[0] || {}).id;
+    if (v === "cookie") return `<p class="rail-note owner-line"><span>Signed in as owner</span><button data-a="signOut">Sign out</button></p>`;
+    if (v) return `<p class="rail-note owner-line"><span>Owner · ${v === "port-forward" ? "port-forward" : "agent"}</span></p>`;
+    return S.owner.configured && id ? `<p class="rail-note owner-line"><span>Guest</span><button data-go="${hashFor(id, "onboard")}">Owner sign-in</button></p>` : "";
+  }
+  async function loadOwner() {
+    const r = await api("/owner", null, LIST_TIMEOUT_MS);
+    if (r && r.ok) S.owner = r.body;
   }
 
   function ring(id, frac) {
@@ -2697,7 +2733,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
         return `<section class="hgroup"><div class="hg-head"><h2>${esc(sizeWord(p0.id))}</h2><span class="rule"></span><span class="lbl num">${esc(p0.label)} · ${p0.width}×${p0.height}</span></div>`
           + bs.map((p) => boardCard(p.id)).join("") + `</section>`;
       }).join("")}</div>
-      <p class="footnote">More boards appear here as they connect, grouped by model. Boards of one model share that model's scenes; slots and wear are per board.</p>`;
+      <p class="footnote">More boards appear here as they connect, grouped by model. Boards of one model share that model's scenes; slots and wear are per board.</p>
+      ${!isOwner() && S.owner.configured && state.registry[0] ? `<p class="footnote"><button class="linkbtn" data-go="${hashFor(state.registry[0].id, "onboard")}">Owner sign-in</button> to install, edit scenes and change settings.</p>` : ""}`;
   }
 
   function boardCard(id) {
@@ -5868,6 +5905,13 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   }
 
   const A = {
+    signOut: async () => {
+      const r = await api("/owner", { method: "DELETE" }, LIST_TIMEOUT_MS);
+      if (r && r.ok) S.owner = r.body;
+      await loadOwner();
+      render();
+      toast(isOwner() ? "Still the owner here (" + S.owner.via + ")" : "Signed out");
+    },
     close: () => closeSheet(),
     switcher: () => openSheet("switcher"),
     appearance: () => openSheet("appearance"),
@@ -6024,6 +6068,21 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (g) { e.preventDefault(); nav(g.dataset.go); }
   });
 
+  document.addEventListener("submit", async (e) => {
+    const f = e.target.closest("form[data-form=signIn]");
+    if (!f) return;
+    e.preventDefault();
+    const input = f.elements.password, said = f.querySelector(".signin-said"), btn = f.querySelector("[type=submit]");
+    btn.disabled = true;
+    said.textContent = "Checking…";
+    const r = await postJson("/owner", { password: input.value }, LIST_TIMEOUT_MS);
+    btn.disabled = false;
+    if (r && r.ok) { S.owner = r.body; render(); toast("Signed in as owner"); return; }
+    input.setAttribute("aria-invalid", "true");
+    input.select();
+    said.textContent = r ? (r.body.error || "Sign-in failed") : "The server did not answer.";
+  });
+
   document.addEventListener("change", (e) => {
     const t = e.target, sh = S.sheet;
     const rf = rndForm(), rk = t.dataset && t.dataset.in;
@@ -6172,7 +6231,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     }
     const st = await api("/status", null, STATUS_TIMEOUT_MS);
     if (st && st.ok && st.body.panels) state.status = st.body.panels;
-    await Promise.all([loadCatalog(), loadFx(), loadScripts(), loadAllScenes()]);
+    await Promise.all([loadOwner(), loadCatalog(), loadFx(), loadScripts(), loadAllScenes()]);
     await Promise.all(state.registry.map((p) => loadBoard(p.id)));
     state.registry.forEach((p) => { state.sigs[p.id] = sigOf(p.id); });
     state.booted = true;
