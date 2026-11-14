@@ -1832,6 +1832,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     }
     if (kind === "pattern") return name !== "text" ? patternUrl(name, id) : "";
     if (kind === "stream" && isFxStream(name)) return fxPreviewUrl(name.slice(3), knobValues(spec.knobs));
+    if (kind === "stream" && isGifStream(name)) return catalogUrl(name.slice(4), id);
     if (kind === "stream") return name !== "text" && name !== "stop" ? patternUrl(name, id) : "";
     if (kind === "live") return liveUrl(name, id);
     if (kind === "scene") { const leaf = leafSteps([spec])[0]; return leaf ? thumbFor(id, leaf) : ""; }
@@ -5740,6 +5741,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       return liveUrl(name, s.panel) + Object.keys(vals).map((k) => "&" + enc(k) + "=" + enc(vals[k])).join("");
     }
     if (isFxStream(name)) return fxPreviewUrl(name.slice(3), sheetQuery(s, true));
+    if (isGifStream(name)) return catalogUrl(name.slice(4), s.panel);
     /* A streamed pattern's picture is the same 2 s bake the Library shows. */
     return name === "text" ? "" : patternUrl(name, s.panel);
   }
