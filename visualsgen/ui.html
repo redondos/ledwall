@@ -828,7 +828,7 @@ body.is-edit .toast { bottom: calc(160px + env(safe-area-inset-bottom)); }
   & .platform { --accent: var(--sign); --on-accent: var(--on-sign); --ink: var(--flap); --ink-2: var(--board-ink-2); --ink-3: #8F8B80;
     --hair: rgba(244,241,232,.14); --hair-2: rgba(244,241,232,.3); --surface: var(--board); --surface-2: var(--tile); color: var(--flap); }
   & .platform .pl-pic { width: 100%; max-width: min(196px, 50vw); margin: 0 auto; }
-  @media (min-width: 1024px) { & .platform .pl-pic { max-width: 300px; } }
+  @media (min-width: 1024px) { & .platform .pl-pic { max-width: 100%; } }
   & .now-grid.wide .platform .pl-pic { max-width: 100%; }
   & .platform .pl-pic .screen { width: 100%; }
   & .platform .np-title { margin-top: 14px; }
@@ -854,6 +854,7 @@ body.is-edit .toast { bottom: calc(160px + env(safe-area-inset-bottom)); }
   & .tt-row.cur .tt-code { background: var(--sign); color: var(--on-sign); }
   & .ph-brand { display: inline-flex; align-items: center; gap: 8px; flex: none; font: 800 17px/1 var(--display); font-stretch: 75%; letter-spacing: .03em; text-transform: uppercase; color: var(--on-sign); }
   & .readout, & .seg-filter button { border-radius: 4px; }
+  & .bay .usb { left: 6px; right: auto; top: 6px; border-radius: 3px; font-stretch: 80%; letter-spacing: .08em; }
   & .art { background: var(--tile); }
   & .search input::placeholder { color: var(--ink-3); }
   & .seg-filter button .n { opacity: 1; color: var(--ink-3); }
@@ -2599,6 +2600,9 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   }
 
   /* The slots in board order: managed rows, then files the server did not put there. */
+  /* A slot's number on every screen, found by name: allSlots() rebuilds the USB entries each call. */
+  const slotNo = (id, s) => allSlots(id).findIndex((x) => x.name === s.name) + 1;
+
   function allSlots(id) {
     return managedSlots(id).concat(unmanagedSlots(id).map((u) => ({ name: u.name, unmanaged: true, current: u.current, bytes: 0 })));
   }
@@ -2638,7 +2642,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const unm = unmanagedSlots(id).length, man = managedSlots(id).length;
     const free = o.freeAfter != null ? o.freeAfter : freeBytes(id);
     return bar + `<div class="cap-scale"><span>0</span><span>${fmtKb(T / 2)}</span><span>${fmtKb(T)}</span></div>
-      <div class="legend">${man ? `<span><i class="sw"></i>${plural(man, "slot")} · ${fmtKb(usedBytes(id))}</span>` : ""}${unm ? `<span><i class="sw unm"></i>${unm} via USB, not managed</span>` : ""}${o.add ? `<span><i class="sw new"></i>new · ${fmtKb(o.add)}</span>` : ""}<span><i class="sw free"></i>${fmtKb(Math.max(0, free))} free</span></div>`;
+      <div class="legend">${man ? `<span><i class="sw"></i>${plural(man, "slot")} · ${fmtKb(usedBytes(id))}</span>` : ""}${unm ? `<span><i class="sw unm"></i>${unm} via USB, not managed</span>` : ""}${o.add ? `<span><i class="sw new"></i>new · ${fmtKb(o.add)}</span>` : ""}<span><i class="sw free"></i>${freeKnown(id) || o.freeAfter != null ? fmtKb(Math.max(0, free)) + " free" : "free space not reported"}</span></div>`;
   }
 
   function storagePlain(id) {
@@ -2830,13 +2834,13 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       rows.push({ code: pad(i + 1), kind: "gif", name: s.name, title: it ? it.name : s.name,
         len: it && typeof it.seconds === "number" ? fmtSeconds(it.seconds) + " s" : "loop", cur: s.playing || s.current });
     });
-    shows.filter((s) => s.kind === "fx").forEach((s) => rows.push({ code: "FX", kind: "fx", name: s.name, title: s.name, len: "live effect", cur: s.current }));
+    shows.filter((s) => s.kind === "fx").forEach((s, i) => rows.push({ code: "F" + (i + 1), kind: "fx", name: s.name, title: s.name, len: "live effect", cur: s.current }));
     const srv = shows.find((s) => s.kind === "server");
     if (srv) rows.push({ code: "LP", kind: "server", name: "server", title: "The server's loop", len: typeof st.seconds === "number" ? fmtSeconds(st.seconds) + " s" : "loop", cur: srv.current });
     if (!rows.length) return `<section class="shelf"><div class="shelf-head"><h2>Plays now</h2></div><p class="note">${esc(boardName(id))} has not reported what it holds yet.</p></section>`;
     return `<section class="shelf tt"><div class="shelf-head"><h2>Plays now</h2><span class="sub">${ic("bolt", "xs")} instantly, nothing written</span></div>
       <div class="tt-h" aria-hidden="true"><span>No</span><span>Show</span><span>Length</span><span></span></div>
-      <ol class="tt-rows">${rows.map((r) => `<li class="tt-row ${r.cur ? "cur" : ""}"><span class="tt-code">${esc(r.code)}</span><span class="tt-name"><b>${esc(r.title)}</b>${r.cur ? "<small>showing now</small>" : ""}</span><span class="tt-len num">${esc(r.len)}</span>
+      <ol class="tt-rows">${rows.map((r) => `<li class="tt-row ${r.cur ? "cur" : ""}"><span class="tt-code">${esc(r.code)}</span><span class="tt-name"><b>${esc(r.title)}</b>${r.cur ? "<small>now showing</small>" : ""}</span><span class="tt-len num">${esc(r.len)}</span>
         <button class="tt-play" data-a="show" data-kind="${r.kind}" data-name="${esc(r.name)}" aria-label="Play ${esc(r.title)}" ${state.busy[id] || r.cur ? "disabled" : ""}>${ic("play", "xs")}${r.cur ? "On" : "Play"}</button></li>`).join("")}</ol></section>`;
   }
 
@@ -3046,11 +3050,11 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       return h + `<p class="note">reading what is on the flash \u2026</p>`;
     }
     const slots = managedSlots(id), unm = unmanagedSlots(id), max = maxFiles(id);
-    h += `<p class="note">${slots.length} of ${max} server slots${unm.length ? " + " + plural(unm.length, "other file") : ""} · ${fmtKb(data.used_bytes)} used · ${fmtKb(data.free_bytes)} free · slot 0 is black and is not a file</p>`;
+    h += `<p class="note">${slots.length} of ${max} server slots${unm.length ? " + " + plural(unm.length, "other file") : ""} · ${freeKnown(id) ? fmtKb(data.used_bytes) + " used · " + fmtKb(data.free_bytes) + " free" : "free space not reported"} · slot 0 is black and is not a file</p>`;
     if (data.board_said) h += `<p class="note bad">${esc(boardName(id))} said: ${esc(data.board_said.error)}${data.board_said.at ? " (" + esc(ago(data.board_said.at)) + ")" : ""}</p>`;
-    h += `<section class="mod"><div class="mh"><div class="headline"><b class="num">${slotCount(id)}</b><span>of ${max} slots · ${fmtKb(usedBytes(id))} used</span></div></div>
+    h += `<section class="mod"><div class="mh"><div class="headline"><b class="num">${slotCount(id)}</b><span>of ${max} slots${freeKnown(id) ? " · " + fmtKb(usedBytes(id)) + " used" : ""}</span></div></div>
       <div class="mb">${capBar(id)}${storagePlain(id)}${unm.length ? `<p class="note">Hatched files were copied over USB, not by the server. Their sizes are unknown here; they still count toward the ${max}-file limit.</p>` : ""}</div></section>
-      <section class="mod"><div class="mh"><span class="lbl">${max} slots · tap one to play it</span><span class="grow"></span><span class="lbl num">${fmtKb(usedBytes(id))} / ${fmtKb(capTotal(id))}</span></div>
+      <section class="mod"><div class="mh"><span class="lbl">${max} slots · tap one to play it</span><span class="grow"></span><span class="lbl num">${freeKnown(id) ? fmtKb(usedBytes(id)) + " / " + fmtKb(capTotal(id)) : "space not reported"}</span></div>
         <div class="mb">${bays(id)}<div class="legend"><span><i class="sw c"></i>playing</span><span><i class="sw e"></i>empty</span>${unm.length ? '<span><i class="sw u"></i>copied over USB · not managed</span>' : ""}</div></div></section>`;
     const rows = allSlots(id);
     h += `<section class="mod"><div class="mh"><span class="lbl">Slot detail</span><span class="grow"></span><button class="btn sm" data-go="${hashFor(id, "library")}">${ic("plus", "s")}Install into a slot</button></div><div class="mb slot-list">`
@@ -3192,7 +3196,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       : k === "onboard" ? items.filter(onb).length : items.filter((i) => i.group === k).length;
     const filters = LIB_FILTERS.filter(([k]) => k === "all" || k === "presets" || cnt(k));
     if (!filters.some((x) => x[0] === S.filter)) S.filter = "all";
-    const open = maxFiles(id) - managedSlots(id).length, full = open <= 1 || capPct(id) >= 75;
+    const open = maxFiles(id) - slotCount(id), full = open <= 1 || capPct(id) >= 75;
     let h = pageHead("Install", "Install", `Everything you can put on ${esc(boardName(id))}. ${ic("bolt", "xs")} On board plays instantly; a size means it installs first.`,
       `<span class="readout"><b>${freeWords(id)}</b> free · <b>${open}</b> ${open === 1 ? "slot" : "slots"} open</span>`) + sayLine(id)
       + `<label class="search">${ic("search", "s")}<input id="libq" data-in="libq" placeholder="Search ${items.length} items" value="${esc(S.q)}" aria-label="Search library" autocomplete="off"></label>
@@ -3219,7 +3223,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     let h = "";
     if (f === "all" && !q) {
       const ready = allSlots(id).filter((s) => s.unmanaged || s.on_board);
-      if (ready.length) h += `<section class="shelf"><div class="shelf-head"><h2>Ready on ${esc(boardName(id))}</h2><span class="sub">${ic("bolt", "xs")} in slots now</span></div><div class="qp">${ready.map((s) => bay(id, s, allSlots(id).indexOf(s) + 1)).join("")}</div></section>`;
+      if (ready.length) h += `<section class="shelf"><div class="shelf-head"><h2>Ready on ${esc(boardName(id))}</h2><span class="sub">${ic("bolt", "xs")} in slots now</span></div><div class="qp">${ready.map((s) => bay(id, s, slotNo(id, s))).join("")}</div></section>`;
       const groups = [["catalog", "GIFs", "From the catalog. Installing writes the file to a slot."],
         ["live", "Live", p.stream ? "Stream from the server · 0 writes" : "Scripts: baked into a GIF and installed"],
         ["pattern", "Patterns", "Scripts: baked to a GIF on install"],
@@ -4478,7 +4482,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const freeAfter = q ? q.free_after + (vic ? Number(vic.bytes) : 0) : null;
     const slotsAfter = q ? q.slots_after - (vic ? 1 : 0) : null;
     const canGo = !!q && (q.fits || !!vic) && sh.phase === "form";
-    const slotN = vic ? allSlots(id).indexOf(vic) + 1 : q && q.replaces ? allSlots(id).findIndex((s) => s.name === q.replaces.name) + 1 : slotCount(id) + 1;
+    const slotN = vic ? slotNo(id, vic) : q && q.replaces ? allSlots(id).findIndex((s) => s.name === q.replaces.name) + 1 : slotCount(id) + 1;
     let h = sheetHead(`Install to ${NM} · ${esc(p.label)}`, esc(title), `Writes to ${NM}'s flash. Installing doesn't play it.`);
     h += `<div class="flow"><div class="fl-src">${art(thumbFor(id, src), title, src.kind === "fx" ? "1/1" : panelAr(id))}<div class="nm">${esc(title)}</div><div class="lbl">${bake ? "script · baked to GIF on the server" : "library GIF"}</div></div>
       <div class="fl-pipe"><span class="fl-arrow">${ic("chevR")}</span><div class="fl-track"><span class="fl-bits"></span></div><span class="lbl num">${q ? fmtKb(q.bytes) : sh.quoting ? "measuring…" : "—"}</span><span class="lbl mut2">→ slot ${pad(slotN)}</span></div>
@@ -4517,7 +4521,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
           const sel = s.name === sh.victim;
           const words = ok ? (s.last_played ? "last played " + ago(s.last_played) : "never played") + " · " + fmtKb(free) + " spare" : why;
           return `<label class="opt ${sel ? "sel" : ""} ${ok ? "" : "dis"}"><input type="radio" name="rep" value="${esc(s.name)}" ${sel ? "checked" : ""} ${ok && sh.phase === "form" ? "" : "disabled"} data-rep="${esc(s.name)}"><span class="rd"></span>
-            ${art(slotUrl(id, s), s.name, panelAr(id))}<span class="otx"><b>${esc(s.name)}</b><small>slot ${allSlots(id).indexOf(s) + 1} · ${esc(words)}</small></span><span class="okb num">${fmtKb(s.bytes)}</span></label>`;
+            ${art(slotUrl(id, s), s.name, panelAr(id))}<span class="otx"><b>${esc(s.name)}</b><small>slot ${slotNo(id, s)} · ${esc(words)}</small></span><span class="okb num">${fmtKb(s.bytes)}</span></label>`;
         }).join("") || `<p class="note">Nothing on ${NM} can make room for this.</p>`}</div>
         ${q.refusals && q.refusals.length ? `<ul class="refusals">${q.refusals.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</div>`;
     }
