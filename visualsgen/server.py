@@ -24,7 +24,7 @@ out of one RWO PVC (one subdirectory each).
 
     GET  /                       -> the web UI (visualsgen/ui.html, served verbatim)
     GET  /panels                 -> registry: ids, labels, geometry, caps, aliases
-    GET  /status                 -> {"panels": {"m4": {...}, "s3": {...}}}
+    GET  /status                 -> {"panels": {"s3": {...}, "m4": {...}}}
     POST /pattern                -> multi-target bake; `targets` is REQUIRED
                                     ("both" | id/alias | [ids]); 200 all ok,
                                     207 mixed, single status when all fail
@@ -70,6 +70,7 @@ Reads never take it (served bytes are an immutable in-memory snapshot), and
 
 import argparse
 import hashlib
+import hmac
 import io
 import json
 import math
@@ -87,6 +88,7 @@ import time
 import traceback
 import zlib
 from datetime import date, datetime, time as dtime, timedelta, timezone
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote
@@ -184,13 +186,15 @@ class Panel:
 # P2.5 square (Adafruit 3649), the M4's is the wide one on the wall. It is
 # NOT about pixel count, where the S3's 4096 is the larger number. Do not
 # "correct" this mapping; change it only if the hardware moves.
+# Listed S3 first: its effects are what the owner changes most, and this
+# order is the order /panels, /status and the UI list them in.
 PANELS = (
-    Panel("m4", "MatrixPortal M4", 64, 32, 700 * 1024,
-          ("64x32", "big", "big screen", "big display",
-           "old", "old screen", "old display", "wall"), takes_slots=True),
     Panel("s3", "MatrixPortal S3", 64, 64, 3 * 1024 * 1024,
           ("64x64", "small", "small screen", "small display",
            "new", "new screen", "new display"), takes_slots=True, runs_fx=True),
+    Panel("m4", "MatrixPortal M4", 64, 32, 700 * 1024,
+          ("64x32", "big", "big screen", "big display",
+           "old", "old screen", "old display", "wall"), takes_slots=True),
 )
 
 # Which panel the unscoped /current.gif and /stream aliases mean. This is the
@@ -2815,6 +2819,57 @@ def _ptr(address: str) -> tuple[str | None, bool]:
         return None, False
     _ptr_cache[address] = (time.monotonic(), name)
     return name, True
+
+
+# ---- owner sign-in ------------------------------------------------------
+# Guests play and tune; everything else that changes state is the owner's.
+# The password is read from this file on every sign-in (so a rotated Secret
+# applies without a restart) and signs the session cookie, so changing it
+# signs every browser out. No file, or an empty one: nobody signs in through
+# the web, and owner writes come only from port-forward and the agent pods.
+OWNER_PASSWORD_FILE = os.environ.get("OWNER_PASSWORD_FILE", "/tmp/ledwall-admin")
+OWNER_COOKIE = "lw_owner"
+OWNER_SESSION_S = 30 * 86400
+OWNER_FAIL_DELAY_S = 1.0
+# The writes a guest may make: each plays or steers what is already there and
+# never writes a board's flash (installs are POST /gifs, priced in Manage).
+GUEST_WRITES = frozenset({("POST", "ctl"), ("POST", "knob"), ("POST", "show"),
+                          ("POST", "scene"), ("POST", "power"), ("PUT", "brightness")})
+
+
+def owner_password() -> str | None:
+    try:
+        pw = Path(OWNER_PASSWORD_FILE).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    return pw or None
+
+
+def _owner_sig(password: str, expires: int) -> str:
+    key = hmac.new(password.encode(), b"ledwall owner session", hashlib.sha256).digest()
+    return hmac.new(key, str(expires).encode(), hashlib.sha256).hexdigest()
+
+
+def owner_token(password: str, now: float) -> str:
+    expires = int(now) + OWNER_SESSION_S
+    return f"{expires}.{_owner_sig(password, expires)}"
+
+
+def owner_token_ok(token: str, password: str | None, now: float) -> bool:
+    expires, _, sig = (token or "").partition(".")
+    if not password or not expires.isdigit() or int(expires) < now:
+        return False
+    return hmac.compare_digest(sig, _owner_sig(password, int(expires)))
+
+
+def needs_owner(method: str, path: str) -> bool:
+    """Whether this request changes something only the owner may change."""
+    if method in ("GET", "HEAD", "OPTIONS"):
+        return False
+    parts = [p for p in path.split("/") if p]
+    if parts == ["owner"]:
+        return False
+    return not (len(parts) == 3 and parts[0] == "p" and (method, parts[2]) in GUEST_WRITES)
 
 
 def caller_of(address: str, headers) -> dict:
@@ -5557,6 +5612,14 @@ class Handler(BaseHTTPRequestHandler):
                 ["catalog"], ["fx"], ["live"], ["presets"], ["scenes"], ["info"]):
             self._who = self._caller()
         try:
+            if needs_owner(self.command, path) and self._owner_via() is None:
+                # The body is left unread, so the connection must not carry
+                # another request after this answer.
+                self.close_connection = True
+                raise ApiError(403, "owner only: sign in on the Manage tab"
+                               if owner_password() else
+                               "owner only, and this server has no owner password "
+                               f"({OWNER_PASSWORD_FILE}); use kubectl port-forward")
             handler = exact.get(path)
             if handler is not None:
                 handler()
@@ -5639,6 +5702,7 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch(
             {
                 "/": self._ui,
+                "/owner": self._owner,
                 "/healthz": self._healthz,
                 "/panels": self._panels,
                 "/status": self._status_all,
@@ -5675,7 +5739,8 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self):
-        self._dispatch({"/pattern": self._post_pattern, "/schedules": self._schedule_create},
+        self._dispatch({"/pattern": self._post_pattern, "/schedules": self._schedule_create,
+                        "/owner": self._owner},
                        {"pattern": self._post_pattern_scoped,
                         "ctl": self._post_ctl,
                         "knob": self._post_knob,
@@ -5692,7 +5757,7 @@ class Handler(BaseHTTPRequestHandler):
                                                "brightness": self._brightness})
 
     def do_DELETE(self):
-        self._dispatch({}, {})
+        self._dispatch({"/owner": self._owner}, {})
 
     def _legacy_store(self) -> Store:
         return self.bakery.stores[LEGACY_PANEL]
@@ -7334,6 +7399,51 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(405, "presets take GET, PUT, DELETE")
 
     # ---- provenance --------------------------------------------------------
+
+    def _owner_via(self) -> str | None:
+        """How this request is the owner's, or None: a signed-in browser,
+        someone at a kubeconfig (port-forward), or a named agent pod."""
+        try:
+            jar = SimpleCookie(self.headers.get("Cookie") or "")
+        except CookieError:
+            jar = SimpleCookie()
+        token = jar[OWNER_COOKIE].value if OWNER_COOKIE in jar else ""
+        if token and owner_token_ok(token, owner_password(), time.time()):
+            return "cookie"
+        who = self._caller()
+        if who.get("channel") == "port-forward":
+            return "port-forward"
+        if who.get("namespace") in CALLER_NAMES:
+            return "agent"
+        return None
+
+    def _owner_cookie(self, value: str, max_age: int) -> tuple:
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+        return ("Set-Cookie", f"{OWNER_COOKIE}={value}; Max-Age={max_age}; Path=/; "
+                              f"HttpOnly; SameSite=Strict{secure}")
+
+    def _owner(self):
+        """GET /owner: am I the owner, and how. POST {"password"}: sign in
+        (a cookie for OWNER_SESSION_S). DELETE: sign out."""
+        if self.command == "POST":
+            body = self._body_json()
+            given = body.get("password") if isinstance(body, dict) else None
+            password = owner_password()
+            if password is None:
+                raise ApiError(503, f"this server has no owner password ({OWNER_PASSWORD_FILE})")
+            if not isinstance(given, str) or not hmac.compare_digest(
+                    given.encode(), password.encode()):
+                time.sleep(OWNER_FAIL_DELAY_S)  # one guess a second per connection
+                raise ApiError(403, "wrong password")
+            self._json(200, {"owner": True, "via": "cookie", "configured": True},
+                       (self._owner_cookie(owner_token(password, time.time()), OWNER_SESSION_S),))
+        elif self.command == "DELETE":
+            self._json(200, {"owner": False, "via": None, "configured": owner_password() is not None},
+                       (self._owner_cookie("", 0),))
+        else:
+            via = self._owner_via()
+            self._json(200, {"owner": via is not None, "via": via,
+                             "configured": owner_password() is not None})
 
     def _caller(self) -> dict:
         if getattr(self, "_who", None) is None:

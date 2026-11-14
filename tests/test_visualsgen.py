@@ -240,6 +240,71 @@ def test_panels_registry(server):
     byid = {p["panel"]: p for p in body["panels"]}
     assert (byid["m4"]["width"], byid["m4"]["height"]) == (64, 32)
     assert (byid["s3"]["width"], byid["s3"]["height"]) == (64, 64)
+    # The S3 is listed first, and /status follows the same order.
+    assert [p["panel"] for p in body["panels"]] == ["s3", "m4"]
+    assert list(jcall(server, "GET", "/status")[2]["panels"]) == ["s3", "m4"]
+
+
+@pytest.fixture
+def as_browser(server, tmp_path, monkeypatch):
+    """Requests arrive as a browser through the ingress, not over loopback
+    (which the server reads as kubectl port-forward, and so the owner)."""
+    mod = server.mod
+    pw = tmp_path / "ledwall-admin"
+    pw.write_text("hunter2\n")
+    monkeypatch.setattr(mod, "OWNER_PASSWORD_FILE", str(pw))
+    monkeypatch.setattr(mod, "OWNER_FAIL_DELAY_S", 0)
+    monkeypatch.setattr(mod, "caller_of", lambda address, headers: {
+        "address": address, "channel": "web", "namespace": "ingress"})
+    return pw
+
+
+def test_guest_may_play_but_not_manage(server, as_browser):
+    assert jcall(server, "GET", "/owner")[2] == {"owner": False, "via": None, "configured": True}
+    for method, path, body in (("PUT", "/site", {"lat": 91, "lon": 0}),
+                               ("DELETE", "/p/s3/gifs/anything", None),
+                               ("POST", "/p/s3/gifs", {}),
+                               ("PUT", "/scenes/x", {"steps": []}),
+                               ("POST", "/p/s3/reboot", {})):
+        status, _, said = jcall(server, method, path, body)
+        assert status == 403 and said["error"].startswith("owner only"), (method, path)
+    # A guest write reaches its handler (400: the body is wrong, not the caller),
+    # and a bad body changes nothing on the shared server.
+    for leaf in ("ctl", "knob", "show", "power"):
+        assert jcall(server, "POST", f"/p/s3/{leaf}", [])[0] == 400, leaf
+    assert jcall(server, "PUT", "/p/s3/brightness", {})[0] == 400
+
+
+def test_owner_signs_in_and_out(server, as_browser):
+    assert jcall(server, "POST", "/owner", {"password": "nope"})[0] == 403
+    status, hdrs, said = jcall(server, "POST", "/owner", {"password": "hunter2"})
+    assert status == 200 and said["via"] == "cookie"
+    cookie = hdrs["Set-Cookie"].split(";")[0]
+    assert "HttpOnly" in hdrs["Set-Cookie"] and "SameSite=Strict" in hdrs["Set-Cookie"]
+    signed = {"Cookie": cookie}
+    assert jcall(server, "GET", "/owner", headers=signed)[2]["owner"] is True
+    # Past the gate: the handler judges the body (out of range, so nothing is kept).
+    assert jcall(server, "PUT", "/site", {"lat": 91, "lon": 0}, signed)[0] == 400
+    # A forged or stale token is a guest's.
+    assert jcall(server, "PUT", "/site", {"lat": 1, "lon": 1},
+                 {"Cookie": cookie[:-4] + "0000"})[0] == 403
+    # Changing the password signs every browser out.
+    as_browser.write_text("correct horse\n")
+    assert jcall(server, "GET", "/owner", headers=signed)[2]["owner"] is False
+    status, hdrs, _ = jcall(server, "DELETE", "/owner")
+    assert status == 200 and "Max-Age=0" in hdrs["Set-Cookie"]
+
+
+def test_no_password_file_means_no_web_owner(server, as_browser):
+    as_browser.unlink()
+    assert jcall(server, "GET", "/owner")[2]["configured"] is False
+    assert jcall(server, "POST", "/owner", {"password": ""})[0] == 503
+    assert jcall(server, "PUT", "/site", {"lat": 1, "lon": 1})[0] == 403
+
+
+def test_port_forward_is_the_owner(server):
+    # The fixture's own loopback client: someone at a kubeconfig.
+    assert jcall(server, "GET", "/owner")[2]["via"] == "port-forward"
 
 
 def test_ui_is_served(server):
