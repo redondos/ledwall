@@ -823,9 +823,48 @@ body.is-edit .toast { bottom: calc(160px + env(safe-area-inset-bottom)); }
   & .screen .dots { display: block; position: absolute; inset: 0; z-index: 3; pointer-events: none; background: radial-gradient(circle at 50% 50%, transparent 0 42%, rgba(0,0,0,.72) 64%); background-size: calc(100% / var(--w)) calc(100% / var(--h)); }
   & .screen.sm .dots { display: none; }
 
-  & .now-grid > .dev { max-width: min(240px, 64vw); }
-  & .now-grid.wide > .dev { max-width: 100%; }
+  & .now-grid > .dev { max-width: 100%; width: 100%; margin-top: 12px; }
   & .bcard { border-radius: 8px; }
+  & .platform { --accent: var(--sign); --on-accent: var(--on-sign); --ink: var(--flap); --ink-2: var(--board-ink-2); --ink-3: #8F8B80;
+    --hair: rgba(244,241,232,.14); --hair-2: rgba(244,241,232,.3); --surface: var(--board); --surface-2: var(--tile); color: var(--flap); }
+  & .platform .pl-pic { width: 100%; max-width: min(196px, 50vw); margin: 0 auto; }
+  @media (min-width: 1024px) { & .platform .pl-pic { max-width: 300px; } }
+  & .now-grid.wide .platform .pl-pic { max-width: 100%; }
+  & .platform .pl-pic .screen { width: 100%; }
+  & .platform .np-title { margin-top: 14px; }
+  & .platform .fl { background: var(--tile); }
+  & .stamprow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 10px; }
+  & .evid { font: 600 12.5px/1.3 var(--text); font-stretch: 85%; letter-spacing: .04em; color: var(--board-ink-2); }
+  & .platform .secondary { justify-content: flex-start; }
+  & .platform .btn { background: transparent; color: var(--flap); box-shadow: inset 0 0 0 1.5px var(--board-ink-2); }
+  & .platform .btn:hover { background: var(--tile); }
+  & .platform input[type=range] { accent-color: var(--sign); }
+  & .platform .bright { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--hair); }
+  & .tt-h, & .tt-row { display: grid; grid-template-columns: 38px minmax(0, 1fr) auto auto; align-items: center; gap: 0 12px; }
+  & .tt-h { padding: 0 2px 6px; border-bottom: 2px solid var(--ink); font: 700 11px/1 var(--text); font-stretch: 72%; letter-spacing: .14em; text-transform: uppercase; color: var(--ink-2); }
+  & .tt-rows { list-style: none; margin: 0; padding: 0; }
+  & .tt-row { min-height: 52px; padding: 6px 2px; border-bottom: 1px solid var(--hair); }
+  & .tt-code { display: inline-grid; place-items: center; height: 24px; border-radius: 3px; background: var(--board); color: var(--flap); font: 800 12px/1 var(--text); font-stretch: 80%; letter-spacing: .04em; }
+  & .tt-name { display: flex; flex-direction: column; min-width: 0; }
+  & .tt-name b { font: 700 16px/1.2 var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  & .tt-name small { font: 700 11px/1.3 var(--text); font-stretch: 78%; letter-spacing: .1em; text-transform: uppercase; color: var(--good); }
+  & .tt-len { font: 600 13px/1 var(--text); font-stretch: 85%; color: var(--ink-2); white-space: nowrap; }
+  & .tt-play { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 12px; border-radius: 4px; background: var(--accent); color: var(--on-accent); font: 700 12.5px/1 var(--text); font-stretch: 80%; letter-spacing: .08em; text-transform: uppercase; }
+  & .tt-play:disabled { opacity: 1; background: var(--good); color: var(--on-stamp); cursor: default; }
+  & .tt-row.cur .tt-code { background: var(--sign); color: var(--on-sign); }
+  & .ph-brand { display: inline-flex; align-items: center; gap: 8px; flex: none; font: 800 17px/1 var(--display); font-stretch: 75%; letter-spacing: .03em; text-transform: uppercase; color: var(--on-sign); }
+  & .readout, & .seg-filter button { border-radius: 4px; }
+  & .art { background: var(--tile); }
+  & .search input::placeholder { color: var(--ink-3); }
+  & .seg-filter button .n { opacity: 1; color: var(--ink-3); }
+  & .seg-filter button.on .n { color: inherit; opacity: .8; }
+  & .rl.on .rl-count, & .rl.on .rl-sub { color: inherit; }
+  & .rail :focus-visible, & .tabs :focus-visible, & .platform :focus-visible, & .npbar :focus-visible, & .tt-code:focus-visible { outline-color: var(--sign); }
+  @media (max-width: 1023.98px) {
+    & .tabs { height: calc(60px + env(safe-area-inset-bottom)); }
+    & .npbar { left: 0; right: 0; bottom: calc(60px + env(safe-area-inset-bottom)); }
+    & .mini-in { border-radius: 0; box-shadow: none; border-bottom: 1px solid var(--board-hair); }
+  }
   & .np .mh { gap: 8px 10px; }
   & .np-meta { margin-top: 2px; }
   & .np-sub { color: var(--ink-2); }
@@ -842,7 +881,7 @@ body.is-edit .toast { bottom: calc(160px + env(safe-area-inset-bottom)); }
   & .np-title { font-size: clamp(21px, 6vw, 30px); margin: 0; }
   & .flaps { display: flex; flex-wrap: wrap; gap: 6px 10px; perspective: 400px; }
   & .fw { display: inline-flex; gap: 2px; }
-  & .fl { position: relative; display: inline-grid; place-items: center; width: .76em; height: 1.2em; border-radius: 3px; background: var(--board); color: var(--flap); font: 800 1em/1 var(--display); font-stretch: 86%; overflow: hidden; transform-origin: 50% 50%; }
+  & .fl { position: relative; display: inline-grid; place-items: center; width: .86em; height: 1.2em; border-radius: 3px; background: var(--board); color: var(--flap); font: 800 1em/1 var(--display); font-stretch: 72%; overflow: hidden; transform-origin: 50% 50%; }
   & .fl::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: rgba(0,0,0,.7); }
   & .flaps.flip .fl { animation: flap .44s cubic-bezier(.16,.84,.3,1) both; animation-delay: calc(var(--i) * 26ms); }
   & .flaps.long { display: block; font: 800 26px/1.12 var(--display); font-stretch: 78%; text-transform: uppercase; }
@@ -927,7 +966,11 @@ body.is-edit .toast { bottom: calc(160px + env(safe-area-inset-bottom)); }
     & .top { background: var(--bg); color: var(--ink); border-bottom: 1px solid var(--hair); }
     & .mini-in { border-radius: 0; box-shadow: none; }
     & .subnav { margin: 6px 0 2px; padding: 0 0 4px; }
-    & .now-grid > .dev { max-width: 100%; }
+    & .now-grid, & .now-grid.wide { grid-template-columns: minmax(0, 480px) minmax(0, 1fr); gap: 32px; align-items: start; padding-top: 18px; }
+    & .now-grid.wide { grid-template-columns: minmax(0, 600px) minmax(0, 1fr); }
+    & .now-grid > .dev { margin-top: 0; }
+    & .board-side > .shelf:first-child .shelf-head { margin-top: 0; }
+    & .ph-brand { display: none; }
     & .sheet { border-radius: 10px; }
   }
 }
@@ -1737,6 +1780,11 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   const maxFiles = (id) => Number((state.gifs[id] || {}).max_files) || SLOT_MAX_DEFAULT;
   const freeBytes = (id) => Number((state.gifs[id] || {}).free_bytes) || 0;
   const usedBytes = (id) => Number((state.gifs[id] || {}).used_bytes) || 0;
+  /* No flash has zero total: both zero means the board has not reported its storage yet. */
+  const freeKnown = (id) => freeBytes(id) > 0 || usedBytes(id) > 0;
+  const freeWords = (id) => freeKnown(id) ? fmtKb(freeBytes(id)) : "not reported";
+  const sizeWord = (id) => { const p = panelOf(id); return p.width > p.height ? "Big screen" : "Small screen"; };
+  const clockOf = (iso) => { const t = Date.parse(iso || ""); return isFinite(t) ? new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""; };
   const slotCount = (id) => managedSlots(id).length + unmanagedSlots(id).length;
 
   /* What the board says it holds (X-Slots), which is the truth about the
@@ -2338,14 +2386,13 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     }
     /* The light is the board's own report: green only while it streams to the
        server, red when it is offline or has never been seen. */
-    const chip = (txt, ok) => `<span class="grow"></span><span class="statuschip dt-only ${ok ? "is-on" : "is-off"}">${led(ok ? "on pulse" : "red")}<span class="ell">${esc(txt)}</span></span>`;
-    if (S.home) return phone + `<nav class="crumbs dt-only" aria-label="Breadcrumb"><span class="cur">All panels</span></nav>` + chip(on + " of " + plural(n, "board") + " online", on > 0);
+    phone = `<span class="ph-brand ph-only">${logo()}<span>LEDWall</span></span>` + phone;
+    if (S.home) return phone + `<nav class="crumbs dt-only" aria-label="Breadcrumb"><span class="cur">All panels</span></nav>`;
     const crumbs = [`<button class="first" data-go="${hashFor(id, "now")}">${esc(boardName(id))}</button>`];
     if (groupOf(S.section, S.edit) === "manage") crumbs.push(`<button data-go="${secHash(id, "manage")}">Manage</button>`);
     if (S.edit !== null) crumbs.push(`<button data-go="${hashFor(id, "sceneadmin")}">Scenes</button>`, `<span class="cur" data-draft-name>${esc(draftName())}</span>`);
     else crumbs.push(`<span class="cur">${SEC_TITLE[S.section]}</span>`);
-    return phone + `<nav class="crumbs dt-only" aria-label="Breadcrumb">${crumbs.join(`<span class="sep">›</span>`)}</nav>`
-      + chip(panelOf(id).label + " · " + shortStatus(id), online(id));
+    return phone + `<nav class="crumbs dt-only" aria-label="Breadcrumb">${crumbs.join(`<span class="sep">›</span>`)}</nav>`;
   }
 
   /* Manage is a group: its tab returns to the Manage page last open. */
@@ -2529,7 +2576,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   /* --------------------------------------------------------- components */
 
   function capTotal(id) { return usedBytes(id) + freeBytes(id); }
-  function capPct(id) { const t = capTotal(id); return t ? Math.round(100 * usedBytes(id) / t) : 0; }
+  function capPct(id) { const t = capTotal(id); return t && freeKnown(id) ? Math.round(100 * usedBytes(id) / t) : null; }
 
   /* One bay per slot, numbered like a platform. */
   function bay(id, s, n, o) {
@@ -2596,6 +2643,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 
   function storagePlain(id) {
     const pct = capPct(id), left = maxFiles(id) - slotCount(id);
+    if (pct === null) return `<p class="plain">${esc(boardName(id))} has not reported its free space yet. ${plural(left, "empty slot")}.</p>`;
     if (pct >= 75 || left <= 1) return `<p class="plain warn">Almost full. Anything bigger than ${fmtKb(freeBytes(id))} will ask you to replace a slot.</p>`;
     if (pct >= 50) return `<p class="plain">Room for a few more. ${plural(left, "empty slot")}.</p>`;
     return `<p class="plain">Plenty of room: ${plural(left, "empty slot")} and ${fmtKb(freeBytes(id))} free.</p>`;
@@ -2610,6 +2658,13 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   }
 
   /* Readiness in words, from the server's plan for this board. */
+  /* The guest's version: how much of it plays here, without install words or sizes. */
+  function guestReady(sc) {
+    const plan = sc.plan || {}, all = Number(plan.shows) || (sc.steps || []).length, ok = Number(plan.playable) || 0;
+    if (plan.ready) return `<div class="ready ok">${led("on")}${ic("check")}<span>Plays in full here</span></div>`;
+    return `<div class="ready ${ok ? "warn" : "bad"}">${led("amb")}<span>${ok ? `Plays ${ok} of ${all} steps here` : "Nothing in it plays here yet"}</span></div>`;
+  }
+
   function readyLine(id, sc) {
     const plan = sc.plan || {};
     const steps = plan.steps || [];
@@ -2635,7 +2690,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     return pageHead("Overview", "Pick a panel", `${n} ${n === 1 ? "panel" : "panels"} on the wall. Tap one to play something on it.`)
       + `<div class="homegrid">${models().map((model) => {
         const bs = boardsOf(model), p0 = bs[0];
-        return `<section class="hgroup"><div class="hg-head"><h2>${esc(p0.label)}</h2><span class="rule"></span><span class="lbl num">${p0.width}×${p0.height} · ${p0.fx ? "effects" : "slots only"}${p0.stream ? " · live streams" : ""} · ${plural(bs.length, "board")}</span></div>`
+        return `<section class="hgroup"><div class="hg-head"><h2>${esc(sizeWord(p0.id))}</h2><span class="rule"></span><span class="lbl num">${esc(p0.label)} · ${p0.width}×${p0.height}</span></div>`
           + bs.map((p) => boardCard(p.id)).join("") + `</section>`;
       }).join("")}</div>
       <p class="footnote">More boards appear here as they connect, grouped by model. Boards of one model share that model's scenes; slots and wear are per board.</p>`;
@@ -2651,11 +2706,6 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
           ${sc ? `<button class="hplay" data-a="sceneCmd" data-b="${id}" data-cmd="${playing ? "pause" : "resume"}" aria-label="${playing ? "Pause" : "Resume"} the scene on ${esc(boardName(id))}">${ic(playing ? "pause" : "play")}</button>` : ""}</div>
         <div class="bc-now">${eq(playing)}<span class="lbl bc-k">${sc ? "scene" : "on"}</span><span class="ell"><b>${esc(sc ? sceneLabel(sc) : describeNow(id))}</b> <span class="muted">· ${esc(sc ? sceneStepWords(sc) + (sc.current ? " · " + showTitle(sc.current) : "") : describeLink(id))}</span></span></div>
         ${nextWords(id) ? `<div class="bc-next">${ic("clock", "xs")}<span class="ell">${esc(nextWords(id))}</span></div>` : ""}
-        <div class="stats">
-          <div class="stat"><span class="lbl">Slots</span><b class="num">${slotCount(id)}<span class="faint">/${maxFiles(id)}</span></b></div>
-          <div class="stat"><span class="lbl">Free</span><b class="num">${fmtKb(freeBytes(id))}</b><span class="minibar ${pct >= 75 ? "hi" : ""}" title="${pct}% full"><i style="width:${pct}%"></i></span></div>
-          <div class="stat"><span class="lbl">Wear</span><b class="${w ? esc(w.status) + "-t" : ""}">${w ? esc(wearWord(w.status)) : "—"}</b></div></div>
-        ${bayStrip(id)}
       </div></article>`;
   }
   const wearWord = (s) => ({ good: "Good", caution: "Caution", bad: "Bad" })[s] || "—";
@@ -2726,20 +2776,14 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const playing = sc ? sc.playing !== false : !!st.now;
     const wide = p.width > p.height;
     const subj = currentSubject(id);
-    const head = sc ? (playing ? "Scene playing on " : "Scene paused on ") : st.now ? "On " : "Nothing on ";
-    let h = `<div class="ambient" aria-hidden="true">${screen(id)}</div>
-    <div class="now-grid ${wide ? "wide" : ""}">
-      <div class="dev">
-        <div class="dev-top">${led(online(id) ? "on pulse" : "red")}<span class="lbl hi">${esc(boardName(id))}</span><span class="lbl ell">${esc(p.label)}</span><span class="grow"></span><span class="lbl num">${p.width}×${p.height}</span></div>
-        ${screen(id, "", "live view of " + boardName(id))}
-        <div class="dev-foot"><span class="lbl">${st.now ? "live picture" : "nothing known"}</span><span class="grow"></span><span class="lbl num">${slotCount(id)}/${maxFiles(id)} slots · ${fmtKb(freeBytes(id))} free</span></div>
-      </div>
-      <section class="mod np" aria-label="Now playing">
-        <div class="mh">${stamp(id)}${eq(playing)}${led(online(id) ? (playing ? "on pulse" : "amb") : "red")}<span class="lbl">${head}${esc(boardName(id))} · ${esc(describeLink(id))}</span>${sc ? `<span class="lbl num np-step">step ${pad(sc.step)}/${pad(sc.of)}</span>` : ""}</div>
-        <div class="mb">
-          <div class="np-meta"><div><h1 class="np-title">${flaps(id, sc ? sceneLabel(sc) : st.now ? showTitle(st.now) : describeNow(id))}</h1><div class="np-sub">${esc(sc ? describeNow(id) : (st.now ? describeNow(id) + " · " : "") + describeLink(id))}</div></div></div>
+    /* One platform: the picture, the title on flaps, the board's own report and every control on one board-black block. */
+    let h = `<div class="now-grid ${wide ? "wide" : ""}">
+      <section class="dev platform" aria-label="${esc(boardName(id))} now">
+        <div class="dev-top">${led(online(id) ? "on pulse" : "red")}<span class="lbl hi">${esc(sizeWord(id))} · ${esc(boardName(id))}</span><span class="grow"></span><span class="lbl num">${p.width}×${p.height}</span></div>
+        <div class="pl-pic">${screen(id, "", "live view of " + boardName(id))}</div>
+        <h1 class="np-title">${flaps(id, sc ? sceneLabel(sc) : st.now ? showTitle(st.now) : describeNow(id))}</h1>
+        <div class="stamprow">${stamp(id)}<span class="evid">${esc(evidence(id))}</span></div>
           ${sc ? `<p class="sceneline ${sc.last_error ? "bad" : ""}" data-scene-line="${id}">${esc(sceneText(sc))}</p>` : ""}
-          ${nextWords(id) ? `<p class="schedline"><button type="button" data-go="${hashFor(id, "schedule")}">${ic("clock", "xs")}<span>${esc(nextWords(id))}</span></button></p>` : ""}
           ${sayLine(id, "np-say").replace("<p ", "<p data-stream ")}<pre class="trace" data-trace></pre>`;
     if (sc) {
       if (pr && pr.steps) h += timeline(id, pr.steps, pr.hows, { t: pr.t, cur: pr.i, prog: true, ruler: true, live: true });
@@ -2761,11 +2805,47 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
           ${hasBlack && !(st.now && st.now.kind === "black") ? `<button class="btn" data-a="show" data-kind="black" data-name="black" ${state.busy[id] ? "disabled" : ""}>${ic("moon")}Black</button>` : ""}
           ${powerBtn(id)}</div>
           ${brightHTML(id)}
-        </div>
       </section>
+      <div class="board-side">${playRows(id)}${liveShelf(id)}${presetShelf(id, true)}</div>
     </div>`;
-    h += quickShelf(id) + liveShelf(id) + presetShelf(id, true);
     return h;
+  }
+
+  /* When the board last reported, and what changes next. */
+  function evidence(id) {
+    const st = state.status[id] || {}, seen = (st.device || {}).last_seen, bits = [];
+    if (seen) bits.push((online(id) ? "reported " : "last heard ") + clockOf(seen));
+    const nx = nextWords(id);
+    if (nx) bits.push(nx);
+    return bits.join(" · ");
+  }
+
+  /* The timetable: everything this board plays this instant without a write,
+     one row each, code, name, length, play. */
+  function playRows(id) {
+    const shows = showsOf(id), st = state.status[id] || {}, rows = [];
+    allSlots(id).forEach((s, i) => {
+      if (!(s.unmanaged || s.on_board)) return;
+      const src = s.source || {}, it = src.kind === "catalog" ? state.catalog.get(src.name) : null;
+      rows.push({ code: pad(i + 1), kind: "gif", name: s.name, title: it ? it.name : s.name,
+        len: it && typeof it.seconds === "number" ? fmtSeconds(it.seconds) + " s" : "loop", cur: s.playing || s.current });
+    });
+    shows.filter((s) => s.kind === "fx").forEach((s) => rows.push({ code: "FX", kind: "fx", name: s.name, title: s.name, len: "live effect", cur: s.current }));
+    const srv = shows.find((s) => s.kind === "server");
+    if (srv) rows.push({ code: "LP", kind: "server", name: "server", title: "The server's loop", len: typeof st.seconds === "number" ? fmtSeconds(st.seconds) + " s" : "loop", cur: srv.current });
+    if (!rows.length) return `<section class="shelf"><div class="shelf-head"><h2>Plays now</h2></div><p class="note">${esc(boardName(id))} has not reported what it holds yet.</p></section>`;
+    return `<section class="shelf tt"><div class="shelf-head"><h2>Plays now</h2><span class="sub">${ic("bolt", "xs")} instantly, nothing written</span></div>
+      <div class="tt-h" aria-hidden="true"><span>No</span><span>Show</span><span>Length</span><span></span></div>
+      <ol class="tt-rows">${rows.map((r) => `<li class="tt-row ${r.cur ? "cur" : ""}"><span class="tt-code">${esc(r.code)}</span><span class="tt-name"><b>${esc(r.title)}</b>${r.cur ? "<small>showing now</small>" : ""}</span><span class="tt-len num">${esc(r.len)}</span>
+        <button class="tt-play" data-a="show" data-kind="${r.kind}" data-name="${esc(r.name)}" aria-label="Play ${esc(r.title)}" ${state.busy[id] || r.cur ? "disabled" : ""}>${ic("play", "xs")}${r.cur ? "On" : "Play"}</button></li>`).join("")}</ol></section>`;
+  }
+
+  /* A preset belongs on Play only when it plays without a flash write. */
+  function playsNow(id, spec) {
+    if (!spec) return false;
+    if (spec.kind === "server" || spec.kind === "black") return true;
+    if (spec.kind === "gif") return allSlots(id).some((s) => s.name === spec.name && (s.unmanaged || s.on_board));
+    return ["slot", "native", "stream"].includes(resolve(id, spec.kind, spec.name).how);
   }
 
   /* The confirmed state, in the board's words: NOW SHOWING only while the
@@ -2818,12 +2898,12 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   function fxBay(id, s) {
     return `<button class="bay fx ${s.current ? "cur" : ""}" data-a="show" data-kind="fx" data-name="${esc(s.name)}" aria-label="Play ${esc(s.name)}" ${state.busy[id] ? 'data-busy="1"' : ""}><span class="bay-top"><span class="bay-n">fx</span>${led(s.current ? "on" : "")}</span>
       <span class="win">${s.current ? `<span class="badge">${eq(true)}Playing</span>` : ""}${art(fxPreviewUrl(s.name, s.values), s.name, "1/1")}</span>
-      <span class="bay-nm">${esc(s.name)}</span><span class="bay-kb">⚡ native</span></button>`;
+      <span class="bay-nm">${esc(s.name)}</span><span class="bay-kb">${ic("bolt", "xs")} built in</span></button>`;
   }
   function keyBay(id, spec, cur, n, label) {
     return `<button class="bay fx ${cur ? "cur" : ""}" data-a="show" data-kind="${spec.kind}" data-name="${esc(spec.name)}" aria-label="Play ${esc(label)}" ${state.busy[id] ? 'data-busy="1"' : ""}><span class="bay-top"><span class="bay-n">${n}</span>${led(cur ? "on" : "")}</span>
       <span class="win">${cur ? `<span class="badge">${eq(true)}Playing</span>` : ""}${art(thumbFor(id, spec), label, panelAr(id))}</span>
-      <span class="bay-nm">${esc(label)}</span><span class="bay-kb">⚡ instant</span></button>`;
+      <span class="bay-nm">${esc(label)}</span><span class="bay-kb">${ic("bolt", "xs")} instant</span></button>`;
   }
 
   /* Presets this board can take: not pinned to another panel, naming
@@ -2847,7 +2927,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     return head + " \u00b7 " + keys.slice(0, 3).map((k) => k + "=" + knobs[k]).join(" ") + (keys.length > 3 ? " \u2026" : "");
   }
   function presetShelf(id, quick) {
-    const list = presetsFor(id);
+    const list = presetsFor(id).filter(([, spec]) => !quick || playsNow(id, spec));
     if (quick && !list.length) return "";
     return `<section class="shelf"><div class="shelf-head"><h2>Presets</h2><span class="sub">saved tunings · tap to show</span>${quick ? `<button class="link" data-a="libFilter" data-f="presets">Manage</button>` : ""}</div>
       ${list.length ? `<div class="lrows">${list.map(([n, spec]) => presetItem(id, n, spec, quick)).join("")}</div>`
@@ -2895,7 +2975,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
         <button class="btn solid" data-go="${hashFor(id, "sceneadmin", "")}">${ic("plus", "s")}New ${M} scene</button>
         ${others ? `<p style="margin:16px 0 0;font-size:12.5px">${plural(others, "scene")} exist for other models.</p>` : ""}</div>`;
     }
-    return h + costLegend(id) + `<div class="scards">${names.map((n) => sceneCard(id, n, list[n], admin)).join("")}</div>`;
+    const legend = admin ? costLegend(id) : `<div class="legend"><span><i class="sw i"></i>plays here</span><span><i class="sw n"></i>passed over on ${esc(boardName(id))}</span></div>`;
+    return h + legend + `<div class="scards">${names.map((n) => sceneCard(id, n, list[n], admin)).join("")}</div>`;
   }
 
   function sceneCard(id, name, scene, admin) {
@@ -2911,20 +2992,20 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const chips = runs.map((r) => {
       const how = hows[r.i[0]] || "instant", kw = KIND_TAG[r.st.kind], need = !PLAYABLE.includes(how);
       const times = isNest(r.st) && nestTimes(r.st) > 1 ? ` <span class="k">\u00d7${nestTimes(r.st)}</span>` : "";
-      return `<span class="chip ${need ? "need" : ""} ${playing && r.i.includes(rootStep(sc) - 1) && !sc.shuffle ? "cur" : ""}" title="${esc(howWords(how))}">${kw ? `<span class="k">${kw}</span>` : ""}${esc(showTitle(r.st))}${times}${r.n > 1 ? ` <span class="k">×${r.n}</span>` : ""}${need ? ic("down", "xs") : ""}</span>`;
+      return `<span class="chip ${need ? "need" : ""} ${playing && r.i.includes(rootStep(sc) - 1) && !sc.shuffle ? "cur" : ""}" title="${esc(admin ? howWords(how) : need ? "passed over here" : "plays here")}">${kw && admin ? `<span class="k">${kw}</span>` : ""}${esc(showTitle(r.st))}${times}${r.n > 1 ? ` <span class="k">×${r.n}</span>` : ""}${need && admin ? ic("down", "xs") : ""}</span>`;
     }).join("");
     const bits = [plural(steps.length, "step"), fmtDur(totalSeconds(steps, [name]))];
     if (steps.some(isNest) && scene.plan && Number(scene.plan.shows)) bits.splice(1, 0, plural(Number(scene.plan.shows), "show"));
     if (scene.loop !== false) bits.push("loop");
     if (scene.shuffle) bits.push("shuffle");
-    if (scene.saved_at) bits.push("saved " + ago(scene.saved_at));
+    if (admin && scene.saved_at) bits.push("saved " + ago(scene.saved_at));
     const del = "scene:" + name;
     const pr = playing ? sceneProgress(id) : null;
     return `<article class="scard ${playing ? "playing" : ""}" aria-label="Scene ${esc(name)}">
       ${mosaic(id, steps)}
       <div class="sc-head">${playing ? led("on pulse") : ""}<h3 class="sc-name">${esc(name)}</h3>
-        <span class="sc-meta num">${playing ? `<span class="sc-pl">▶ playing · </span>` : ""}${esc(bits.join(" · "))}</span></div>
-      ${readyLine(id, scene)}
+        <span class="sc-meta num">${playing ? `<span class="sc-pl">${ic("play", "xs")} playing · </span>` : ""}${esc(bits.join(" · "))}</span></div>
+      ${admin ? readyLine(id, scene) : guestReady(scene)}
       <button class="playbig" data-a="playScene" data-name="${esc(name)}" aria-label="${on ? "Pause" : playing ? "Resume" : "Play"} ${esc(name)} on ${esc(boardName(id))}">${ic(on ? "pause" : "play")}<span class="pb-l">${on ? "Pause" : playing ? "Resume" : "Play"}</span></button>
       ${timeline(id, steps, hows, pr && pr.steps ? { t: pr.t, cur: pr.i, live: true } : playing && !sc.shuffle ? { cur: rootStep(sc) - 1 } : {})}
       <div class="chips">${chips}</div>
@@ -2954,8 +3035,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
 
   function onboardHTML(id) {
     const p = panelOf(id), data = state.gifs[id];
-    let h = pageHead("On board", "On board", `${esc(p.label)} · plays offline, no writes`,
-      data ? `<span class="readout"><b>${slotCount(id)}/${maxFiles(id)}</b> slots · <b>${capPct(id)}%</b> full</span>` : "") + sayLine(id);
+    let h = pageHead("Slots", "Slots", `${esc(p.label)} · what is on its flash; plays offline`,
+      data ? `<span class="readout"><b>${slotCount(id)}/${maxFiles(id)}</b> slots · <b>${capPct(id) === null ? "space not reported" : capPct(id) + "% full"}</b></span>` : "") + sayLine(id);
     if (!data) {
       if (state.gifsError[id]) {
         return h + `<p class="note bad">could not read what is on the flash: ${esc(state.gifsError[id])}</p>
@@ -2997,7 +3078,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       : [fmtKb(s.bytes), sourceWords(s.source), s.on_board ? "on the board" : "not on the board yet",
         s.last_played ? (playingNow ? "playing" : "last played " + ago(s.last_played)) : "never played"].join(" · ");
     return `<div class="sl ${s.unmanaged ? "unm" : ""}"><span class="sl-n num">${pad(i + 1)}</span>${art(s.unmanaged ? thumbFor(id, { kind: "gif", name: s.name }) : slotUrl(id, s), s.name, panelAr(id))}
-      <div class="sl-txt"><b>${esc(s.name)}</b>${s.unmanaged ? '<span class="tag usb">USB · not managed</span>' : ""}${playingNow ? '<span class="tag on">▶ playing</span>' : ""}${!s.unmanaged && !s.on_board ? '<span class="tag caution">pending</span>' : ""}<small>${esc(small)}</small></div>
+      <div class="sl-txt"><b>${esc(s.name)}</b>${s.unmanaged ? '<span class="tag usb">USB · not managed</span>' : ""}${playingNow ? `<span class="tag on">${ic("play", "xs")} playing</span>` : ""}${!s.unmanaged && !s.on_board ? '<span class="tag caution">pending</span>' : ""}<small>${esc(small)}</small></div>
       <div class="sl-acts"><button class="btn sm" data-a="show" data-kind="gif" data-name="${esc(s.name)}" ${playable && !state.busy[id] ? "" : "disabled"}>${ic("play", "s")}Play</button>
         ${info ? infoBtn(info.kind, info.id, s.name) : ""}
         <button class="btn quiet sm ${isArmed(del) ? "armed" : ""}" data-a="delSlot" data-name="${esc(s.name)}" ${busy ? "disabled" : ""}>${isArmed(del) ? "Delete again to confirm" : "Delete"}</button></div></div>`;
@@ -3054,7 +3135,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     if (r.how === "pending") return `<span class="get swap">pending</span>`;
     if (r.how === "install") {
       /* The server's limits count its own slots only (a USB copy is not in its budget). */
-      const swap = managedSlots(id).length >= maxFiles(id) || (r.bytes && r.bytes > freeBytes(id));
+      const swap = managedSlots(id).length >= maxFiles(id) || (r.bytes && freeKnown(id) && r.bytes > freeBytes(id));
       return `<span class="get ${swap ? "swap" : "out"}">${ic("down")}${r.bytes ? fmtKb(r.bytes) : "≈ render"}${swap ? " · swap" : ""}</span>`;
     }
     return `<span class="get no">n/a</span>`;
@@ -3112,11 +3193,11 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const filters = LIB_FILTERS.filter(([k]) => k === "all" || k === "presets" || cnt(k));
     if (!filters.some((x) => x[0] === S.filter)) S.filter = "all";
     const open = maxFiles(id) - managedSlots(id).length, full = open <= 1 || capPct(id) >= 75;
-    let h = pageHead("Library", "Library", `Everything you can put on ${esc(boardName(id))}. ${ic("bolt", "xs")} On board plays instantly; a size means it installs first.`,
-      `<span class="readout"><b>${fmtKb(freeBytes(id))}</b> free · <b>${open}</b> ${open === 1 ? "slot" : "slots"} open</span>`) + sayLine(id)
+    let h = pageHead("Install", "Install", `Everything you can put on ${esc(boardName(id))}. ${ic("bolt", "xs")} On board plays instantly; a size means it installs first.`,
+      `<span class="readout"><b>${freeWords(id)}</b> free · <b>${open}</b> ${open === 1 ? "slot" : "slots"} open</span>`) + sayLine(id)
       + `<label class="search">${ic("search", "s")}<input id="libq" data-in="libq" placeholder="Search ${items.length} items" value="${esc(S.q)}" aria-label="Search library" autocomplete="off"></label>
       <div class="seg-filter" role="tablist" aria-label="Filter">${filters.map(([k, t]) => `<button class="${k === S.filter ? "on" : ""}" data-a="filter" data-f="${k}" role="tab" aria-selected="${k === S.filter}">${t}<span class="n">${cnt(k)}</span></button>`).join("")}</div>`;
-    if (full) h += `<div class="infobar">${ic("info")}<span>${esc(boardName(id))} has ${fmtKb(freeBytes(id))} free and ${plural(open, "empty slot")}. Bigger items will ask what to replace.</span></div>`;
+    if (full) h += `<div class="infobar">${ic("info")}<span>${esc(boardName(id))} has ${freeWords(id)} free and ${plural(open, "empty slot")}. Bigger items will ask what to replace.</span></div>`;
     if (S.filter === "live") {
       h += p.stream
         ? `<div class="infobar live">${ic("live")}<span>Rendered on the server and streamed to ${esc(boardName(id))} frame by frame. Nothing is written to flash; needs Wi-Fi. Bake a script into a slot to keep it offline.</span>${runningStream(id) ? `<button class="btn sm" data-a="stopStream" ${state.busy[id] ? "disabled" : ""}>${ic("stop", "s")}Stop</button>` : ""}</div>`
@@ -3212,7 +3293,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const p = panelOf(id), st = state.status[id] || {}, hl = state.health[id];
     const w = (hl && hl.wear) || st.wear;
     const pctFull = capPct(id);
-    let h = pageHead("Health", "Health", `${esc(boardName(id))} · ${esc(p.label)}`,
+    let h = pageHead("Board", "Board", `${esc(boardName(id))} · ${esc(p.label)}`,
       w ? `<span class="readout"><span class="tag ${esc(w.status)}">${led(w.status === "good" ? "on" : w.status === "caution" ? "amb" : "red")}wear ${wearWord(w.status)}</span><b>${pctFull}%</b> full</span>` : "") + sayLine(id);
     if (!hl && state.healthError[id]) h += `<p class="note bad">could not read the wear ledger: ${esc(state.healthError[id])}</p>`;
     h += `<div class="healthgrid">`;
@@ -3246,7 +3327,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       <div class="mb"><div class="headline"><b class="num">${pctFull}%</b><span>full · ${fmtKb(usedBytes(id))} of ${fmtKb(capTotal(id))}</span></div>
         ${capBar(id)}${storagePlain(id)}
         <dl class="kv"><div><dt>Slots</dt><dd>${slotCount(id)} of ${maxFiles(id)}${unmanagedSlots(id).length ? `<small>${unmanagedSlots(id).length} copied over USB</small>` : ""}</dd></div>
-          <div><dt>Free for slots</dt><dd>${fmtKb(freeBytes(id))}</dd></div>
+          <div><dt>Free for slots</dt><dd>${freeWords(id)}</dd></div>
           <div><dt>Flash free (board)</dt><dd>${dev && dev.flash_free != null ? fmtMB(dev.flash_free) : "not reported"}</dd></div></dl></div></section>`;
     h += boardCardHTML(id);
     const log = hl && hl.wear.log;
@@ -4377,7 +4458,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     return managedSlots(sh.id).filter((s) => s.name !== same).map((s) => {
       const free = q.free_after + Number(s.bytes || 0), count = q.slots_after - 1;
       const ok = !s.playing && free >= 0 && count <= (q.max_files || SLOT_MAX_DEFAULT) && q.bytes <= cap;
-      return { s, ok, free, why: s.playing ? "▶ playing · can't replace" : !ok ? (q.bytes > cap ? "too big for any slot" : "too small to make room") : "" };
+      return { s, ok, free, why: s.playing ? "playing · can't replace" : !ok ? (q.bytes > cap ? "too big for any slot" : "too small to make room") : "" };
     });
   }
   function pickVictim(sh) {
@@ -5271,7 +5352,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const reset = foot.appendChild(el("button", "btn quiet", "Reset"));
     reset.type = "button";
     reset.addEventListener("click", resetKnobs);
-    if (!scene) {
+    /* Saving a preset is the owner's: not offered from Play. */
+    if (!scene && S.section !== "now") {
       const saveas = foot.appendChild(el("button", "btn quiet", "Save as preset"));
       saveas.type = "button";
       saveas.addEventListener("click", openSaveAs);
@@ -5809,7 +5891,11 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     rndKnobs: () => { const f = rndForm(); if (f) { f.knobs = !f.knobs; renderSheet(true); } },
     rndItems: () => { const f = rndForm(); if (f) { f.items = !f.items; renderSheet(true); } },
     show: (d) => { if (d.close) closeSheet(true); postShow(S.board, { kind: d.kind, name: d.name }, showTitle({ kind: d.kind, name: d.name })); },
-    preset: (d) => postShow(S.board, { preset: d.name }, d.name),
+    preset: (d) => {
+      const spec = ((state.shows[S.board] || {}).presets || {})[d.name];
+      if (S.section === "now" && !playsNow(S.board, spec)) { said(S.board, d.name + " needs a flash write first; that is in Manage", true); return; }
+      postShow(S.board, { preset: d.name }, d.name);
+    },
     power: (d) => { const id = d.b || S.board, p = (state.status[id] || {}).power; if (p && typeof p.on === "boolean") powerCommand(id, !p.on); },
     stopStream: () => stopStream(S.board),
     tune: (d) => openKnobSheet(S.board, { kind: d.kind, name: d.name }),
