@@ -825,7 +825,7 @@ body.is-edit .toast { bottom: calc(160px + env(safe-area-inset-bottom)); }
 
   & .now-grid > .dev { max-width: 100%; width: 100%; margin-top: 12px; }
   & .bcard { border-radius: 8px; }
-  & .platform { --accent: var(--sign); --on-accent: var(--on-sign); --ink: var(--flap); --ink-2: var(--board-ink-2); --ink-3: #8F8B80;
+  & .platform, & .fxcard { --accent: var(--sign); --on-accent: var(--on-sign); --ink: var(--flap); --ink-2: var(--board-ink-2); --ink-3: #8F8B80;
     --hair: rgba(244,241,232,.14); --hair-2: rgba(244,241,232,.3); --surface: var(--board); --surface-2: var(--tile); color: var(--flap); }
   & .platform .pl-pic { width: 100%; max-width: min(196px, 50vw); margin: 0 auto; }
   @media (min-width: 1024px) { & .platform .pl-pic { max-width: 100%; } }
@@ -1021,6 +1021,28 @@ body[data-board="m4"] .lmain .art { height: 46px; }
 /* fields */
 .field { display: grid; gap: 6px; margin-top: 12px; min-width: 0; }
 .signin { max-width: 380px; margin-top: 18px; }
+.fx-search { margin-top: 16px; }
+.fxgrid { list-style: none; margin: 18px 0 0; padding: 0; display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); }
+.fxcard { display: grid; grid-template-rows: auto 1fr; min-width: 0; border-radius: var(--r-card); background: var(--board); color: var(--board-ink, #F4F1E8); overflow: hidden; }
+.fxcard.cur { box-shadow: 0 0 0 3px var(--sign, var(--accent)); }
+.fx-pic { position: relative; background: #000; }
+.fx-pic .art { width: 100%; border-radius: 0; image-rendering: pixelated; }
+.fx-pic .tt-code { position: absolute; left: 10px; top: 10px; }
+.fx-pic .stamp { position: absolute; right: 10px; top: 10px; }
+.fx-body { display: grid; gap: 6px; padding: 12px 14px 14px; align-content: start; }
+.fx-name { font: 800 19px/1.1 var(--display); font-stretch: 72%; letter-spacing: .02em; text-transform: uppercase; }
+.fx-doc { margin: 0; font-size: 13.5px; line-height: 1.4; color: var(--board-ink-2, #ADA99E); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.fx-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; }
+.fx-row .lbl { color: var(--board-ink-2, #ADA99E); }
+@media (max-width: 639px) {
+  .fxgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .fx-body { padding: 10px 10px 12px; gap: 4px; }
+  .fx-name { font-size: 16px; overflow-wrap: anywhere; }
+  .fx-doc { font-size: 12.5px; -webkit-line-clamp: 2; }
+  .fx-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .fx-row .btn { width: 100%; }
+  .fx-pic .stamp { right: 6px; top: auto; bottom: 6px; left: 6px; justify-content: center; }
+}
 .signin-said { min-height: 1.4em; margin: 8px 0 0; font-size: 13px; color: var(--bad); }
 .signin-said:empty { visibility: hidden; }
 .signin-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
@@ -1260,7 +1282,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   /* Three places per board. Play and Scenes are the guest path: nothing in
      them writes flash. Manage holds every owner tool; its pages keep their
      own hashes (#/<board>/onboard …), so older links still land. */
-  const SECTIONS = [["now", "Play", "play"], ["scenes", "Scenes", "scenes"], ["manage", "Manage", "chip"]];
+  const SECTIONS = [["now", "Play", "play"], ["effects", "Effects", "live"], ["scenes", "Scenes", "scenes"], ["manage", "Manage", "chip"]];
   const MANAGE = [["onboard", "Slots", "chip"], ["library", "Install", "down"], ["sceneadmin", "Scenes", "edit"],
     ["schedule", "Schedule", "clock"], ["health", "Board", "health"]];
   const SEC_TITLE = Object.fromEntries(SECTIONS.filter((s) => s[0] !== "manage").concat(MANAGE).map((s) => [s[0], s[1]]));
@@ -1268,7 +1290,8 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   /* Manage is the owner's: the server refuses its writes to anyone else
      (403), so a guest is not shown the tab at all. */
   const isOwner = () => !!S.owner.owner;
-  const secs = () => SECTIONS.filter(([k]) => k !== "manage" || isOwner());
+  /* Effects is a tab only on a board that runs them itself (the S3). */
+  const secs = (id) => SECTIONS.filter(([k]) => (k !== "manage" || isOwner()) && (k !== "effects" || !!panelOf(id).fx));
   const groupOf = (sec, edit) => edit != null || isManage(sec) ? "manage" : sec;
 
   const state = {
@@ -2253,7 +2276,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     else if (S.home) html = homeHTML();
     else if ((S.edit !== null || isManage(S.section)) && !isOwner()) html = signInHTML(id);
     else if (S.edit !== null) html = editorHTML(id);
-    else html = (isManage(S.section) ? manageNav(id) : "") + ({ now: nowHTML, scenes: (b) => scenesHTML(b, false), sceneadmin: (b) => scenesHTML(b, true),
+    else html = (isManage(S.section) ? manageNav(id) : "") + ({ now: nowHTML, effects: effectsHTML, scenes: (b) => scenesHTML(b, false), sceneadmin: (b) => scenesHTML(b, true),
       onboard: onboardHTML, library: libraryHTML, health: healthHTML, schedule: scheduleHTML })[S.section](id);
     $("view").innerHTML = html;
     state.deferred = false;
@@ -2376,7 +2399,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
           <span class="txt"><b>${esc(boardName(id))} ${eq(online(id) && !!(state.status[id] || {}).now)}</b><small>${esc(shortStatus(id))}</small></span><span class="rb-n num">${slotCount(id)}/${maxFiles(id)}</span></button>`;
         if (sel) {
           const grp = groupOf(S.section, S.edit);
-          h += `<nav class="rsecs" aria-label="${esc(boardName(id))} sections">${secs().map(([k, t, icn]) =>
+          h += `<nav class="rsecs" aria-label="${esc(boardName(id))} sections">${secs(id).map(([k, t, icn]) =>
             `<button class="rl ${grp === k ? "on" : ""}" data-go="${secHash(id, k)}" ${grp === k ? 'aria-current="page"' : ""}>${ic(icn)}<span>${t}</span></button>`
             + (k === "manage" && grp === "manage" ? `<div class="rsubs">${MANAGE.map(([m, mt]) => `<button class="rl rsub ${S.section === m ? "on" : ""}" data-go="${hashFor(id, m)}" ${S.section === m && S.edit === null ? 'aria-current="page"' : ""}><span>${mt}</span>${m === "sceneadmin" && S.edit !== null ? `<span class="rl-sub" data-draft-name>› ${esc(draftName())}</span>` : ""}</button>`).join("")}</div>` : "")).join("")}</nav>`;
         }
@@ -2417,7 +2440,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
   function tabsHTML() {
     if (S.home) return "";
     const grp = groupOf(S.section, S.edit);
-    return secs().map(([k, t, icn]) => `<button class="tab ${grp === k ? "on" : ""}" data-go="${secHash(S.board, k)}" ${grp === k ? 'aria-current="page"' : ""}>${ic(icn)}<span>${t}</span></button>`).join("");
+    return secs(S.board).map(([k, t, icn]) => `<button class="tab ${grp === k ? "on" : ""}" data-go="${secHash(S.board, k)}" ${grp === k ? 'aria-current="page"' : ""}>${ic(icn)}<span>${t}</span></button>`).join("");
   }
   /* The owner's pages, one row of tabs at the top of each. */
   function manageNav(id) {
@@ -2879,6 +2902,35 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
       <div class="tt-h" aria-hidden="true"><span>No</span><span>Show</span><span>Length</span><span></span></div>
       <ol class="tt-rows">${rows.map((r) => `<li class="tt-row ${r.cur ? "cur" : ""}"><span class="tt-code">${esc(r.code)}</span><span class="tt-name"><b>${esc(r.title)}</b>${r.cur ? "<small>now showing</small>" : ""}</span><span class="tt-len num">${esc(r.len)}</span>
         <button class="tt-play" data-a="show" data-kind="${r.kind}" data-name="${esc(r.name)}" aria-label="Play ${esc(r.title)}" ${state.busy[id] || r.cur ? "disabled" : ""}>${ic("play", "xs")}${r.cur ? "On" : "Play"}</button></li>`).join("")}</ol></section>`;
+  }
+
+  /* Effects: every effect the board reports holding, with its live preview,
+     what it is, and Play or Tune. Codes match Play's timetable (F1, F2…). An
+     effect runs on the board itself, so playing one never writes flash. */
+  function effectsHTML(id) {
+    if (!panelOf(id).fx) return nowHTML(id);
+    const fx = showsOf(id).filter((s) => s.kind === "fx");
+    const sub = `Live effects on ${esc(boardName(id))}. They run on the board itself: play one, then tune it.`;
+    let h = pageHead("Effects", "Effects", sub) + sayLine(id);
+    if (!fx.length) return h + `<p class="note">${esc(boardName(id))} has not reported any effects${online(id) ? "" : "; it is offline"}.</p>`;
+    if (fx.length > 8) h += `<label class="search fx-search">${ic("search", "s")}<input type="search" data-in="fxq" value="${esc(S.q)}" placeholder="Search ${fx.length} effects" aria-label="Search effects"></label>`;
+    return h + `<div id="fxgridwrap">${fxGrid(id)}</div>`;
+  }
+  function fxGrid(id) {
+    const fx = showsOf(id).filter((s) => s.kind === "fx"), busy = state.busy[id], q = S.q.trim().toLowerCase();
+    const cards = fx.map((s, i) => ({ s, code: "F" + (i + 1) })).filter(({ s }) => !q || (s.name + " " + (s.doc || "")).toLowerCase().includes(q));
+    cards.sort((a, b) => (b.s.current ? 1 : 0) - (a.s.current ? 1 : 0));
+    return `<ul class="fxgrid">${cards.map(({ s, code }) => {
+      const knobs = Object.keys((state.fx[s.name] || {}).knobs || {}).length;
+      const doc = String(s.doc || (state.fx[s.name] || {}).doc || "").replace(/^[^:]{1,40}:\s*/, "");
+      return `<li class="fxcard ${s.current ? "cur" : ""}">
+        <div class="fx-pic">${art(`/fx/${enc(s.name)}/preview.gif`, s.name, "1 / 1", "pix")}<span class="tt-code">${code}</span>${s.current ? `<span class="stamp go">Now showing</span>` : ""}</div>
+        <div class="fx-body"><b class="fx-name">${esc(s.name)}</b><p class="fx-doc">${esc(doc)}</p>
+          <div class="fx-row"><span class="lbl num">${knobs ? plural(knobs, "knob") : "no knobs"}</span>
+          ${s.current
+            ? (knobs ? `<button class="btn" data-a="tune" data-kind="fx" data-name="${esc(s.name)}">${ic("tune", "s")}Tune</button>` : "")
+            : `<button class="btn solid" data-a="show" data-kind="fx" data-name="${esc(s.name)}" aria-label="Play ${esc(s.name)}" ${busy ? "disabled" : ""}>${ic("play", "xs")}Play</button>`}</div></div></li>`;
+    }).join("")}</ul>${cards.length ? "" : `<p class="note">No effect matches "${esc(S.q)}".</p>`}`;
   }
 
   /* A preset belongs on Play only when it plays without a flash write. */
@@ -6132,6 +6184,7 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
     const t = e.target, k = t.dataset && t.dataset.in, sh = S.sheet;
     if ((k === "rn-min" || k === "rn-max") && rndForm()) rndForm()[k.slice(3)] = t.value;
     if (k === "libq") { S.q = t.value; $("libgrid").innerHTML = libGrid(S.board); }
+    if (k === "fxq") { S.q = t.value; $("fxgridwrap").innerHTML = fxGrid(S.board); }
     if (k === "pickq") { const q = t.value.trim().toLowerCase(); qsa("#sheet .prow-wrap").forEach((r) => { r.hidden = !!q && !r.dataset.t.includes(q); }); }
     if (k === "ename" && state.draft) {
       state.draft.name = t.value;
