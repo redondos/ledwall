@@ -1025,9 +1025,11 @@ body[data-board="m4"] .lmain .art { height: 46px; }
 .fxgrid { list-style: none; margin: 18px 0 0; padding: 0; display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); }
 .fxcard { display: grid; grid-template-rows: auto 1fr; min-width: 0; border-radius: var(--r-card); background: var(--board); color: var(--board-ink, #F4F1E8); overflow: hidden; }
 .fxcard.cur { box-shadow: 0 0 0 3px var(--sign, var(--accent)); }
+.fxcard.streamed .tt-code { background: transparent; box-shadow: inset 0 0 0 1.5px var(--board-ink-2, #ADA99E); }
+#fxgridwrap > .shelf:first-child .shelf-head { margin-top: 22px; }
 .fx-pic { position: relative; background: #000; }
 .fx-pic .art { width: 100%; border-radius: 0; image-rendering: pixelated; }
-.fx-pic .tt-code { position: absolute; left: 10px; top: 10px; }
+.fx-pic .tt-code { position: absolute; left: 10px; top: 10px; width: auto; min-width: 32px; padding: 0 7px; }
 .fx-pic .stamp { position: absolute; right: 10px; top: 10px; }
 .fx-body { display: grid; gap: 6px; padding: 12px 14px 14px; align-content: start; }
 .fx-name { font: 800 19px/1.1 var(--display); font-stretch: 72%; letter-spacing: .02em; text-transform: uppercase; }
@@ -1038,6 +1040,7 @@ body[data-board="m4"] .lmain .art { height: 46px; }
   .fxgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .fx-body { padding: 10px 10px 12px; gap: 4px; }
   .fx-name { font-size: 16px; overflow-wrap: anywhere; }
+  #fxgridwrap .shelf-head .sub { flex-basis: 100%; }
   .fx-doc { font-size: 12.5px; -webkit-line-clamp: 2; }
   .fx-row { flex-direction: column; align-items: stretch; gap: 8px; }
   .fx-row .btn { width: 100%; }
@@ -2904,33 +2907,54 @@ input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--bad) !important; 
         <button class="tt-play" data-a="show" data-kind="${r.kind}" data-name="${esc(r.name)}" aria-label="Play ${esc(r.title)}" ${state.busy[id] || r.cur ? "disabled" : ""}>${ic("play", "xs")}${r.cur ? "On" : "Play"}</button></li>`).join("")}</ol></section>`;
   }
 
-  /* Effects: every effect the board reports holding, with its live preview,
-     what it is, and Play or Tune. Codes match Play's timetable (F1, F2…). An
-     effect runs on the board itself, so playing one never writes flash. */
+  /* Effects, in two places they can run. On the board: what the board
+     reports holding, run by its own engine (smoothest, works with the server
+     down). Streamed from the server: live scripts, and library effects the
+     board does not hold, rendered on the server and sent as frames (needs
+     the panel's frame port). Neither writes flash, so guests get both. */
   function effectsHTML(id) {
     if (!panelOf(id).fx) return nowHTML(id);
-    const fx = showsOf(id).filter((s) => s.kind === "fx");
-    const sub = `Live effects on ${esc(boardName(id))}. They run on the board itself: play one, then tune it.`;
+    const n = fxItems(id), total = n.board.length + n.streamed.length;
+    const sub = `What ${esc(boardName(id))} can run. Play one, then tune it.`;
     let h = pageHead("Effects", "Effects", sub) + sayLine(id);
-    if (!fx.length) return h + `<p class="note">${esc(boardName(id))} has not reported any effects${online(id) ? "" : "; it is offline"}.</p>`;
-    if (fx.length > 8) h += `<label class="search fx-search">${ic("search", "s")}<input type="search" data-in="fxq" value="${esc(S.q)}" placeholder="Search ${fx.length} effects" aria-label="Search effects"></label>`;
+    if (total > 8) h += `<label class="search fx-search">${ic("search", "s")}<input type="search" data-in="fxq" value="${esc(S.q)}" placeholder="Search ${total} effects" aria-label="Search effects"></label>`;
     return h + `<div id="fxgridwrap">${fxGrid(id)}</div>`;
   }
+  function fxItems(id) {
+    const p = panelOf(id), shows = showsOf(id).filter((s) => s.kind === "fx"), held = new Set(shows.map((s) => s.name));
+    const board = shows.map((s, i) => ({ kind: "fx", name: s.name, title: s.name, code: "F" + (i + 1), cur: !!s.current,
+      doc: s.doc || (state.fx[s.name] || {}).doc || "", thumb: `/fx/${enc(s.name)}/preview.gif` }));
+    const streamed = !p.stream ? [] : state.scripts.map((sc) => ({ kind: "live", name: sc.id, title: sc.id, doc: sc.doc || "", what: "live script" }))
+      .concat(Object.keys(state.fx || {}).sort().filter((nm) => !held.has(nm)).map((nm) => ({ kind: "stream", name: "fx:" + nm, title: nm, doc: state.fx[nm].doc || "", what: "effect" })))
+      .map((it, i) => Object.assign(it, { code: "S" + (i + 1), cur: isShowing(id, it.kind, it.name), thumb: thumbFor(id, it) }));
+    return { board, streamed };
+  }
+  function fxCards(id, items) {
+    const busy = state.busy[id];
+    return `<ul class="fxgrid">${items.map((it) => {
+      const knobs = knobSpecs(id, it).length, doc = String(it.doc).replace(/^[^:]{1,40}:\s*/, "");
+      return `<li class="fxcard ${it.cur ? "cur" : ""} ${it.kind === "fx" ? "" : "streamed"}">
+        <div class="fx-pic">${art(it.thumb, it.title, "1 / 1", "pix")}<span class="tt-code">${esc(it.code)}</span>${it.cur ? `<span class="stamp go">Now showing</span>` : ""}</div>
+        <div class="fx-body"><b class="fx-name">${esc(it.title)}</b><p class="fx-doc">${esc(doc)}</p>
+          <div class="fx-row"><span class="lbl num">${it.what ? esc(it.what) + " · " : ""}${knobs ? plural(knobs, "knob") : "no knobs"}</span>
+          ${it.cur
+            ? (knobs ? `<button class="btn" data-a="tune" data-kind="${it.kind}" data-name="${esc(it.name)}">${ic("tune", "s")}Tune</button>` : "")
+            : `<button class="btn solid" data-a="show" data-kind="${it.kind}" data-name="${esc(it.name)}" aria-label="Play ${esc(it.title)}" ${busy ? "disabled" : ""}>${ic("play", "xs")}Play</button>`}</div></div></li>`;
+    }).join("")}</ul>`;
+  }
   function fxGrid(id) {
-    const fx = showsOf(id).filter((s) => s.kind === "fx"), busy = state.busy[id], q = S.q.trim().toLowerCase();
-    const cards = fx.map((s, i) => ({ s, code: "F" + (i + 1) })).filter(({ s }) => !q || (s.name + " " + (s.doc || "")).toLowerCase().includes(q));
-    cards.sort((a, b) => (b.s.current ? 1 : 0) - (a.s.current ? 1 : 0));
-    return `<ul class="fxgrid">${cards.map(({ s, code }) => {
-      const knobs = Object.keys((state.fx[s.name] || {}).knobs || {}).length;
-      const doc = String(s.doc || (state.fx[s.name] || {}).doc || "").replace(/^[^:]{1,40}:\s*/, "");
-      return `<li class="fxcard ${s.current ? "cur" : ""}">
-        <div class="fx-pic">${art(`/fx/${enc(s.name)}/preview.gif`, s.name, "1 / 1", "pix")}<span class="tt-code">${code}</span>${s.current ? `<span class="stamp go">Now showing</span>` : ""}</div>
-        <div class="fx-body"><b class="fx-name">${esc(s.name)}</b><p class="fx-doc">${esc(doc)}</p>
-          <div class="fx-row"><span class="lbl num">${knobs ? plural(knobs, "knob") : "no knobs"}</span>
-          ${s.current
-            ? (knobs ? `<button class="btn" data-a="tune" data-kind="fx" data-name="${esc(s.name)}">${ic("tune", "s")}Tune</button>` : "")
-            : `<button class="btn solid" data-a="show" data-kind="fx" data-name="${esc(s.name)}" aria-label="Play ${esc(s.name)}" ${busy ? "disabled" : ""}>${ic("play", "xs")}Play</button>`}</div></div></li>`;
-    }).join("")}</ul>${cards.length ? "" : `<p class="note">No effect matches "${esc(S.q)}".</p>`}`;
+    const p = panelOf(id), q = S.q.trim().toLowerCase(), n = fxItems(id);
+    const hit = (it) => !q || (it.title + " " + it.doc).toLowerCase().includes(q);
+    const cur1 = (a, b) => (b.cur ? 1 : 0) - (a.cur ? 1 : 0);
+    const board = n.board.filter(hit).sort(cur1), streamed = n.streamed.filter(hit).sort(cur1);
+    let h = `<section class="shelf"><div class="shelf-head"><h2>On the board</h2><span class="sub">${ic("bolt", "xs")} runs on ${esc(boardName(id))} itself · smoothest, works with the server down</span></div>`
+      + (board.length ? fxCards(id, board) : `<p class="note">${q ? `No effect on the board matches "${esc(S.q)}".` : `${esc(boardName(id))} has not reported any effects${online(id) ? "" : "; it is offline"}.`}</p>`) + `</section>`;
+    if (!p.stream) {
+      if (isOwner()) h += `<section class="shelf"><div class="shelf-head"><h2>Streamed from the server</h2></div><p class="note">The server has no frame port for ${esc(boardName(id))} (<code>STREAM_HOST_${esc(id.toUpperCase())}</code>), so nothing can stream to it. Set it to the board's address to add the server's library here.</p></section>`;
+      return h;
+    }
+    return h + `<section class="shelf"><div class="shelf-head"><h2>Streamed from the server</h2><span class="sub">${ic("live", "xs")} rendered on the server and sent over Wi-Fi · the bigger library, needs the server running</span></div>`
+      + (streamed.length ? fxCards(id, streamed) : `<p class="note">${q ? `Nothing streamed matches "${esc(S.q)}".` : "The server's library has nothing this board does not already hold."}</p>`) + `</section>`;
   }
 
   /* A preset belongs on Play only when it plays without a flash write. */
