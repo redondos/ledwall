@@ -111,6 +111,21 @@ auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
 | [`fx/README.md`](fx/README.md), [`live/README.md`](live/README.md) | Authoring contracts for effects and live scripts |
 | [`docs/operations/`](docs/operations/) | Incident post-mortems |
 
+## CI and releases
+
+`.github/workflows/test.yml` runs pyflakes and pytest on every pull request
+and every push to `main`; `release.yml` builds and pushes the server image
+when the owner pushes a `vX.Y.Z` tag. Required secrets and settings are in
+[docs/configuration.md](docs/configuration.md).
+
+**Security.** Pull requests, including those from forks, run only on
+GitHub-hosted `ubuntu-latest` runners and never on the self-hosted runners;
+the workflows never use `pull_request_target`. Self-hosted runners serve only
+owner-only events (pushes to `main`, release tags) in this repository.
+Maintainers: enable *Settings → Actions → General → Require approval for all
+external contributors*, and keep registry addresses in repository **secrets**,
+never in plain variables, which public run logs print unmasked.
+
 ## Firmware
 
 The CircuitPython `.uf2` images are not in the repo. Download the versions

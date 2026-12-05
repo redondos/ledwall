@@ -27,7 +27,8 @@ podman run --rm -p 8080:8080 led-visualsgen:dev
 ```
 
 Every PR runs the same `pytest` and `pyflakes` (`.github/workflows/test.yml`)
-on the cluster's `ledwall-ci` runners. Merge when it is green.
+on GitHub-hosted runners; pushes to `main` rerun it on the self-hosted
+`ledwall-ci` pool. Merge when it is green.
 
 ### 2. Cut the release
 
@@ -48,8 +49,8 @@ on the cluster's `ledwall-ci` runners. Merge when it is green.
    - refuses a version already in the registry;
    - reruns the tests on the tagged commit;
    - builds the image natively on the `ledwall-build` runners (buildah);
-   - pushes `registry.example.home/led-visualsgen:0.22.1` and writes the
-     digest to the run summary.
+   - pushes `led-visualsgen:0.22.1` to the registry in the repository secret
+     `LEDWALL_PUSH_REGISTRY` and writes the digest to the run summary.
 4. Deploy from the gitops repo: bump the tag in
    `argocd/visuals/led-visualsgen/values/microk8s.yaml` and the chart's
    `values.yaml`/`appVersion` (plus the chart `version`), and open a PR.
@@ -61,8 +62,10 @@ to the next one.
 
 ### Registry addresses
 
-The runners push to `registry.example.internal:5000` over plain
-HTTP. Workloads always *pull* by `registry.example.home`: both names front
+The runners push to the registry named by the repository **secret**
+`LEDWALL_PUSH_REGISTRY` (host[:port], e.g. `registry.example.internal:5000`)
+over plain HTTP; the workflow masks it in logs. See
+[configuration](configuration.md). Workloads always *pull* by `registry.example.home`: both names front
 the same storage, and containerd on the node cannot resolve cluster DNS (see
 the gitops repo's `docs/infrastructure/docker-registry.md`).
 

@@ -1,15 +1,20 @@
 # Cuts a release: pushing tag vX.Y.Z builds the led-visualsgen image from that
-# commit and pushes it as registry.example.home/led-visualsgen:X.Y.Z.
+# commit and pushes it to the deployment's registry as led-visualsgen:X.Y.Z.
 # Nothing builds on a branch push; see docs/visualsgen-deploy.md "Release".
 #
 # The tag must equal `v` + ledwall.__version__ (the version the server
 # reports in its Server header), and an existing image tag is never
 # overwritten: a published X.Y.Z means one set of bytes.
 #
-# Pools (homelab argocd/arc-runners/):
+# Only the owner can push tags, and every job runs on self-hosted runners in
+# the canonical repository only:
 #   ledwall-ci     preflight + tests, locked down like every other runner
-#   ledwall-build  the image only: root with the capabilities buildah needs
-#                  (the fleet-builder recipe), so nothing from a PR runs there
+#   ledwall-build  the image only: root with the capabilities buildah needs,
+#                  so nothing from a PR runs there
+#
+# The push registry (host[:port], reached over plain HTTP from the runners)
+# is the repository secret LEDWALL_PUSH_REGISTRY, never a plain variable:
+# public run logs print vars unmasked. See docs/configuration.md.
 name: release
 
 on:
@@ -24,17 +29,17 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Push over the in-cluster Service (plain HTTP). The node pulls the same
-  # storage as registry.example.home, which runners cannot reach.
-  PUSH_REGISTRY: docker-registry.tools.svc.cluster.local:5000
   IMAGE: led-visualsgen
 
 jobs:
   preflight:
+    if: github.repository == 'redondos/ledwall'
     runs-on: ledwall-ci
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
+    env:
+      PUSH_REGISTRY: ${{ secrets.LEDWALL_PUSH_REGISTRY }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
 
@@ -52,6 +57,11 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          if [ -z "${PUSH_REGISTRY}" ]; then
+            echo "::error::repository secret LEDWALL_PUSH_REGISTRY is not set"
+            exit 1
+          fi
+          echo "::add-mask::${PUSH_REGISTRY}"
           code=$(curl -s -o /dev/null -w '%{http_code}' -I \
             -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
             "http://${PUSH_REGISTRY}/v2/${IMAGE}/manifests/${VERSION}")
@@ -71,11 +81,14 @@ jobs:
     timeout-minutes: 30
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
+      PUSH_REGISTRY: ${{ secrets.LEDWALL_PUSH_REGISTRY }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
 
-      # The runner runs as root on this pool only so buildah can unpack
-      # layers; see homelab docs/infrastructure/arc-self-hosted-runners.md.
+      - name: Mask the registry
+        run: echo "::add-mask::${PUSH_REGISTRY}"
+
+      # The runner runs as root on this pool only so buildah can unpack layers.
       - name: Install buildah
         run: |
           apt-get update -q
@@ -96,11 +109,10 @@ jobs:
           buildah push --storage-driver vfs --tls-verify=false \
             --digestfile /tmp/digest "${PUSH_REGISTRY}/${IMAGE}:${VERSION}"
           {
-            echo "### registry.example.home/${IMAGE}:${VERSION}"
+            echo "### ${IMAGE}:${VERSION}"
             echo
             echo "- digest \`$(cat /tmp/digest)\`"
             echo "- commit \`${GITHUB_SHA}\`"
             echo
-            echo "Pin it in homelab: argocd/visuals/led-visualsgen/values/microk8s.yaml"
-            echo "and the chart's values.yaml/appVersion."
+            echo "Pin this version in the deployment's Helm values and the chart's appVersion."
           } >> "$GITHUB_STEP_SUMMARY"

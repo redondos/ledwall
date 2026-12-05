@@ -1,10 +1,18 @@
 # Checks every PR and every push to main; release.yml calls it again on a tag
 # so an image is only ever built from a commit that passes.
 #
-# Runs on the self-hosted `ledwall-ci` ARC pool in the microk8s cluster
-# (homelab argocd/arc-runners/ledwall-ci/): uid 1001, no added
-# capabilities, public internet plus the in-cluster registry only. Nothing
-# is installed with sudo; uv goes to ~/.local/bin and brings its own Python.
+# Hybrid runners:
+#   - pull_request (forks included) runs on GitHub-hosted ubuntu-latest and
+#     never reaches self-hosted hardware. Never switch this workflow to
+#     pull_request_target.
+#   - push to main and the release call (owner-only events) run on the
+#     self-hosted `ledwall-ci` pool, but only in the canonical repository; a
+#     fork's own pushes fall back to ubuntu-latest instead of queueing for a
+#     runner it does not have. The pool runs as uid 1001 with no added
+#     capabilities; nothing is installed with sudo, uv goes to ~/.local/bin
+#     and brings its own Python.
+# The suite needs only the public internet (uv, PyPI) and loopback, so both
+# runner kinds run the same steps.
 name: test
 
 on:
@@ -18,12 +26,12 @@ permissions:
 
 jobs:
   test:
-    runs-on: ledwall-ci
+    runs-on: ${{ (github.event_name != 'pull_request' && github.repository == 'redondos/ledwall') && 'ledwall-ci' || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       UV_VERSION: "0.13.1"
     steps:
-      # Third-party actions are pinned by full commit SHA, as in homelab.
+      # Third-party actions are pinned by full commit SHA.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
 
       - name: Install uv
