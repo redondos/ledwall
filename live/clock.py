@@ -5,24 +5,39 @@ nothing written to flash — which is exactly why a clock is allowed here and
 never as a baked GIF. The wash is warm at dawn, cold blue at night; the
 digits are the panel's own 64 px width, two rows on a square panel.
 """
+import os
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 FPS = 2  # the seconds colon blinks; nothing else moves faster
 
-TZ_OFFSET_H = 2.0  # hours east of UTC (home summer); the pod runs on UTC
+TZ_OFFSET_H = 0.0  # extra hours on top of the zone below; the pod runs on UTC
 BRIGHT = 180  # peak channel value of the digits
 SECONDS = 1  # 1 = show seconds (HH:MM:SS, smaller digits), 0 = HH:MM
 WASH = 0.25  # strength of the background wash, 0 = black behind the digits
 
 KNOBS = {
-    "TZ_OFFSET_H": (-12.0, 14.0, 0.5, "frame", "hours east of UTC"),
+    "TZ_OFFSET_H": (-12.0, 14.0, 0.5, "frame", "extra hours on top of the configured time zone"),
     "BRIGHT": (40, 255, 5, "frame", "digit brightness"),
     "SECONDS": (0, 1, 1, "frame", "show seconds too"),
     "WASH": (0.0, 1.0, 0.05, "frame", "colour wash behind the digits"),
 }
+
+
+def _zone():
+    """$LEDWALL_TZ, an IANA name (e.g. Europe/Madrid), so DST follows the
+    calendar; unset or unknown is UTC."""
+    try:
+        return ZoneInfo(os.environ.get("LEDWALL_TZ") or "UTC")
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("UTC")
+
+
+ZONE = _zone()
 
 
 def _font(size):
@@ -64,7 +79,9 @@ class Clock:
         return px * WASH
 
     def frame(self, t):
-        now = time.time() + TZ_OFFSET_H * 3600.0
+        now = time.time()
+        now += (datetime.fromtimestamp(now, ZONE).utcoffset().total_seconds()
+                + TZ_OFFSET_H * 3600.0)
         tm = time.gmtime(now)
         hour = tm.tm_hour + tm.tm_min / 60.0
         px = self.wash(hour)
