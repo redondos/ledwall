@@ -1,8 +1,8 @@
 #!/bin/sh
 # TouchDesigner -> S3 panel, 64x64 native, OPC on the default port 7890.
 #
-#   ./examples/touchdesigner-s3.sh                  # the S3 at its usual address
-#   S3_HOST=198.51.100.42 ./examples/touchdesigner-s3.sh
+#   ./examples/touchdesigner-s3.sh                  # the S3 by its mDNS name
+#   S3_HOST=192.0.2.42 ./examples/touchdesigner-s3.sh
 #
 # TD side (already wired in integrations/touchdesigner/Example.toe): /project1/opc_out is a
 # Text DAT synced to ../integrations/td/opc_out.py with SOURCE='banana64/matrix_out', and
@@ -30,7 +30,7 @@
 #     clears it, so Ctrl-C and rerun this script. The bridge reconnects on a
 #     broken pipe but NOT on sustained under-delivery, so nothing will say so.
 #
-# Is the panel even up?  nc -z "${S3_HOST:-198.51.100.195}" 5001
+# Is the panel even up?  nc -z "${S3_HOST:-matrixportal-s3.local}" 5001
 
 cd "$(dirname "$0")/.." || exit 1
-exec ./run-bridge.sh --panel 64x64 --tcp "${S3_HOST:-198.51.100.195}"
+exec ./run-bridge.sh --panel 64x64 --tcp "${S3_HOST:-matrixportal-s3.local}"

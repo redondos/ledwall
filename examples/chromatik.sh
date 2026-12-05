@@ -1,1 +1,1 @@
-./run-bridge.sh --panel 64x64 --tcp 198.51.100.195 --opc-port 7891
+./run-bridge.sh --panel 64x64 --tcp "${S3_HOST:-matrixportal-s3.local}" --opc-port 7891

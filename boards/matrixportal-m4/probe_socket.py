@@ -30,7 +30,9 @@ import digitalio
 import adafruit_connection_manager
 from adafruit_esp32spi import adafruit_esp32spi
 
-BASE = os.getenv("MATRIX_LED_SERVER") or "http://192.0.2.159:8080"
+BASE = os.getenv("MATRIX_LED_SERVER")
+if not BASE:
+    raise RuntimeError("set MATRIX_LED_SERVER in settings.toml")
 _hp = BASE.split("//", 1)[-1].split("/", 1)[0]
 HOST, PORT = (_hp.split(":", 1)[0], int(_hp.split(":", 1)[1])) \
     if ":" in _hp else (_hp, 80)
