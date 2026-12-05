@@ -199,7 +199,7 @@ Landed in this change:
 - `status.gif_error` on the server, ready for a firmware that sends
   `X-Gif-Error`.
 
-Still open (TODO.md):
+Still open (backlog item):
 
 - **15: a crash at import must reach `boot.py`'s rollback without hands.**
 - **16: re-offer pending slots** after a lost `pull`.

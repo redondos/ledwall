@@ -78,7 +78,7 @@ shows a **black panel with a white bottom-row progress bar** for as long as the
 transfer takes — a few seconds for a large loop over ESP32-SPI. That is
 deliberate: black+bar
 reads as "loading" where a frozen frame read as "hung", and a visible transfer
-is one nobody unplugs mid-write (see the incident in `HANDOFF.md`). The bar
+is one nobody unplugs mid-write (a flash-corruption incident taught that). The bar
 only ever appears once a `200` body has started — `304`s and connection
 failures never touch the display — and if a transfer dies, the previous loop
 (or the splash, if the flash holds nothing playable) takes the panel back.

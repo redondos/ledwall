@@ -35,8 +35,9 @@ Chromatik project are unchanged. The S3 has parallel assets:
    boards/matrixportal-s3/deploy.sh firmware
    ```
 
-   This installs the repo-pinned
-   `firmware/adafruit-circuitpython-adafruit_matrixportal_s3-en_US-10.3.0.uf2`.
+   This installs the pinned
+   `firmware/adafruit-circuitpython-adafruit_matrixportal_s3-en_US-10.3.0.uf2`
+   (not in the repo: download it first, see `firmware/README.md`).
    If `MATRXS3BOOT` never appears, some S3 boards shipped without TinyUF2; use
    Adafruit's
    [factory-reset/bootloader repair](https://learn.adafruit.com/adafruit-matrixportal-s3/factory-reset#factory-reset-and-bootloader-repair-3107941)

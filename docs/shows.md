@@ -298,7 +298,7 @@ curl -X POST $S/schedules/<id>/run       # do it now, as the clock would
   deleted from under it. `GET /p/<panel>/status` carries
   `schedule.next` — the next thing the clock will do to that board.
 
-This covers "auto-dark on a schedule" (`TODO.md` §0d.2): off in the small
+This covers "auto-dark on a schedule" (a backlog item): off in the small
 hours, a dim scene in the evening, and dimming by hour are all rules.
 
 ### Brightness: a board-wide dimmer, only when asked (0.27.0)
@@ -433,8 +433,8 @@ removed that. Why:
 
 Limits to know: S3 only (the M4 has no frame port); the pod needs its
 Multus leg onto the boards' WiFi (homelab `values/microk8s.yaml`,
-`STREAM_HOST_S3`); the board takes ~8 fps on today's WiFi path (§0b in
-`TODO.md`), so design for ambient motion, not video; the pod has no
+`STREAM_HOST_S3`); the board takes ~8 fps on today's WiFi path (a known
+backlog item), so design for ambient motion, not video; the pod has no
 internet — data reaches a script only through knobs, which is deliberate
 (hermes is the thing with the internet, and it pushes).
 

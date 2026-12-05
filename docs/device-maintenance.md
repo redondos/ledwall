@@ -182,7 +182,7 @@
 The first two were brought current 2026-08-25 (from `v1.23.1-adafruit.1` and
 9.2.8; MATRIXBOOT is reachable hands-free via
 `microcontroller.on_next_reset(microcontroller.RunMode.UF2)` + `reset()`).
-Rollback set: the 9.2.8 UF2 in `../firmware/`, the 9.x bundle in
+Rollback set: the 9.2.8 UF2 in `../firmware/` (downloaded, see `firmware/README.md`), the 9.x bundle in
 `../bundles/`, and `../backups/CIRCUITPY-20260825-pre10x/` — the
 byte-verified pre-upgrade tree, old bootloader string included. 10.2.1
 freezes the whole client stack, so `/lib` is empty — pinning notes in

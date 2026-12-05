@@ -111,9 +111,15 @@ auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
 | [`fx/README.md`](fx/README.md), [`live/README.md`](live/README.md) | Authoring contracts for effects and live scripts |
 | [`docs/operations/`](docs/operations/) | Incident post-mortems |
 
-## Pending work — see `TODO.md`
+## Firmware
 
-`TODO.md` is the canonical list. Do not duplicate its detail here.
+The CircuitPython `.uf2` images are not in the repo. Download the versions
+listed in [`firmware/README.md`](firmware/README.md) from
+[circuitpython.org](https://circuitpython.org/downloads) into `firmware/`.
+
+## Pending work
+
+Open work is tracked in the repository's GitHub issues.
 
 **Both boards run this repo's firmware.** The `stream_service()` fix reached
 the M4 on 2026-10-25, the first time the board was attached since it landed

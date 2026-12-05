@@ -211,7 +211,7 @@ Streaming is the flash-free path; this subsection exists only for playback with
 no Mac attached at all. It writes to the device's flash, so it fights the
 [flash-wear budget](server-mode.md#flash-wear--the-pattern-to-avoid) and the ~1.34 MB
 capacity, and every re-bake is another erase cycle on a board that has already
-had one [flash-corruption incident](../HANDOFF.md). Prefer `--video`.
+had one flash-corruption incident. Prefer `--video`.
 
 ```sh
 uv run ledwall --video clip.mp4 --video-fit cover --video-punch \

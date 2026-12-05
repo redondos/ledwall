@@ -31,6 +31,7 @@ case "$MODE" in
   firmware)
     BOOT=${MATRIXS3BOOT:-/Volumes/MATRXS3BOOT}
     UF2="$ROOT/firmware/adafruit-circuitpython-adafruit_matrixportal_s3-en_US-10.3.0.uf2"
+    [ -f "$UF2" ] || { echo "error: $UF2 is missing; download it (firmware/README.md)" >&2; exit 1; }
     [ -d "$BOOT" ] || {
       echo "error: $BOOT is not mounted; double-press RESET while the status LED is purple" >&2
       exit 1
