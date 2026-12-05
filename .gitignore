@@ -40,3 +40,18 @@ matrix-stream/touchdesigner/Backup/
 # builds its own copy; see visualsgen/Dockerfile) and the cached compiler.
 boards/matrixportal-m4/m4app.mpy
 .cache/
+
+# Private working notes and agent/tool state: kept on the owner's disk, never
+# published. AGENTS.md matches at every level.
+AGENTS.md
+HANDOFF.md
+TODO.md
+PRODUCT.md
+DESIGN.md
+.impeccable/
+.omo/
+*.local.*
+
+# CircuitPython firmware images: download them from circuitpython.org (see
+# firmware/README.md); they are large binaries and not ours to redistribute.
+firmware/*.uf2
