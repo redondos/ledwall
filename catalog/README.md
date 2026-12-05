@@ -59,6 +59,6 @@ colours and the server accepted it. Treat <=64 as a quality target for the panel
   (`embedded null character in path`). Use `write_file` + `execute_code` with
   `subprocess.run([...])`.
 - **`write_file` is confined to `/opt/data`** — `/tmp` is denied.
-- **Container clock is UTC**; the user is UTC-6 (NYC).
+- **Container clock is UTC**; `ledp` dates new entries in `$LEDWALL_TZ` (IANA name, default UTC).
 - **The device polls every ~45 s** — a restore is not instant, and the server
   accepting it does not prove the wall changed.

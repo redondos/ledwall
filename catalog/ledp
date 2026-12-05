@@ -14,13 +14,23 @@ import os
 import subprocess
 import sys
 import datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 REG = os.path.join(ROOT, "registry.json")
-# $VISUALS_API is the source of truth. Fall back to the known in-cluster service
-# address only when the var is absent (e.g. non-login shells, subprocess envs).
-_FALLBACK_API = "http://led-visualsgen.visuals.svc.cluster.local:8080"
+# $VISUALS_API is the source of truth (the deployment sets it to the server's
+# in-cluster address); a local server is the fallback when it is absent.
+_FALLBACK_API = "http://localhost:8080"
 API = (os.environ.get("VISUALS_API") or _FALLBACK_API).rstrip("/")
+
+
+def local_zone():
+    """$LEDWALL_TZ (an IANA name): whose calendar day a new entry is dated by.
+    The container clock is UTC; unset or unknown stays UTC."""
+    try:
+        return ZoneInfo(os.environ.get("LEDWALL_TZ") or "UTC")
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("UTC")
 
 
 def load():
@@ -197,9 +207,7 @@ def cmd_save(pid, name):
         "kind": "custom",
         "gif": f"gifs/{pid}.gif",
         "source": None,
-        # container clock is UTC; the user is in America/New_York (UTC-6)
-        "created": (datetime.datetime.now(datetime.timezone.utc)
-                    - datetime.timedelta(hours=6)).date().isoformat(),
+        "created": datetime.datetime.now(local_zone()).date().isoformat(),
         "etag": clean_etag(st.get("etag")),
         "bytes": os.path.getsize(dest),
         "frames": frames,
