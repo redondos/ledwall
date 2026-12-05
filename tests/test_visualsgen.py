@@ -1449,15 +1449,15 @@ def test_info_records_the_writes_keeps_the_author_apart_and_forgets_on_delete(se
 
     # what the author says is stored apart from what the server saw; null clears one field
     st, _, info = jcall(server, "PUT", "/info/catalog/info-comet",
-                        {"agent": "ohmniscient", "model": "opus", "asked_on": "Buzz #visuals",
+                        {"agent": "example-agent", "model": "opus", "asked_on": "chat #visuals",
                          "prompt": "a comet crossing the panel, slowly \u2604"})
     assert st == 200, info
     said = info["declared"]
-    assert said["agent"] == "ohmniscient" and said["prompt"].endswith("\u2604")
+    assert said["agent"] == "example-agent" and said["prompt"].endswith("\u2604")
     assert said["by"]["channel"] == "port-forward" and said["at"]
     assert info["made"]["writes"] == 2      # declaring is not a write of the piece
     said = jcall(server, "PUT", "/info/catalog/info-comet", {"model": None})[2]["declared"]
-    assert "model" not in said and said["agent"] == "ohmniscient"
+    assert "model" not in said and said["agent"] == "example-agent"
     for bad in ({"author": "x"}, {"prompt": "x" * 8001}, {"model": 5}, {}):
         assert jcall(server, "PUT", "/info/catalog/info-comet", bad)[0] == 400, bad
     # clearing every field is the same as never having said anything
@@ -1465,7 +1465,7 @@ def test_info_records_the_writes_keeps_the_author_apart_and_forgets_on_delete(se
                     {"agent": None, "asked_on": None, "prompt": None})[2]
     assert cleared["declared"] is None and cleared["made"]["writes"] == 2
     jcall(server, "PUT", "/info/catalog/info-comet",
-          {"agent": "ohmniscient", "prompt": "a comet crossing the panel, slowly"})
+          {"agent": "example-agent", "prompt": "a comet crossing the panel, slowly"})
 
     # a preset naming it is what makes it an Apple Home input: info says which
     assert jcall(server, "PUT", "/presets/Info%20comet", {"kind": "catalog", "name": "info-comet"})[0] == 200
@@ -1477,7 +1477,7 @@ def test_info_records_the_writes_keeps_the_author_apart_and_forgets_on_delete(se
     # survives a restart
     p2 = server.mod.Provenance(server.presets_path.parent / "provenance.json")
     p2.load()
-    assert p2.get("catalog", "info-comet")["declared"]["agent"] == "ohmniscient"
+    assert p2.get("catalog", "info-comet")["declared"]["agent"] == "example-agent"
 
     # a piece made before records were kept shows its file time instead
     server.mod.Handler.provenance.forget("catalog", "info-comet")
@@ -1521,15 +1521,15 @@ def test_info_links_a_session_only_for_the_namespace_that_is_traced(server, monk
     monkeypatch.setattr(mod, "SESSION_LINKS", mod._session_links(json.dumps(
         {"hermes": "https://langfuse.example/project/p/sessions/{session}"})))
     prov = mod.Handler.provenance
-    hermes = {"channel": "agent", "namespace": "hermes", "label": "ohmniscient"}
-    reader-agent = {"channel": "agent", "namespace": "agent-reader", "label": "reader-agent"}
+    hermes = {"channel": "agent", "namespace": "hermes", "label": "example-agent"}
+    private_agent = {"channel": "agent", "namespace": "agent-reader", "label": "private-agent"}
 
-    prov.declare("catalog", "link-comet", {"agent": "ohmniscient", "session": "20261027_08 a/b"}, hermes)
+    prov.declare("catalog", "link-comet", {"agent": "example-agent", "session": "20261027_08 a/b"}, hermes)
     said = jcall(server, "GET", "/info/catalog/link-comet")[2]["declared"]
     assert said["session_url"] == "https://langfuse.example/project/p/sessions/20261027_08%20a%2Fb"
     # what an author TYPES as its agent does not earn a link; the namespace the
     # server attributed the declaration to does
-    prov.declare("catalog", "link-comet", {"agent": "ohmniscient", "session": "x"}, reader-agent)
+    prov.declare("catalog", "link-comet", {"agent": "example-agent", "session": "x"}, private_agent)
     assert "session_url" not in jcall(server, "GET", "/info/catalog/link-comet")[2]["declared"]
     prov.declare("catalog", "link-comet", {"session": None}, hermes)
     assert "session_url" not in jcall(server, "GET", "/info/catalog/link-comet")[2]["declared"]
@@ -1552,15 +1552,15 @@ def test_caller_of_attributes_a_write_by_reverse_dns(server, monkeypatch):
     mod = server.mod
     names = {"10.1.0.5": "10-1-0-5.hermes-agent.hermes.svc.cluster.local",
              "10.1.0.6": "10-1-0-6.ingress-nginx-controller.ingress.svc.cluster.local",
-             "10.1.0.7": "10-1-0-7.thing.tools.svc.cluster.local"}
+             "10.1.0.7": "10-1-0-7.thing.misc.svc.cluster.local"}
     monkeypatch.setattr(mod, "_ptr", lambda a: (names.get(a), True))
     # Trusted namespaces are deployment config (LEDWALL_CALLER_NAMES); none by default.
     assert mod._caller_names("") == {}
     for raw in ("not json", "[]", '{"hermes": 5}', '{"": "x"}'):
         assert mod._caller_names(raw) == {}, raw
-    monkeypatch.setattr(mod, "CALLER_NAMES", mod._caller_names('{"hermes": "ohmniscient"}'))
+    monkeypatch.setattr(mod, "CALLER_NAMES", mod._caller_names('{"hermes": "example-agent"}'))
     agent = mod.caller_of("10.1.0.5", {"User-Agent": "curl/8.5.0"})
-    assert agent["channel"] == "agent" and agent["agent"] == "ohmniscient"
+    assert agent["channel"] == "agent" and agent["agent"] == "example-agent"
     assert agent["namespace"] == "hermes" and agent["user_agent"] == "curl/8.5.0"
     # through the ingress only the ingress is proven: a Cf-Access header from
     # a LAN client is just a header, and never reaches the record
@@ -3799,7 +3799,7 @@ def test_a_switch_the_m4_answers_with_black_is_reloaded_into_the_slot(server):
     """Out of heap, the M4 saves the requested slot, fails to open it and
     reconnects on black. One reload boots it into the saved slot with a fresh
     heap. Without this the sunset power-on left the M4 dark two evenings
-    running (2026-10-27, 10-28; homelab #1506)."""
+    running (2026-10-27, 10-28; gitops #1506)."""
     first = m4_board(server, "rain")
     out = {}
 
