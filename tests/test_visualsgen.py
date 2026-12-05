@@ -1554,6 +1554,11 @@ def test_caller_of_attributes_a_write_by_reverse_dns(server, monkeypatch):
              "10.1.0.6": "10-1-0-6.ingress-nginx-controller.ingress.svc.cluster.local",
              "10.1.0.7": "10-1-0-7.thing.tools.svc.cluster.local"}
     monkeypatch.setattr(mod, "_ptr", lambda a: (names.get(a), True))
+    # Trusted namespaces are deployment config (LEDWALL_CALLER_NAMES); none by default.
+    assert mod._caller_names("") == {}
+    for raw in ("not json", "[]", '{"hermes": 5}', '{"": "x"}'):
+        assert mod._caller_names(raw) == {}, raw
+    monkeypatch.setattr(mod, "CALLER_NAMES", mod._caller_names('{"hermes": "ohmniscient"}'))
     agent = mod.caller_of("10.1.0.5", {"User-Agent": "curl/8.5.0"})
     assert agent["channel"] == "agent" and agent["agent"] == "ohmniscient"
     assert agent["namespace"] == "hermes" and agent["user_agent"] == "curl/8.5.0"

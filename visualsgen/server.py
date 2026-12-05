@@ -2752,9 +2752,8 @@ INFO_MAX_BYTES = 64 * 1024
 def _session_links(raw: str) -> dict[str, str]:
     """$SESSION_LINKS: where a declared session can be looked at, per namespace.
 
-    JSON, `{"<namespace>": "https://…/{session}"}`; today only hermes, whose
-    sessions are traced metadata-only into its own Langfuse project (homelab
-    #1430). Keyed by the namespace the SERVER attributed the declaration to
+    JSON, `{"<namespace>": "https://…/{session}"}`, e.g. an agent whose
+    sessions are traced metadata-only into a Langfuse project. Keyed by the namespace the SERVER attributed the declaration to
     (caller_of, reverse DNS), never by the `agent` the author typed: only the
     agent whose sessions really are traced there gets a link, and another pod
     cannot point a link at someone else's sessions. The UI just opens the URL;
@@ -2785,9 +2784,29 @@ SESSION_LINKS = _session_links(os.environ.get("SESSION_LINKS", ""))
 # On SIGTERM, how long requests already in flight get before the history is
 # flushed and the process exits (well inside the pod's 30 s grace).
 SHUTDOWN_DRAIN_S = 5.0
-# The namespaces allowed to write here, by the name the owner calls them.
-CALLER_NAMES = {"hermes": "ohmniscient", "agent-b": "Resident B",
-                "agent-reader": "reader-agent", "home-assistant": "Home Assistant"}
+
+
+def _caller_names(raw: str) -> dict[str, str]:
+    """$LEDWALL_CALLER_NAMES: the namespaces allowed to write here, by the name
+    the owner calls them. JSON, `{"<namespace>": "<name>"}`. A namespace listed
+    here is trusted as the owner (caller_of, needs_owner), so unset or
+    malformed means none: only the web sign-in and port-forward remain."""
+    if not raw.strip():
+        return {}
+    try:
+        cfg = json.loads(raw)
+    except ValueError:
+        log("LEDWALL_CALLER_NAMES is not JSON; no trusted namespaces")
+        return {}
+    if not (isinstance(cfg, dict) and all(isinstance(ns, str) and isinstance(name, str)
+                                          and ns and name for ns, name in cfg.items())):
+        log("LEDWALL_CALLER_NAMES wants a JSON object of namespace -> name; "
+            "no trusted namespaces")
+        return {}
+    return cfg
+
+
+CALLER_NAMES = _caller_names(os.environ.get("LEDWALL_CALLER_NAMES", ""))
 _POD_PTR = re.compile(r"[0-9a-f-]+\.([a-z0-9-]+)\.([a-z0-9-]+)\.svc\.cluster\.local\.?")
 # Positive answers live a minute (a pod IP can be reused after a restart);
 # "no such name" half that; a lookup that did not answer is never cached.
