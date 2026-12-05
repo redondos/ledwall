@@ -53,9 +53,9 @@ for the board ([Components](docs/components.md) maps every file).
 ## How it fits together
 
 ```
-live      Chromatik · TouchDesigner · video · patterns ──▶ bridge ──USB / TCP frames──▶ panel   30-50 fps
-server    web UI · home automation · agents · curl ──▶ visualsgen ──held HTTP stream──▶ panel
-offline   GIFs and effects on the board's flash ──▶ panel                (side buttons cycle them)
+live     Chromatik, TouchDesigner, video ──▶ bridge ─USB/TCP─▶ panel
+server   web UI, automations, agents ───▶ visualsgen ─HTTP──▶ panel
+offline  GIFs and effects on flash ─────────────────────▶ panel
 ```
 
 The full picture, with the numbers measured on this hardware, is under
@@ -87,7 +87,9 @@ uv sync --frozen
 **Streaming to an M4 over USB:**
 
 1. Plug in the display (mounts as CIRCUITPY; `code.py`/`boot.py` already deployed).
-2. ```sh
+2. Start the bridge:
+
+   ```sh
    ./run-bridge.sh
    ```
 3. In Chromatik: **File → Open Project → `MatrixPortal.lxp`**, play any pattern.
