@@ -27,7 +27,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ include "ledwall.fullname" . }}
+                name: {{ include "ledwall.fullname" $ }}
                 port:
                   number: {{ $.Values.service.port }}
     {{- end }}
