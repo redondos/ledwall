@@ -1,11 +1,9 @@
 # ledwall
 
-Two HUB75 LED panels on a wall — the Adafruit MatrixPortal M4 (64×32) and
-S3 (64×64) — and everything that puts pictures on them: a Mac bridge, a k8s
-bake server (**visualsgen**) with a web UI, on-board generative effects,
-and the boards' own firmware. Until 2026-10 this lived as `matrix-stream/`
-inside a scratch repo; the name survives in the boards' banner and in the
-`~/Chromatik/Scripts/matrix-stream` link, which Chromatik projects reference.
+**Pixel art, generative effects, video and live data on HUB75 LED matrices**,
+run like an appliance: a web app and HTTP API to choose what plays, schedules
+that follow the clock or the sun, firmware the boards update themselves, and
+panels that keep playing when the network goes away.
 
 <p align="center">
   <img src="docs/screenshots/visuals/disco-ball.gif" width="128" alt="Disco Ball">
@@ -15,10 +13,56 @@ inside a scratch repo; the name survives in the boards' banner and in the
   <img src="docs/screenshots/visuals/summit-city.gif" width="128" alt="Summit City Lights">
   <img src="docs/screenshots/visuals/meteor-shower.gif" width="128" alt="Meteor Shower">
 </p>
-<p align="center"><sub>Six of the catalog's visuals at the S3's 64×64, each pixel drawn as a 4×4 block.</sub></p>
+<p align="center"><sub>Six visuals from the catalog at 64×64, each LED drawn as a 4×4 block.</sub></p>
 
-The visualsgen web UI, here run locally with no boards connected (hence
-"never connected"), with two catalog visuals uploaded to the panels:
+## What it does
+
+- **Streams anything to a panel.** A Python bridge takes frames from
+  [Chromatik](https://chromatik.co), TouchDesigner or any OPC sender, from a
+  video file or a YouTube URL (ffmpeg and yt-dlp), or from built-in test
+  patterns and captions, and pushes them over USB serial or TCP: about
+  50 fps on a 64×32 panel over USB.
+- **Runs generative effects on the board itself.** Reaction-diffusion
+  (Gray-Scott), aurora and ripples run on the microcontroller in CircuitPython
+  with ulab at about 20 fps, with no computer attached. A desktop simulator
+  runs the same effect code in the tests.
+- **Includes a self-hosted server with a web UI** (`visualsgen`). It bakes
+  GIFs, keeps a catalog of visuals, installs them on the boards' flash, and
+  plays shows, nested scenes and schedules by time of day or sunrise and
+  sunset. It is one stdlib Python file and one HTML file with no external
+  assets; CI builds the container image.
+- **Is made to be driven by other software.** Everything the UI does is a
+  plain HTTP call, so home automation, AI agents and `curl` all use the same
+  API. In the author's setup, Home Assistant presents each panel to Apple Home
+  as a TV, and an agent makes and installs new visuals on request. Guests can
+  play things; only the owner can write to flash.
+- **Keeps working offline.** Each board falls back to the GIFs and effects on
+  its flash, cycled with its side buttons. Network faults never stall
+  playback, and the boards pull firmware updates from the server.
+
+## Hardware
+
+Built and run on two Adafruit MatrixPortal boards: the **S3** (ESP32-S3,
+64×64 panel, frames over WiFi/TCP, runs the on-board effects) and the **M4**
+(SAMD51 with an ESP32 co-processor, 64×32 panel, frames over USB). Renderers,
+sinks and server routes all take the panel size as a parameter and are keyed
+by panel id, so another HUB75 size or board is a profile in
+`ledwall/geometry.py` and `PANELS` in `visualsgen/server.py`, plus firmware
+for the board ([Components](docs/components.md) maps every file).
+
+## How it fits together
+
+```
+live      Chromatik · TouchDesigner · video · patterns ──▶ bridge ──USB / TCP frames──▶ panel   30-50 fps
+server    web UI · home automation · agents · curl ──▶ visualsgen ──held HTTP stream──▶ panel
+offline   GIFs and effects on the board's flash ──▶ panel                (side buttons cycle them)
+```
+
+The full picture, with the numbers measured on this hardware, is under
+[Architecture](#architecture).
+
+The web UI, running locally with no boards attached (hence "never
+connected") and two catalog visuals loaded:
 
 <p align="center">
   <img src="docs/screenshots/home-1440x900-dark.png" width="49%" alt="Home: both panels, dark">
@@ -30,16 +74,53 @@ The visualsgen web UI, here run locally with no boards connected (hence
   <img src="docs/screenshots/play-390x844-light.png" width="17%" alt="Play on a phone">
 </p>
 
-Drive the Adafruit Matrix Portal M4 (64×32 HUB75 matrix) from
-[Chromatik](https://chromatik.co) — or anything that speaks OPC — over **USB
-serial** instead of WiFi.
+## Quick start
+
+**The web UI, no hardware needed:**
+
+```sh
+uv sync --frozen
+.venv/bin/python visualsgen/server.py --port 8765 --data-dir /tmp/lw-data
+# then open http://localhost:8765 (loopback counts as the owner)
+```
+
+**Streaming to an M4 over USB:**
+
+1. Plug in the display (mounts as CIRCUITPY; `code.py`/`boot.py` already deployed).
+2. ```sh
+   ./run-bridge.sh
+   ```
+3. In Chromatik: **File → Open Project → `MatrixPortal.lxp`**, play any pattern.
+
+No Chromatik? Standalone test:
+
+```sh
+./run-bridge.sh --test particles --fps 30   # also: fire, plasma, sweep
+./run-bridge.sh --test text --text "LAST CALL" --bg fire
+# text mode: caption blurs in -> holds -> blurs out over a moving background
+# (--bg plasma|sweep|fire|particles); auto-sized static if it fits, marquee if wider.
+```
+
+Video (local file, direct stream URL, or a page URL through yt-dlp):
+
+```sh
+./run-bridge.sh --video ~/Movies/clip.mp4 --video-fit cover --video-punch
+./run-bridge.sh --video 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' \
+                --video-start 120 --video-loop
+```
+
+Useful flags (pass through the launcher): `--port /dev/cu.usbmodemXXX` if
+auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
+
+## Why USB instead of WiFi
+
+The bridge drives the M4 from Chromatik, or anything that speaks OPC, over
+**USB serial**:
 
 ```
 Chromatik ──OPC/TCP (localhost:7890)──▶ ledwall  ──USB CDC serial──▶ MatrixPortal M4
  (any OPC sender)                       (Mac, uv)    4 KB RGB565/frame   (CircuitPython 10.2.1)
 ```
-
-## Why this exists
 
 Two hard constraints killed the obvious "Chromatik → ArtNet → WiFi" path:
 
@@ -83,34 +164,6 @@ arbitration table in [Server mode](docs/server-mode.md#server-mode-k8s) is the a
 
 
 Design notes behind this shape: [docs/architecture.md](docs/architecture.md).
-
-## Quick start
-
-1. Plug in the display (mounts as CIRCUITPY; `code.py`/`boot.py` already deployed).
-2. ```sh
-   ./run-bridge.sh
-   ```
-3. In Chromatik: **File → Open Project → `MatrixPortal.lxp`**, play any pattern.
-
-No Chromatik? Standalone test:
-
-```sh
-./run-bridge.sh --test particles --fps 30   # also: fire, plasma, sweep
-./run-bridge.sh --test text --text "LAST CALL" --bg fire
-# text mode: caption blurs in -> holds -> blurs out over a moving background
-# (--bg plasma|sweep|fire|particles); auto-sized static if it fits, marquee if wider.
-```
-
-Video (local file, direct stream URL, or a page URL through yt-dlp):
-
-```sh
-./run-bridge.sh --video ~/Movies/clip.mp4 --video-fit cover --video-punch
-./run-bridge.sh --video 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' \
-                --video-start 120 --video-loop
-```
-
-Useful flags (pass through the launcher): `--port /dev/cu.usbmodemXXX` if
-auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
 
 ## Documentation
 
@@ -156,9 +209,13 @@ The CircuitPython `.uf2` images are not in the repo. Download the versions
 listed in [`firmware/README.md`](firmware/README.md) from
 [circuitpython.org](https://circuitpython.org/downloads) into `firmware/`.
 
-## Pending work
+## Maintainer notes
 
 Open work is tracked in the repository's GitHub issues.
+
+Until 2026-10 this lived as `matrix-stream/` inside a scratch repo; the name
+survives in the boards' banner and in the `~/Chromatik/Scripts/matrix-stream`
+link, which Chromatik projects reference.
 
 **Both boards run this repo's firmware.** The `stream_service()` fix reached
 the M4 on 2026-10-25, the first time the board was attached since it landed
