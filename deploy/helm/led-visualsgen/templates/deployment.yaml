@@ -94,7 +94,7 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: led-visualsgen-data
+            claimName: {{ .Values.persistence.existingClaim | default "led-visualsgen-data" }}
         {{- with .Values.ownerPassword.existingSecret }}
         # 0440 with the pod's fsGroup: the non-root server can read it.
         - name: owner

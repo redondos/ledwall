@@ -44,6 +44,8 @@ ingress:
 # and schedules. Small (a few MB), but it is the only copy of what you made:
 # back it up, and the claim survives `helm uninstall` by default.
 persistence:
+  # Use a claim you manage yourself instead; the chart then creates none.
+  existingClaim: ""
   storageClass: ""  # cluster default when empty
   size: 100Mi
   annotations:
