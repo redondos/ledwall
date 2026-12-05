@@ -1,5 +1,34 @@
 # USB bridge: wire protocol and performance
 
+## Why USB for the M4
+
+The S3 takes live frames over WiFi (a TCP socket, see
+[MatrixPortal S3](matrixportal-s3.md)). The M4 cannot, so the bridge drives it
+from Chromatik, or anything that speaks OPC, over **USB serial**:
+
+```
+Chromatik ──OPC/TCP (localhost:7890)──▶ ledwall  ──USB CDC serial──▶ MatrixPortal M4
+ (any OPC sender)                       (Mac, uv)    4 KB RGB565/frame   (CircuitPython 10.2.1)
+```
+
+Two hard constraints killed the obvious "Chromatik → ArtNet → WiFi" path:
+
+1. **The M4 can't take network video.** It talks to its ESP32 WiFi
+   co-processor over SPI via `adafruit_esp32spi`. Sustained UDP floods wedge
+   the NINA firmware (documented upstream, e.g. ESP32SPI issue #135); earlier
+   experiments topped out at ~10 Hz polling before timeouts, and Chromatik's
+   40+ fps multi-universe ArtNet crashed it instantly.
+2. **Chromatik's free license caps network output at 1,000 pixels.** The
+   matrix is 2,048. The fixture therefore defaults to **32×16 = 512 px** and
+   the bridge upscales 2×. A Lite license ($99, 5,000 px) unlocks native
+   64×32: set `columns=64`, `rows=32` in the fixture inspector — nothing else
+   changes.
+
+USB serial has none of these problems: flow-controlled, no ESP32 involvement,
+and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
+Over WiFi the M4 still downloads finished GIFs from the server; it just
+cannot take a frame stream.
+
 ## Wire protocol (bridge → device)
 
 ```

@@ -59,6 +59,12 @@ by panel id, so another HUB75 size or board is a profile in
 `ledwall/geometry.py` and `PANELS` in `visualsgen/server.py`, plus firmware
 for the board ([Components](docs/components.md) maps every file).
 
+Live frames reach the two boards differently. The S3 takes them over WiFi, on
+a TCP socket, from the bridge or from the server. The M4 cannot: its WiFi is an ESP32 co-processor on an SPI bus, and sustained network
+video wedges it, so it gets live frames over USB from the bridge (about
+50 fps) and uses WiFi only to download finished GIFs from the server. The
+measurements behind that are in [USB bridge](docs/usb-protocol.md#why-usb-for-the-m4).
+
 ## How it fits together
 
 ```
@@ -190,32 +196,6 @@ The chart's README covers the parts that need care: a fixed address for the
 boards, an Ingress for people only, and a network route to the S3 for live
 streaming. Outside Kubernetes, `podman run -p 8080:8080` on the same image is
 enough.
-
-## Why USB instead of WiFi
-
-The bridge drives the M4 from Chromatik, or anything that speaks OPC, over
-**USB serial**:
-
-```
-Chromatik ──OPC/TCP (localhost:7890)──▶ ledwall  ──USB CDC serial──▶ MatrixPortal M4
- (any OPC sender)                       (Mac, uv)    4 KB RGB565/frame   (CircuitPython 10.2.1)
-```
-
-Two hard constraints killed the obvious "Chromatik → ArtNet → WiFi" path:
-
-1. **The board can't take network video.** The M4 talks to its ESP32 WiFi
-   co-processor over SPI via `adafruit_esp32spi`. Sustained UDP floods wedge
-   the NINA firmware (documented upstream, e.g. ESP32SPI issue #135); past
-   experiments in `../chromatik/` topped out at ~10 Hz polling before
-   timeouts. Chromatik's 40+ fps multi-universe ArtNet crashed it instantly.
-2. **Chromatik's free license caps network output at 1,000 pixels.** The
-   matrix is 2,048. The fixture therefore defaults to **32×16 = 512 px** and
-   the bridge upscales 2×. A Lite license ($99, 5,000 px) unlocks native
-   64×32: set `columns=64`, `rows=32` in the fixture inspector — nothing else
-   changes.
-
-USB serial has none of these problems: flow-controlled, no ESP32 involvement,
-and measured at **~50 fps sustained** for full 64×32 frames (target is 30).
 
 ## Architecture
 
