@@ -1,7 +1,7 @@
 # led-visualsgen — bakes ledwall.gen patterns into GIF loops for BOTH LED
 # panels (64x32 MatrixPortal M4 + 64x64 MatrixPortal S3) and serves them,
 # plus a web UI, over one HTTP port. Deployed to the microk8s cluster as
-# `visuals/led-visualsgen` (homelab: argocd/visuals/led-visualsgen/).
+# `visuals/led-visualsgen` (the gitops repo: argocd/visuals/led-visualsgen/).
 #
 # Released images are built by CI, not by hand: pushing tag vX.Y.Z runs
 # .github/workflows/release.yml on the cluster's ledwall-build runners and
@@ -78,7 +78,7 @@ ENV DATA_DIR=/data \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-# 65532 = nonroot, matching the repo's buzz-acp securityContext. /data is a
+# 65532 = nonroot, the usual nonroot securityContext uid. /data is a
 # PVC mount at runtime; create it so a bare `docker run` (no volume) also works.
 RUN install -d -o 65532 -g 65532 /data
 USER 65532:65532

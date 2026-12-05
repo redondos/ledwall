@@ -50,7 +50,7 @@ on the cluster's `ledwall-ci` runners. Merge when it is green.
    - builds the image natively on the `ledwall-build` runners (buildah);
    - pushes `registry.example.home/led-visualsgen:0.22.1` and writes the
      digest to the run summary.
-4. Deploy from homelab: bump the tag in
+4. Deploy from the gitops repo: bump the tag in
    `argocd/visuals/led-visualsgen/values/microk8s.yaml` and the chart's
    `values.yaml`/`appVersion` (plus the chart `version`), and open a PR.
 
@@ -61,15 +61,15 @@ to the next one.
 
 ### Registry addresses
 
-The runners push to `docker-registry.tools.svc.cluster.local:5000` over plain
+The runners push to `registry.example.internal:5000` over plain
 HTTP. Workloads always *pull* by `registry.example.home`: both names front
 the same storage, and containerd on the node cannot resolve cluster DNS (see
-homelab `docs/infrastructure/docker-registry.md`).
+the gitops repo's `docs/infrastructure/docker-registry.md`).
 
 ### If the cluster's CI is down
 
 Build and push the same version from a Mac. `registry.example.home` is the
-LAN ingress (192.0.2.154) with the `*.homelab.com` certificate, so TLS
+LAN ingress (192.0.2.154) with the `*.example.com` certificate, so TLS
 verification has to be off:
 
 ```sh
@@ -83,7 +83,7 @@ workflow will then refuse to rebuild it, which is the point.
 
 ## Deployment
 
-Manifests live in the homelab gitops repo at
+Manifests live in the private gitops repo at
 `argocd/visuals/led-visualsgen/`:
 
 | File | What it is |

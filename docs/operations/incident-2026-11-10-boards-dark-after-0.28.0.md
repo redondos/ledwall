@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-10
 **Scope:** MatrixPortal S3 and M4, server mode, against `led-visualsgen` 0.28.0
-(ledwall #29, homelab #1927), with random mode (new in 0.28.0) running on
+(ledwall #29, gitops #1927), with random mode (new in 0.28.0) running on
 the S3.
 **User impact:** the **S3 panel was blank for about 50 minutes** (from about
 03:20:37 to 04:10:40 UTC) until the owner reset it. HomeKit showed `LED S3`
@@ -99,13 +99,13 @@ Server lines are from `kubectl -n visuals logs deploy/led-visualsgen
 | Time | Event |
 |---|---|
 | 02:45:31 | ledwall #29 (random mode, 0.28.0) merged; `v0.28.0` tagged; image built |
-| 03:02:24 | homelab #1927 merged (pin 0.28.0) |
+| 03:02:24 | gitops #1927 merged (pin 0.28.0) |
 | 03:05:45 | led-visualsgen 0.28.0 pod starts. The `M4-slots` scene resumes; the S3's `generative-dim` scene resumes |
 | 03:06:21 | S3 holds `/p/64x64/stream` |
 | 03:06:33 | M4 holds `/p/64x32/stream`, takes `CTL gif chladni`, reconnects (normal) |
 | 03:06:45 | **I start a random mix on the S3** (`POST /p/s3/scene {"random": true}`): `live physarum`, about 15 fps accepted |
 | 03:07:05 | I send `next`: `fx:ripples` with drawn knobs, about 21 fps accepted. I report random mode working on the hardware |
-| 03:07:32 | homelab #1928 merged (HomeKit "Random mix" input) |
+| 03:07:32 | gitops #1928 merged (HomeKit "Random mix" input) |
 | 03:08:36 | M4 takes `CTL gif liquid-surface`, closes. **Last request from the M4** |
 | 03:11:50 | Home Assistant pod restarts with #1928 |
 | ≈03:15 | I report the deploy done, without looking at either board again |
@@ -199,13 +199,13 @@ kubectl -n visuals logs deploy/led-visualsgen --since=10m | grep -c 'not listeni
 **Landed (same night):**
 
 - This document, and its line in `docs/components.md`.
-- **Alert: homelab #1930** (merged 04:53Z). `LedPanelDisconnected` waits
+- **Alert: gitops #1930** (merged 04:53Z). `LedPanelDisconnected` waits
   15 min instead of 1 h, justified by the 7-day count above (it would have
   fired at about 03:36 for both boards and at no other time that week), and
   its description and runbook no longer claim a disconnected board keeps
   playing from flash.
 - **S3: why the last run ended, and recovery from an exception**: 0.29.0,
-  ledwall #33, deployed by homelab #1933 and installed over the air by the
+  ledwall #33, deployed by gitops #1933 and installed over the air by the
   S3 at 04:48:59Z. On every connect it sends `X-Boot` with its reset and run
   reason and its last uncaught exception, which it keeps in nvm across power
   cycles (shown in `status.boot` and on the Health page). An exception that

@@ -6,9 +6,9 @@ documented in detail elsewhere; this page is how they fit together.
 
 - Server API: [Server (led-visualsgen)](visualsgen.md#server-led-visualsgen)
 - Flash rules: [Untethered mode](untethered-gifs.md#untethered-mode-gif-on-flash)
-- Home Assistant side (sensors, TVs, HomeKit rebuilds): homelab
+- Home Assistant side (sensors, TVs, HomeKit rebuilds): the gitops repo
   `docs/services/home-assistant-ledwall.md`
-- Hermes' rules: homelab `argocd/hermes/hermes-agent/skills/led-display/SKILL.md`
+- Hermes' rules: the gitops repo's `argocd/hermes/hermes-agent/skills/led-display/SKILL.md`
 
 ```mermaid
 sequenceDiagram
@@ -60,7 +60,7 @@ cannot be pushed over a seed's name (`409`).
 
 From 0.8.6 to 0.21.0 the server pushed every authored file to the `fx-inbox`
 branch and kept one pull request open against `main`. Merging it made the
-piece a seed. The owner removed it after #1450 (homelab) because:
+piece a seed. The owner removed it after #1450 (the gitops repo) because:
 
 - **The pull request gated nothing.** An effect is on the board before the
   PR exists, and closing the PR left it running. It was a record, not a
@@ -105,7 +105,8 @@ choice, 2026-10-26.
 
 - **What the server saw**: when each write arrived, how many there were, and
   who connected. Reverse DNS names a pod: hermes' pod resolves to
-  `…hermes-agent.hermes.svc.cluster.local`, shown as ohmniscient. The web UI
+  `…hermes-agent.hermes.svc.cluster.local`, shown by the name
+  `$LEDWALL_CALLER_NAMES` gives that namespace. The web UI
   arrives through the ingress, and `kubectl port-forward` arrives from
   loopback.
 - **What the author says**: agent, model, the prompt verbatim, where and when
@@ -114,13 +115,13 @@ choice, 2026-10-26.
   The model is hermes' LiteLLM route (`opus`, the newest Opus that
   claude-bridge resolved), not a version number, which hermes cannot see.
   When hermes says which **session** asked for it, the session is a link to
-  that session's trace in Langfuse (homelab #1430): model and tool calls,
+  that session's trace in Langfuse (gitops #1430): model and tool calls,
   timings, tokens, a notional cost, and no text. The server adds
   `declared.session_url` from `$SESSION_LINKS`
   (`{"<namespace>": "https://…/{session}"}`). The lookup is keyed by the
   namespace the server attributed the `PUT` to, so it ignores whatever agent
-  name the author typed: only hermes' pod gets a link, and reader-agent's
-  sessions, which are never traced, never do. The browser opens Langfuse
+  name the author typed: only hermes' pod gets a link, and a private
+  agent whose sessions are never traced never does. The browser opens Langfuse
   itself, behind Cloudflare Access. This server holds no Langfuse key and
   never fetches the URL.
 - **On the panels**: per panel, when it last came on and went off, and how
@@ -200,7 +201,7 @@ Bakes (`pattern`, `catalog`) and `black` never are. So:
 HA polls `/presets` every 5 min and `/status` every 30 s. When a panel's
 input list changes, HA's HomeKit rebuilds that TV by itself. When the change
 lands while the panel shows **No Response** (no held stream, e.g. the M4
-rebooting mid-install), HA skips the rebuild; a homelab automation catches
+rebooting mid-install), HA skips the rebuild; a gitops-repo automation catches
 that 2 min after the panel returns.
 
 A rebuild keeps the pairing, room, Home-view position and input names set in
@@ -242,6 +243,6 @@ curl -s $S/p/s3/status | jq '{current, now: .now.key}'      # what the board say
 - Preset missing or wrong → fix it in the web UI or with `PUT /presets`.
 - `on_board: false` → the board hasn't fetched it yet; see [Server
   (led-visualsgen)](visualsgen.md#api), the `/p/<panel>/gifs` rows.
-- All right here but not in the Home app → the HA side; see homelab
+- All right here but not in the Home app → the HA side; see the gitops repo
   `docs/services/home-assistant-ledwall.md` → "Adding, renaming or removing a
   preset".

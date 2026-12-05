@@ -54,7 +54,7 @@ which scene the log says was running.
 - **M4:** not affected. It was offline 04:48 to 17:18 for a separate reason
   ([#35](https://github.com/redondos/ledwall/issues/35)).
 - **Not affected:** the server, Home Assistant, the catalog, schedules.
-- **Alerting worked:** `LedPanelDisconnected` (15 min, homelab #1930) went
+- **Alerting worked:** `LedPanelDisconnected` (15 min, gitops #1930) went
   pending at 08:54 and fired at 09:09. Alertmanager sent one Discord
   notification in that window with no failures.
 

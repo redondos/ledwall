@@ -3098,7 +3098,7 @@
                       "modulationsExpanded": true
                     },
                     "parameters": {
-                      "label": "redondos-eyes-blue.jpeg",
+                      "label": "eyes-blue.jpeg",
                       "imageMode": 1,
                       "imageMode/name": "CLIP",
                       "translateX": 0.0,
@@ -3116,7 +3116,7 @@
                       "stretchAspect": 0.0,
                       "scrollX": 0.0,
                       "scrollY": 0.0,
-                      "fileName": "/Users/Shared/ledwall/Pictures/redondos-eyes-blue.jpeg",
+                      "fileName": "/Users/Shared/ledwall/eyes-blue.jpeg",
                       "reload": false,
                       "gifAnimating": true,
                       "gifLooping": true,
@@ -3304,7 +3304,7 @@
                       "modulationsExpanded": true
                     },
                     "parameters": {
-                      "label": "ohmniscient.png",
+                      "label": "agent-avatar.png",
                       "imageMode": 1,
                       "imageMode/name": "CLIP",
                       "translateX": 0.0,
@@ -3322,7 +3322,7 @@
                       "stretchAspect": 0.0,
                       "scrollX": 0.0,
                       "scrollY": 0.0,
-                      "fileName": "/Users/Shared/ledwall/Pictures/ohmniscient.png",
+                      "fileName": "/Users/Shared/ledwall/agent-avatar.png",
                       "reload": false,
                       "gifAnimating": true,
                       "gifLooping": true,

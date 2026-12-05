@@ -17,7 +17,7 @@ Two panels, one process:
 
 One pod rather than one per panel is not a style choice. The panel URL is a
 pinned MetalLB VIP because the boards have no DNS and no UI to re-point, and
-homelab's `values/microk8s.yaml` documents that 192.0.2.159 was the *last*
+the gitops repo's `values/microk8s.yaml` documents that 192.0.2.159 was the *last*
 free address in the local-addresspool: a second Deployment could not get a
 second VIP. So both panels are served from one address, on panel-scoped paths,
 out of one RWO PVC (one subdirectory each).
@@ -2604,7 +2604,7 @@ SCENE_MAX_LEAVES = 1000
 # had not finished reattaching after a rollout.
 SCENE_ERROR_HOLD_S = 5.0
 # How long a step waits for the board to show it landed, capped at the
-# step's dwell. With no wait the M4's out-of-heap park on black (homelab
+# step's dwell. With no wait the M4's out-of-heap park on black (the gitops repo
 # #1506) was never seen: the board reports it about a second after the
 # switch, the scene had already moved on, and run_show's reload never ran —
 # 2026-11-03 the M4 went black three times in one evening, once for 50 min,
@@ -5289,7 +5289,7 @@ def run_show(store: Store, spec: dict, wait_s: float, catalog: Catalog,
 
     def parked():
         # The M4 out of heap (incident 2026-10-26; again on the sunset
-        # power-on 2026-10-27 and 10-28, homelab #1506): the board took
+        # power-on 2026-10-27 and 10-28, gitops #1506): the board took
         # the line, saved the slot to nvm, could not get the decoder's
         # 24 KB in one piece after a while on black, parked on black
         # without saving that, and reconnected saying so. A reload gives

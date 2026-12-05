@@ -432,7 +432,7 @@ removed that. Why:
 [visual-lifecycle.md → Why there is no git mirror](visual-lifecycle.md#why-there-is-no-git-mirror-decided-2026-10-27).
 
 Limits to know: S3 only (the M4 has no frame port); the pod needs its
-Multus leg onto the boards' WiFi (homelab `values/microk8s.yaml`,
+Multus leg onto the boards' WiFi (the gitops repo's `values/microk8s.yaml`,
 `STREAM_HOST_S3`); the board takes ~8 fps on today's WiFi path (a known
 backlog item), so design for ambient motion, not video; the pod has no
 internet — data reaches a script only through knobs, which is deliberate

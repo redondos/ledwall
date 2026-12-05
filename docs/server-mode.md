@@ -1,7 +1,7 @@
 # Server mode (k8s)
 
 The third way to get pixels on the panel: `led-visualsgen` (namespace
-`visuals`, homelab gitops) bakes a GIF loop per panel in the cluster and each
+`visuals`, the private gitops repo) bakes a GIF loop per panel in the cluster and each
 board fetches its own over WiFi — no Mac, no bridge, no cable except power.
 
 Verified end-to-end on hardware 2026-08-16: `POST /pattern {"test":"text",

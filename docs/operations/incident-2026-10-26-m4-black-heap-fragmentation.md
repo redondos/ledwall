@@ -2,7 +2,7 @@
 
 **Date:** 2026-10-26
 **Scope:** MatrixPortal M4 + 64x32 panel, server mode, against `led-visualsgen`
-0.16.0–0.16.7 (homelab #1388–#1395).
+0.16.0–0.16.7 (gitops #1388–#1395).
 **User impact:** the M4 panel was black from about 19:08 to 21:03 UTC, apart
 from short windows after reboots. HomeKit showed `LED M4` as off for most of
 that time. The board was also **off the network from 20:12:24 to 20:42:30**,
@@ -212,6 +212,6 @@ Still open (backlog item):
 
 - [incident-2026-10-25-m4-firmware-oom.md](incident-2026-10-25-m4-firmware-oom.md),
   the same heap, one day earlier
-- homelab #1388–#1395; homelab `docs/services/home-assistant-ledwall.md`
+- gitops #1388–#1395; the gitops repo's `docs/services/home-assistant-ledwall.md`
   (the `Particles` preset)
 - `docs/device-maintenance.md` → "Heap layout, not just heap size"

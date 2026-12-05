@@ -85,7 +85,7 @@
   parked on black (HomeKit / the scene automation turning it off), the next
   `gif`/`server` switch could not open the decoder. The board reconnected on
   black, and the sunset power-on left the M4 dark on 2026-10-27 and 10-28
-  (homelab #1506). The firmware has already saved the requested slot to
+  (gitops #1506). The firmware has already saved the requested slot to
   `nvm` when the open fails, so `run_show` now answers a fresh `*black`
   report to a `gif`/`server` line with one `reload`. The board boots into the
   saved slot with a fresh heap; measured on the wall 2026-10-28 23:58. The
