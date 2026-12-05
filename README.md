@@ -6,14 +6,23 @@ that follow the clock or the sun, firmware the boards update themselves, and
 panels that keep playing when the network goes away.
 
 <p align="center">
-  <img src="docs/screenshots/visuals/disco-ball.gif" width="128" alt="Disco Ball">
-  <img src="docs/screenshots/visuals/la-palma.gif" width="128" alt="La Palma">
-  <img src="docs/screenshots/visuals/desert-barracuda.gif" width="128" alt="Desert Barracuda">
-  <img src="docs/screenshots/visuals/circles.gif" width="128" alt="Circles">
-  <img src="docs/screenshots/visuals/summit-city.gif" width="128" alt="Summit City Lights">
-  <img src="docs/screenshots/visuals/meteor-shower.gif" width="128" alt="Meteor Shower">
+  <img src="docs/screenshots/generative/gray_scott.gif" width="160" alt="Gray-Scott reaction-diffusion">
+  <img src="docs/screenshots/generative/aurora.gif" width="160" alt="Aurora">
+  <img src="docs/screenshots/generative/ripples.gif" width="160" alt="Ripples">
+  <img src="docs/screenshots/generative/plasma.gif" width="160" alt="Plasma">
 </p>
-<p align="center"><sub>Six visuals from the catalog at 64×64, each LED drawn as a 4×4 block.</sub></p>
+<p align="center">
+  <img src="docs/screenshots/generative/fire.gif" width="160" alt="Fire">
+  <img src="docs/screenshots/generative/particles.gif" width="160" alt="Particles">
+  <img src="docs/screenshots/visuals/disco-ball.gif" width="160" alt="Disco Ball">
+  <img src="docs/screenshots/visuals/la-palma.gif" width="160" alt="La Palma">
+</p>
+<p align="center"><sub>
+Computed live, not played back: Gray-Scott reaction-diffusion (4× speed), aurora and
+ripples run on the board's microcontroller; plasma, fire and particles are rendered on
+the host. The last two are pixel-art loops from the catalog. All at 64×64, each LED drawn
+as a square; aurora is brightened for screens.
+</sub></p>
 
 ## What it does
 
