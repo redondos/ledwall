@@ -84,6 +84,20 @@ podman push --tls-verify=false registry.example.home/led-visualsgen:0.22.1
 Still tag the commit afterwards, so the version maps to a commit. The release
 workflow will then refuse to rebuild it, which is the point.
 
+## CI and runner security
+
+`.github/workflows/test.yml` runs pyflakes and pytest on every pull request
+and every push to `main`; `release.yml` builds and pushes the server image on
+a `vX.Y.Z` tag.
+
+Pull requests, including those from forks, run only on
+GitHub-hosted `ubuntu-latest` runners and never on the self-hosted runners;
+the workflows never use `pull_request_target`. Self-hosted runners serve only
+owner-only events (pushes to `main`, release tags) in this repository.
+Maintainers: enable *Settings → Actions → General → Require approval for all
+external contributors*, and keep registry addresses in repository **secrets**,
+never in plain variables, which public run logs print unmasked.
+
 ## Deployment
 
 The Helm chart is [`deploy/helm/led-visualsgen/`](../deploy/helm/led-visualsgen/)

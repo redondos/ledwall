@@ -65,16 +65,38 @@ video wedges it, so it gets live frames over USB from the bridge (about
 50 fps) and uses WiFi only to download finished GIFs from the server. The
 measurements behind that are in [USB bridge](docs/usb-protocol.md#why-usb-for-the-m4).
 
-## How it fits together
+## How it works
 
-```
-live     Chromatik, TouchDesigner, video ──▶ bridge ─USB/TCP─▶ panel
-server   web UI, automations, agents ───▶ visualsgen ─HTTP──▶ panel
-offline  GIFs and effects on flash ─────────────────────▶ panel
+```mermaid
+flowchart LR
+  subgraph live["live, from a computer"]
+    OPC["Chromatik, TouchDesigner<br/>or any OPC sender"]
+    VID["video file or URL"]
+    BR["bridge"]
+  end
+  subgraph srv["server"]
+    CL["web UI, Home Assistant,<br/>AI agents, curl"]
+    VS["visualsgen<br/>bakes, streams, scenes"]
+  end
+  S3["MatrixPortal S3<br/>64x64, on-board effects"]
+  M4["MatrixPortal M4<br/>64x32"]
+  OPC -- OPC --> BR
+  VID --> BR
+  BR -- TCP frames --> S3
+  BR -- USB serial --> M4
+  CL -- HTTP API --> VS
+  VS -- "held stream: new GIFs,<br/>commands, live frames" --> S3
+  VS -- "held stream: new GIFs,<br/>commands" --> M4
 ```
 
-The full picture, with the numbers measured on this hardware, is under
-[Architecture](#architecture).
+Each board also plays GIFs and effects from its own flash, cycled by its side
+buttons, with no computer or server. On the board one loop runs everything:
+live frames preempt the rest, the buttons walk black, the server's loop, the
+GIFs on flash and the effects, and the server link is serviced between frames.
+Which feed owns the panel, and who may write its flash, depends only on what
+is plugged in ([Server mode](docs/server-mode.md#server-mode-k8s)). Measured
+on this hardware: 30-50 fps tethered over USB, about 20 fps for on-board
+effects on the S3. Design notes: [docs/architecture.md](docs/architecture.md).
 
 The web UI, running locally with no boards attached (hence "never
 connected") and two catalog visuals loaded:
@@ -99,35 +121,17 @@ uv sync --frozen
 # then open http://localhost:8765 (loopback counts as the owner)
 ```
 
-**Streaming to an M4 over USB:**
-
-1. Plug in the display (mounts as CIRCUITPY; `code.py`/`boot.py` already deployed).
-2. Start the bridge:
-
-   ```sh
-   ./run-bridge.sh
-   ```
-3. In Chromatik: **File → Open Project → `MatrixPortal.lxp`**, play any pattern.
-
-No Chromatik? Standalone test:
+**Streaming to an M4 over USB** (CircuitPython from [`firmware/README.md`](firmware/README.md),
+`boards/matrixportal-m4/` on its CIRCUITPY drive):
 
 ```sh
-./run-bridge.sh --test particles --fps 30   # also: fire, plasma, sweep
-./run-bridge.sh --test text --text "LAST CALL" --bg fire
-# text mode: caption blurs in -> holds -> blurs out over a moving background
-# (--bg plasma|sweep|fire|particles); auto-sized static if it fits, marquee if wider.
+./run-bridge.sh                              # then play anything in Chromatik's MatrixPortal.lxp
+./run-bridge.sh --test particles --fps 30    # or a built-in pattern: fire, plasma, sweep, text
+./run-bridge.sh --video ~/Movies/clip.mp4    # or a YouTube URL
 ```
 
-Video (local file, direct stream URL, or a page URL through yt-dlp):
-
-```sh
-./run-bridge.sh --video ~/Movies/clip.mp4 --video-fit cover --video-punch
-./run-bridge.sh --video 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' \
-                --video-start 120 --video-loop
-```
-
-Useful flags (pass through the launcher): `--port /dev/cu.usbmodemXXX` if
-auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
+Video options are in [Playing video](docs/video.md); the S3's own setup, including
+streaming to it over WiFi, is in [MatrixPortal S3](docs/matrixportal-s3.md).
 
 ## Integrations
 
@@ -197,33 +201,6 @@ boards, an Ingress for people only, and a network route to the S3 for live
 streaming. Outside Kubernetes, `podman run -p 8080:8080` on the same image is
 enough.
 
-## Architecture
-
-Two panels — a 64×32 MatrixPortal M4 and a 64×64 MatrixPortal S3 — each with
-three independent feeds and one owner at a time. The numbers here are measured
-on this hardware (2026-08-15 → 09-02); the deep dives live in the linked
-sections.
-
-```
-1 · tethered    Chromatik/any OPC ─TCP :7890─▶ ledwall ─USB CDC, 4 KB RGB565/frame─▶ framebuffer   30-50 fps
-                ffmpeg/yt-dlp ─--video──────▶    (Mac)
-2 · server      visuals.* web UI ──────────┐
-                hermes led-display skill ──┼─POST /p/<id>/show {kind,name,knobs}─▶ led-visualsgen ─held GET /p/<id>/stream: "NEW" | "CTL …"─▶ code.py
-                anything with curl ────────┘   kinds: catalog · pattern · fx · gif · black · server   (k8s)  ◀─one GET /p/<id>/current.gif──   ▼
-                                                                                                 /server.gif ─gifio─▶ panel
-3 · standalone  /gifs/*.gif on flash ─gifio─▶ panel                    (side buttons cycle the carousel)
-4 · on-board fx /fx/*.py on flash ─ulab step ─▶ uint8 indices ─arrayblit─▶ Palette+Group(scale) ─▶ panel   ~20 fps (S3 only)
-```
-
-The device (`code.py`) runs all four as one loop: live CDC bytes preempt
-everything, the button carousel walks black → `/server.gif` → `/gifs/` →
-`/fx/`, and the server link runs between frames. Who may write the flash and
-which feed owns the panel is decided only by what is plugged in — the
-arbitration table in [Server mode](docs/server-mode.md#server-mode-k8s) is the authority.
-
-
-Design notes behind this shape: [docs/architecture.md](docs/architecture.md).
-
 ## Documentation
 
 | Doc | Covers |
@@ -240,54 +217,11 @@ Design notes behind this shape: [docs/architecture.md](docs/architecture.md).
 | [Server mode](docs/server-mode.md) | Board side of the held `/stream`: arbitration table, configuration, flash wear |
 | [Server (led-visualsgen)](docs/visualsgen.md) | Writers, running locally, the API, limits and failure modes |
 | [Configuration](docs/configuration.md) | Every env var, board `settings.toml` key and CI secret, with neutral defaults |
-| [led-visualsgen deploy](docs/visualsgen-deploy.md) | Test locally, release by tag (CI builds the image), gitops deployment, network topology |
+| [led-visualsgen deploy](docs/visualsgen-deploy.md) | Test locally, release by tag, CI and runner security, deployment, network topology |
+| [Helm chart](deploy/helm/led-visualsgen/) | Install on Kubernetes and the settings that need care |
+| [`firmware/README.md`](firmware/README.md) | The CircuitPython versions each board runs (download them; they are not in the repo) |
 | [Device maintenance](docs/device-maintenance.md) | Updating `code.py`, firmware self-update, firmware versions |
 | [Troubleshooting](docs/troubleshooting.md) | Symptom → cause entries from this hardware |
 | [Visual lifecycle](docs/visual-lifecycle.md) | A visual from generation through the library and flash to an Apple Home input |
 | [`fx/README.md`](fx/README.md), [`live/README.md`](live/README.md) | Authoring contracts for effects and live scripts |
 | [`docs/operations/`](docs/operations/) | Incident post-mortems |
-
-## CI and releases
-
-`.github/workflows/test.yml` runs pyflakes and pytest on every pull request
-and every push to `main`; `release.yml` builds and pushes the server image
-when the owner pushes a `vX.Y.Z` tag. Required secrets and settings are in
-[docs/configuration.md](docs/configuration.md).
-
-**Security.** Pull requests, including those from forks, run only on
-GitHub-hosted `ubuntu-latest` runners and never on the self-hosted runners;
-the workflows never use `pull_request_target`. Self-hosted runners serve only
-owner-only events (pushes to `main`, release tags) in this repository.
-Maintainers: enable *Settings → Actions → General → Require approval for all
-external contributors*, and keep registry addresses in repository **secrets**,
-never in plain variables, which public run logs print unmasked.
-
-## Firmware
-
-The CircuitPython `.uf2` images are not in the repo. Download the versions
-listed in [`firmware/README.md`](firmware/README.md) from
-[circuitpython.org](https://circuitpython.org/downloads) into `firmware/`.
-
-## Maintainer notes
-
-Open work is tracked in the repository's GitHub issues.
-
-Until 2026-10 this lived as `matrix-stream/` inside a scratch repo; the name
-survives in the boards' banner and in the `~/Chromatik/Scripts/matrix-stream`
-link, which Chromatik projects reference.
-
-**Both boards run this repo's firmware.** The `stream_service()` fix reached
-the M4 on 2026-10-25, the first time the board was attached since it landed
-(background: `docs/operations/incident-2026-09-04-s3-server-livelock.md`). The
-M4's flash is not *byte*-identical to the repo and must not be: since 0.24.0
-the program is `boards/matrixportal-m4/app.py`, and the board holds it
-**precompiled** (`/m4app.mpy`, written by the loader `code.py` from the blob
-the server appends to it), because a source import leaves the heap in pieces
-too small for the gif decoder — see **Heap layout** in
-[Device maintenance](docs/device-maintenance.md#device-maintenance) and
-`docs/operations/incident-2026-10-26-m4-black-heap-fragmentation.md`.
-
-One consequence to know before running any verification snippet in this repo:
-`boards/matrixportal-m4/code.py` no longer matches `backups/CIRCUITPY-20260825-pre10x/`. That
-byte-identity check was a bring-up safety net, and the mismatch on `code.py`
-is now **expected**. Do not "fix" it by reverting.

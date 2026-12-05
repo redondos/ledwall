@@ -226,3 +226,21 @@ guide covers the MatrixPortal M4), `esptool write_flash` the release `.bin`,
 re-flash CircuitPython, then run `boards/matrixportal-m4/probe_socket.py` as `code.py` and
 diff its printed answers against its header — it exists precisely to
 re-answer what a NINA change reopens.
+
+## The boards' firmware versus the repo
+
+Both boards run this repo's firmware. The `stream_service()` fix reached
+the M4 on 2026-10-25, the first time the board was attached since it landed
+(background: `docs/operations/incident-2026-09-04-s3-server-livelock.md`). The
+M4's flash is not *byte*-identical to the repo and must not be: since 0.24.0
+the program is `boards/matrixportal-m4/app.py`, and the board holds it
+**precompiled** (`/m4app.mpy`, written by the loader `code.py` from the blob
+the server appends to it), because a source import leaves the heap in pieces
+too small for the gif decoder — see **Heap layout** in
+[Device maintenance](docs/device-maintenance.md#device-maintenance) and
+`docs/operations/incident-2026-10-26-m4-black-heap-fragmentation.md`.
+
+One consequence to know before running any verification snippet in this repo:
+`boards/matrixportal-m4/code.py` no longer matches `backups/CIRCUITPY-20260825-pre10x/`. That
+byte-identity check was a bring-up safety net, and the mismatch on `code.py`
+is now **expected**. Do not "fix" it by reverting.
