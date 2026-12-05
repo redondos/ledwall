@@ -1,0 +1,652 @@
+# ledwall: two LED panels as Apple Home TVs, through Home Assistant.
+#
+# Drop this file into your Home Assistant packages directory (see README.md)
+# and replace http://ledwall.example:8080 with your ledwall server's address.
+# Panel ids here are the repo's two boards, s3 (64x64) and m4 (64x32).
+#
+# HA is one more client of the ledwall server, next to the web UI and any
+# agent; it never talks to the boards. Each panel is a `universal`
+# media_player with device_class tv, published as its own accessory-mode
+# HomeKit entry: power = POST /p/<panel>/power (off = black, on = whatever
+# was up before), inputs = what that panel can switch to without a flash
+# write: Server, its scenes, its effect/gif slots, and presets that add
+# knobs or a stream.
+
+rest_command:
+  # POST /p/<panel>/<verb> with `body` + wait=8. verb `show`: body is
+  # {"preset": NAME} or a show spec. verb `power`: body is {"on": bool}.
+  # The server answers 200 once the board proves the change, 202 if the
+  # proof is late, 409 if no board holds the stream.
+  ledwall_post:
+    url: "http://ledwall.example:8080/p/{{ panel }}/{{ verb }}"
+    method: post
+    content_type: "application/json"
+    payload: "{{ dict(body, wait=8) | to_json }}"
+    timeout: 20
+
+rest:
+  - resource: http://ledwall.example:8080/status
+    scan_interval: 30
+    timeout: 10
+    sensor:
+      - name: Ledwall S3 status
+        unique_id: ledwall_s3_status
+        icon: mdi:led-strip-variant
+        value_template: "{{ ((value_json.panels.s3.now or {}).kind ~ ':' ~ (value_json.panels.s3.now or {}).name)[:255] }}"
+        json_attributes_path: "$.panels.s3"
+        json_attributes: [now, streams, slots, scene, device]
+      - name: Ledwall M4 status
+        unique_id: ledwall_m4_status
+        icon: mdi:led-strip-variant
+        value_template: "{{ ((value_json.panels.m4.now or {}).kind ~ ':' ~ (value_json.panels.m4.now or {}).name)[:255] }}"
+        json_attributes_path: "$.panels.m4"
+        json_attributes: [now, streams, slots, scene, device]
+  - resource: http://ledwall.example:8080/presets
+    scan_interval: 300
+    timeout: 10
+    sensor:
+      - name: Ledwall presets
+        unique_id: ledwall_presets
+        icon: mdi:playlist-star
+        value_template: "{{ value_json.presets | count }}"
+        json_attributes: [presets]
+
+  # Scene names and models (a scene plays on boards of its model only).
+  - resource: http://ledwall.example:8080/scenes
+    scan_interval: 300
+    timeout: 10
+    sensor:
+      - name: Ledwall scenes
+        unique_id: ledwall_scenes
+        icon: mdi:playlist-play
+        value_template: "{{ value_json.scenes | count }}"
+        json_attributes: [scenes]
+  # The server's own record of the gif slots it installed on each board:
+  # the input list's fallback while a board has not reported its slots
+  # (status `slots` is null, e.g. the M4 offline or just rebooted).
+  - resource: http://ledwall.example:8080/p/s3/gifs
+    scan_interval: 300
+    timeout: 10
+    sensor:
+      - name: Ledwall S3 gifs
+        unique_id: ledwall_s3_gifs
+        icon: mdi:folder-play
+        value_template: "{{ value_json.slots | count }}"
+        json_attributes: [slots]
+  - resource: http://ledwall.example:8080/p/m4/gifs
+    scan_interval: 300
+    timeout: 10
+    sensor:
+      - name: Ledwall M4 gifs
+        unique_id: ledwall_m4_gifs
+        icon: mdi:folder-play
+        value_template: "{{ value_json.slots | count }}"
+        json_attributes: [slots]
+
+# The last input chosen from HA: only the tie-break for which input is
+# checked when two inputs show the same thing. "Power on" no longer
+# reads it — led-visualsgen remembers what black replaced.
+input_text:
+  ledwall_s3_last_preset:
+    name: LED S3 last input
+    max: 100
+  ledwall_m4_last_preset:
+    name: LED M4 last input
+    max: 100
+  # When each panel last dropped off the server (on/off -> unavailable), as
+  # an ISO timestamp; emptied when it comes back. Written only by `LED wall
+  # — follow scenes`. input_text rather than input_datetime: a never-set
+  # input_datetime reads as "away since midnight".
+  ledwall_s3_away_since:
+    name: LED S3 disconnected since
+    max: 40
+  ledwall_m4_away_since:
+    name: LED M4 disconnected since
+    max: 40
+
+# Per panel: its inputs (attribute `inputs`: label -> what to POST) and
+# which one is on the panel now. Trigger-based, so state and attributes
+# are restored at boot — HomeKit builds the TVs from whatever list exists
+# when it starts, and must not see an empty list because led-visualsgen
+# answered later than HA started.
+# Inputs are everything the panel can switch to without a flash write:
+#   - `Server` (the board's server slot, whatever loop is baked there);
+#   - every fx/gif slot the board reports (or, while it has not reported,
+#     the gif slots the server's manifest says it installed). A slot is
+#     labelled with the name of a plain (knob-less) preset for it when
+#     one exists, else its slot name ("lava_lamp" -> "Lava lamp");
+#   - presets that are more than a slot: an fx/gif with knobs on a slot
+#     the panel has, or (s3 only, the m4 has no frame port) a stream or
+#     live script. Pinned to the other panel = not an input;
+#   - `Random mix` (s3 only: streams_ok), led-visualsgen's random mode —
+#     POST /scene {"random": true}; listed right after `Server`;
+#   - every led-visualsgen scene of this panel's model, as "<Name> scene"
+#     (listed right after `Server`). Not "(Scene)": HomeKit names turn
+#     parentheses into hyphens.
+# Bakes (pattern, catalog) are never inputs: each one is a flash write.
+# Black is not an input either: it is the power-off state.
+# The current input: `Random mix` while a random mix runs, paused or not
+# (status scene.random); else the playing scene; else the input showing what
+# the board shows (exact knobs first, then the plain slot). Never an
+# unrelated name: HomeKit marks input 0 (`Server`) when nothing matches.
+# Data missing (server down, board never reported) keeps the previous
+# list; data present always replaces it.
+template:
+  - triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: state
+        entity_id:
+          - sensor.ledwall_presets
+          - sensor.ledwall_scenes
+          - sensor.ledwall_s3_status
+          - sensor.ledwall_s3_gifs
+          - input_text.ledwall_s3_last_preset
+    variables:
+      panel: s3
+      streams_ok: true
+      presets: "{{ state_attr('sensor.ledwall_presets', 'presets') or {} }}"
+      scenes: "{{ state_attr('sensor.ledwall_scenes', 'scenes') or {} }}"
+      board: "{{ state_attr('sensor.ledwall_s3_status', 'slots') }}"
+      manifest: "{{ state_attr('sensor.ledwall_s3_gifs', 'slots') }}"
+      now: "{{ state_attr('sensor.ledwall_s3_status', 'now') or {} }}"
+      scene_now: "{{ state_attr('sensor.ledwall_s3_status', 'scene') or {} }}"
+      fresh: >-
+        {{ states('sensor.ledwall_presets') not in ['unavailable', 'unknown']
+           and states('sensor.ledwall_scenes') not in ['unavailable', 'unknown']
+           and (board is not none or manifest is not none) }}
+      computed: >-
+        {%- set ns = namespace(slots=[], labels={}, out={}) %}
+        {%- if board is not none %}
+          {%- for s in board if s.kind in ['fx', 'gif'] %}{% set ns.slots = ns.slots + [[s.kind, s.name]] %}{% endfor %}
+        {%- else %}
+          {%- for s in manifest or [] %}{% set ns.slots = ns.slots + [['gif', s.name]] %}{% endfor %}
+        {%- endif %}
+        {%- set keys = ns.slots | map('join', ':') | list %}
+        {%- for name, p in presets.items() | sort
+              if (p.panel is not defined or p.panel is none or p.panel == panel)
+                 and p.kind in ['fx', 'gif'] and not p.knobs %}
+          {%- set ns.labels = dict(ns.labels, **{p.kind ~ ':' ~ p.name: name}) %}
+        {%- endfor %}
+        {%- set ns.out = {'Server': {'verb': 'show', 'body': {'kind': 'server'}, 'kind': 'server', 'name': 'server', 'knobs': {}}} %}
+        {%- if streams_ok %}
+          {%- set ns.out = dict(ns.out, **{'Random mix': {'verb': 'scene', 'body': {'random': true}, 'kind': 'random', 'name': 'random', 'knobs': {}}}) %}
+        {%- endif %}
+        {%- for kind, name in ns.slots %}
+          {%- set label = ns.labels.get(kind ~ ':' ~ name) or (name | replace('_', ' ') | replace('-', ' ') | capitalize) %}
+          {%- set ns.out = dict(ns.out, **{label: {'verb': 'show', 'body': {'kind': kind, 'name': name}, 'kind': kind, 'name': name, 'knobs': {}}}) %}
+        {%- endfor %}
+        {%- for name, p in presets.items() | sort
+              if (p.panel is not defined or p.panel is none or p.panel == panel) %}
+          {%- if (p.kind in ['fx', 'gif'] and p.knobs and (p.kind ~ ':' ~ p.name) in keys)
+                or (p.kind in ['stream', 'live'] and streams_ok) %}
+            {%- set ns.out = dict(ns.out, **{name: {'verb': 'show', 'body': {'preset': name}, 'kind': p.kind, 'name': p.name, 'knobs': p.knobs or {}}}) %}
+          {%- endif %}
+        {%- endfor %}
+        {%- for name, sc in scenes.items() | sort if sc.model == panel %}
+          {%- set label = (name | replace('_', ' ') | replace('-', ' ') | capitalize) ~ ' scene' %}
+          {%- set ns.out = dict(ns.out, **{label: {'verb': 'scene', 'body': {'scene': name}, 'kind': 'scene', 'name': name, 'knobs': {}}}) %}
+        {%- endfor %}
+        {{ ns.out }}
+      inputs: "{{ computed if fresh else (state_attr('sensor.ledwall_s3_input', 'inputs') or {}) }}"
+      sources: >-
+        {%- set ns = namespace(random=[], scenes=[], rest=[]) %}
+        {%- for label in inputs.keys() | sort if label != 'Server' %}
+          {%- if inputs[label].kind == 'random' %}{% set ns.random = ns.random + [label] %}
+          {%- elif inputs[label].kind == 'scene' %}{% set ns.scenes = ns.scenes + [label] %}
+          {%- else %}{% set ns.rest = ns.rest + [label] %}{% endif %}
+        {%- endfor %}
+        {{ (['Server'] if 'Server' in inputs else []) + ns.random + ns.scenes + ns.rest }}
+      current: >-
+        {%- set last = states('input_text.ledwall_s3_last_preset') %}
+        {%- set ns = namespace(exact=[], plain=[], loose=[]) %}
+        {%- if scene_now.get('random') %}
+          {%- for label, e in inputs.items() if e.kind == 'random' %}{% set ns.exact = ns.exact + [label] %}{% endfor %}
+        {%- elif scene_now.get('playing') and scene_now.get('name') %}
+          {%- for label, e in inputs.items() if e.kind == 'scene' and e.name == scene_now.get('name') %}{% set ns.exact = ns.exact + [label] %}{% endfor %}
+        {%- else %}
+          {%- set held = (now.get('values') if now.get('kind') == 'fx' else now.get('knobs')) or {} %}
+          {%- for label, e in inputs.items() if e.kind == now.get('kind') and (e.kind == 'server' or e.name == now.get('name')) %}
+            {%- if e.knobs and e.knobs == held %}{% set ns.exact = ns.exact + [label] %}
+            {%- elif not e.knobs %}{% set ns.plain = ns.plain + [label] %}
+            {%- else %}{% set ns.loose = ns.loose + [label] %}{% endif %}
+          {%- endfor %}
+        {%- endif %}
+        {%- set hit = ns.exact or ns.plain or ns.loose %}
+        {{ last if last in hit else (hit | first if hit else 'none') }}
+    sensor:
+      - name: Ledwall S3 input
+        unique_id: ledwall_s3_input
+        icon: mdi:television-play
+        state: "{{ current }}"
+        attributes:
+          source_list: "{{ sources }}"
+          inputs: "{{ inputs }}"
+  - triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: state
+        entity_id:
+          - sensor.ledwall_presets
+          - sensor.ledwall_scenes
+          - sensor.ledwall_m4_status
+          - sensor.ledwall_m4_gifs
+          - input_text.ledwall_m4_last_preset
+    variables:
+      panel: m4
+      streams_ok: false
+      presets: "{{ state_attr('sensor.ledwall_presets', 'presets') or {} }}"
+      scenes: "{{ state_attr('sensor.ledwall_scenes', 'scenes') or {} }}"
+      board: "{{ state_attr('sensor.ledwall_m4_status', 'slots') }}"
+      manifest: "{{ state_attr('sensor.ledwall_m4_gifs', 'slots') }}"
+      now: "{{ state_attr('sensor.ledwall_m4_status', 'now') or {} }}"
+      scene_now: "{{ state_attr('sensor.ledwall_m4_status', 'scene') or {} }}"
+      fresh: >-
+        {{ states('sensor.ledwall_presets') not in ['unavailable', 'unknown']
+           and states('sensor.ledwall_scenes') not in ['unavailable', 'unknown']
+           and (board is not none or manifest is not none) }}
+      computed: >-
+        {%- set ns = namespace(slots=[], labels={}, out={}) %}
+        {%- if board is not none %}
+          {%- for s in board if s.kind in ['fx', 'gif'] %}{% set ns.slots = ns.slots + [[s.kind, s.name]] %}{% endfor %}
+        {%- else %}
+          {%- for s in manifest or [] %}{% set ns.slots = ns.slots + [['gif', s.name]] %}{% endfor %}
+        {%- endif %}
+        {%- set keys = ns.slots | map('join', ':') | list %}
+        {%- for name, p in presets.items() | sort
+              if (p.panel is not defined or p.panel is none or p.panel == panel)
+                 and p.kind in ['fx', 'gif'] and not p.knobs %}
+          {%- set ns.labels = dict(ns.labels, **{p.kind ~ ':' ~ p.name: name}) %}
+        {%- endfor %}
+        {%- set ns.out = {'Server': {'verb': 'show', 'body': {'kind': 'server'}, 'kind': 'server', 'name': 'server', 'knobs': {}}} %}
+        {%- if streams_ok %}
+          {%- set ns.out = dict(ns.out, **{'Random mix': {'verb': 'scene', 'body': {'random': true}, 'kind': 'random', 'name': 'random', 'knobs': {}}}) %}
+        {%- endif %}
+        {%- for kind, name in ns.slots %}
+          {%- set label = ns.labels.get(kind ~ ':' ~ name) or (name | replace('_', ' ') | replace('-', ' ') | capitalize) %}
+          {%- set ns.out = dict(ns.out, **{label: {'verb': 'show', 'body': {'kind': kind, 'name': name}, 'kind': kind, 'name': name, 'knobs': {}}}) %}
+        {%- endfor %}
+        {%- for name, p in presets.items() | sort
+              if (p.panel is not defined or p.panel is none or p.panel == panel) %}
+          {%- if (p.kind in ['fx', 'gif'] and p.knobs and (p.kind ~ ':' ~ p.name) in keys)
+                or (p.kind in ['stream', 'live'] and streams_ok) %}
+            {%- set ns.out = dict(ns.out, **{name: {'verb': 'show', 'body': {'preset': name}, 'kind': p.kind, 'name': p.name, 'knobs': p.knobs or {}}}) %}
+          {%- endif %}
+        {%- endfor %}
+        {%- for name, sc in scenes.items() | sort if sc.model == panel %}
+          {%- set label = (name | replace('_', ' ') | replace('-', ' ') | capitalize) ~ ' scene' %}
+          {%- set ns.out = dict(ns.out, **{label: {'verb': 'scene', 'body': {'scene': name}, 'kind': 'scene', 'name': name, 'knobs': {}}}) %}
+        {%- endfor %}
+        {{ ns.out }}
+      inputs: "{{ computed if fresh else (state_attr('sensor.ledwall_m4_input', 'inputs') or {}) }}"
+      sources: >-
+        {%- set ns = namespace(random=[], scenes=[], rest=[]) %}
+        {%- for label in inputs.keys() | sort if label != 'Server' %}
+          {%- if inputs[label].kind == 'random' %}{% set ns.random = ns.random + [label] %}
+          {%- elif inputs[label].kind == 'scene' %}{% set ns.scenes = ns.scenes + [label] %}
+          {%- else %}{% set ns.rest = ns.rest + [label] %}{% endif %}
+        {%- endfor %}
+        {{ (['Server'] if 'Server' in inputs else []) + ns.random + ns.scenes + ns.rest }}
+      current: >-
+        {%- set last = states('input_text.ledwall_m4_last_preset') %}
+        {%- set ns = namespace(exact=[], plain=[], loose=[]) %}
+        {%- if scene_now.get('random') %}
+          {%- for label, e in inputs.items() if e.kind == 'random' %}{% set ns.exact = ns.exact + [label] %}{% endfor %}
+        {%- elif scene_now.get('playing') and scene_now.get('name') %}
+          {%- for label, e in inputs.items() if e.kind == 'scene' and e.name == scene_now.get('name') %}{% set ns.exact = ns.exact + [label] %}{% endfor %}
+        {%- else %}
+          {%- set held = (now.get('values') if now.get('kind') == 'fx' else now.get('knobs')) or {} %}
+          {%- for label, e in inputs.items() if e.kind == now.get('kind') and (e.kind == 'server' or e.name == now.get('name')) %}
+            {%- if e.knobs and e.knobs == held %}{% set ns.exact = ns.exact + [label] %}
+            {%- elif not e.knobs %}{% set ns.plain = ns.plain + [label] %}
+            {%- else %}{% set ns.loose = ns.loose + [label] %}{% endif %}
+          {%- endfor %}
+        {%- endif %}
+        {%- set hit = ns.exact or ns.plain or ns.loose %}
+        {{ last if last in hit else (hit | first if hit else 'none') }}
+    sensor:
+      - name: Ledwall M4 input
+        unique_id: ledwall_m4_input
+        icon: mdi:television-play
+        state: "{{ current }}"
+        attributes:
+          source_list: "{{ sources }}"
+          inputs: "{{ inputs }}"
+
+  # On while a scene is playing and the board shows black. No scene has a
+  # black step, and any manual show (power-off included) stops the scene, so
+  # this means the board fell back to black on its own. Worth an alert.
+  - binary_sensor:
+      - name: Ledwall S3 scene dark
+        unique_id: ledwall_s3_scene_dark
+        icon: mdi:television-off
+        state: >-
+          {%- set s = states.sensor.ledwall_s3_status %}
+          {{ s is not none
+             and (s.attributes.scene or {}).get('playing') is sameas true
+             and (s.attributes.now or {}).get('kind') == 'black' }}
+      - name: Ledwall M4 scene dark
+        unique_id: ledwall_m4_scene_dark
+        icon: mdi:television-off
+        state: >-
+          {%- set s = states.sensor.ledwall_m4_status %}
+          {{ s is not none
+             and (s.attributes.scene or {}).get('playing') is sameas true
+             and (s.attributes.now or {}).get('kind') == 'black' }}
+
+# HomeKit rebuilds a TV when its source_list changes, but never when the old
+# or new state is `unavailable`, and a panel is unavailable whenever its
+# board holds no stream (the M4 reboots on every slot install). So rebuild
+# each TV 2 minutes after it comes back, and both 2 minutes after HA starts.
+# When nothing changed the rebuild is invisible: HA compares the accessory
+# hash first. Accessory mode keeps the pairing, room and input renames.
+automation:
+  - alias: "LED wall — refresh Apple Home inputs after a panel comes back"
+    id: ledwall_homekit_inputs_refresh
+    mode: parallel
+    triggers:
+      - trigger: state
+        entity_id:
+          - media_player.led_s3
+          - media_player.led_m4
+        from: "unavailable"
+        id: back
+      - trigger: homeassistant
+        event: start
+        id: start
+    actions:
+      # Let the board's first slot reports after a reboot settle. A preset
+      # changed while it was away is already in source_list (/presets is
+      # polled regardless); one changed after this point HA reloads itself.
+      - delay: "00:02:00"
+      - repeat:
+          for_each: >-
+            {{ [trigger.entity_id] if trigger.id == 'back'
+               else ['media_player.led_s3', 'media_player.led_m4'] }}
+          sequence:
+            # Still reachable, and never rebuild onto an empty list (the "TV
+            # with no inputs" trap). A second recovery in the window just
+            # rebuilds again.
+            - if: >-
+                {{ not is_state(repeat.item, 'unavailable')
+                   and (state_attr(repeat.item, 'source_list') or []) | count > 0 }}
+              then:
+                - action: homekit.reset_accessory
+                  data:
+                    entity_id: "{{ repeat.item }}"
+
+  # Panels follow your house scenes. `rules` maps each scene to the panel
+  # states it wants; edit it to match your own scenes. Every other scene
+  # leaves the panels alone.
+  #
+  # scene: command the panels in the opposite state. An unavailable panel is
+  # skipped (every command to it would 409) and caught up by:
+  # dropped: on/off -> unavailable stores the time in
+  # input_text.ledwall_<panel>_away_since.
+  # reconnect: unavailable -> on/off clears it and applies the newest scene
+  # in `rules` that names the panel, but ONLY if that scene fired after the
+  # stored drop time, so a short WiFi blip never undoes a manual on/off made
+  # since the last scene. not_from/not_to skip the restore-on-startup edge.
+  - alias: "LED wall — follow scenes"
+    id: ledwall_follow_scenes
+    mode: queued
+    max: 25
+    variables:
+      rules:
+        scene.movie: {media_player.led_m4: "off"}
+        scene.good_night: {media_player.led_s3: "off", media_player.led_m4: "off"}
+        scene.good_morning: {media_player.led_s3: "on", media_player.led_m4: "on"}
+      away:
+        media_player.led_s3: input_text.ledwall_s3_away_since
+        media_player.led_m4: input_text.ledwall_m4_away_since
+    triggers:
+      - trigger: state
+        entity_id:
+          - scene.movie
+          - scene.good_night
+          - scene.good_morning
+        not_from: ["unavailable"]
+        not_to: ["unavailable", "unknown"]
+        id: scene
+      - trigger: state
+        entity_id:
+          - media_player.led_s3
+          - media_player.led_m4
+        from: ["on", "off"]
+        to: "unavailable"
+        id: dropped
+      - trigger: state
+        entity_id:
+          - media_player.led_s3
+          - media_player.led_m4
+        from: "unavailable"
+        to: ["on", "off"]
+        id: reconnect
+    actions:
+      - if: "{{ trigger.id == 'dropped' }}"
+        then:
+          - action: input_text.set_value
+            target:
+              entity_id: "{{ away[trigger.entity_id] }}"
+            data:
+              value: "{{ trigger.to_state.last_changed.isoformat() }}"
+          - stop: "panel dropped; drop time stored"
+      - variables:
+          # {panel: wanted state} for this run.
+          plan: >-
+            {%- if trigger.id == 'scene' -%}
+              {{ rules[trigger.entity_id] }}
+            {%- else -%}
+              {%- set p = trigger.entity_id -%}
+              {%- set since = as_timestamp(states(away[p]), 0) -%}
+              {%- set best = namespace(t=0, want=none) -%}
+              {%- for s, r in rules.items() if p in r -%}
+                {%- set t = as_timestamp(states(s), 0) -%}
+                {%- if t > best.t -%}
+                  {%- set best.t = t -%}
+                  {%- set best.want = r[p] -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ {p: best.want} if since > 0 and best.t > since else {} }}
+            {%- endif -%}
+          turn_off: >-
+            {{ plan.items() | selectattr(1, 'eq', 'off') | map(attribute=0) | select('is_state', 'on') | list }}
+          turn_on: >-
+            {{ plan.items() | selectattr(1, 'eq', 'on') | map(attribute=0) | select('is_state', 'off') | list }}
+      # Back: clear before commanding, so one reconnect gets one attempt and a
+      # later restart cannot replay this scene.
+      - if: "{{ trigger.id == 'reconnect' }}"
+        then:
+          - action: input_text.set_value
+            target:
+              entity_id: "{{ away[trigger.entity_id] }}"
+            data:
+              value: ""
+      - if: "{{ turn_off | count > 0 }}"
+        then:
+          - action: media_player.turn_off
+            target:
+              entity_id: "{{ turn_off }}"
+      - if: "{{ turn_on | count > 0 }}"
+        then:
+          - action: media_player.turn_on
+            target:
+              entity_id: "{{ turn_on }}"
+
+script:
+  ledwall_show:
+    alias: "LED wall — show on a panel"
+    mode: parallel
+    fields:
+      panel:
+        description: "Panel id: s3 or m4"
+      spec:
+        description: 'Show body, e.g. {"preset": "Aurora"} or {"kind": "black"}'
+    sequence:
+      - action: rest_command.ledwall_post
+        data:
+          panel: "{{ panel }}"
+          verb: show
+          body: "{{ spec }}"
+        response_variable: resp
+        continue_on_error: true
+      - action: homeassistant.update_entity
+        target:
+          entity_id: "sensor.ledwall_{{ panel }}_status"
+      - if: "{{ resp is not defined or resp.status not in [200, 202] }}"
+        then:
+          # `stop` is not templated; the HTTP status is in the script trace.
+          - stop: "led-visualsgen did not take the show (not 200/202, or unreachable)"
+            error: true
+  ledwall_select_preset:
+    alias: "LED wall — select an input"
+    mode: parallel
+    fields:
+      panel:
+        description: "Panel id: s3 or m4"
+      preset:
+        description: "Input label, as in media_player.led_<panel>'s source_list"
+    sequence:
+      # What the label means *now*: the input sensor's `inputs` is rebuilt
+      # from every /status, /presets, /scenes and slot poll. Apple Home can
+      # show a list up to one rebuild old, so a label that has since gone
+      # stops here with an error (see the trace) and never reaches a board.
+      # `| string`: HA parses rendered results, so a label "2026" would
+      # otherwise travel as an int.
+      - variables:
+          entry: >-
+            {{ (state_attr('sensor.ledwall_' ~ panel ~ '_input', 'inputs') or {}).get(preset | string) }}
+      - if: "{{ entry is not mapping }}"
+        then:
+          - stop: "Not an input of this panel any more (removed, or pinned to the other one)"
+            error: true
+      - action: rest_command.ledwall_post
+        data:
+          panel: "{{ panel }}"
+          verb: "{{ entry.verb }}"
+          body: "{{ entry.body }}"
+        response_variable: resp
+        continue_on_error: true
+      - action: homeassistant.update_entity
+        target:
+          entity_id: "sensor.ledwall_{{ panel }}_status"
+      - if: "{{ resp is not defined or resp.status not in [200, 202] }}"
+        then:
+          - stop: "led-visualsgen did not take the input (not 200/202, or unreachable)"
+            error: true
+      - action: input_text.set_value
+        target:
+          entity_id: "input_text.ledwall_{{ panel }}_last_preset"
+        data:
+          value: "{{ preset | string }}"
+  ledwall_power:
+    alias: "LED wall — power a panel on or off"
+    mode: parallel
+    fields:
+      panel:
+        description: "Panel id: s3 or m4"
+      "on":
+        description: "true = back to what was up before off; false = black"
+    sequence:
+      - action: rest_command.ledwall_post
+        data:
+          panel: "{{ panel }}"
+          verb: power
+          body: "{{ {'on': on | bool} }}"
+        response_variable: resp
+        continue_on_error: true
+      - action: homeassistant.update_entity
+        target:
+          entity_id: "sensor.ledwall_{{ panel }}_status"
+      - if: "{{ resp is not defined or resp.status not in [200, 202] }}"
+        then:
+          - stop: "led-visualsgen did not take the power change (not 200/202, or unreachable)"
+            error: true
+
+# state: unavailable when the server or the board is unreachable (HomeKit shows
+# "No Response" — the honest answer, since every command would 409), checked
+# before black because /status keeps a gone board's last `now`; off on black;
+# on for anything else. A stream or live script counts as reachable with no
+# /stream hold: `now` reports it only while its :5001 socket is connected and
+# error-free (server.py Store.now), else it falls back to the board's slot.
+media_player:
+  - platform: universal
+    name: LED S3
+    unique_id: ledwall_s3_tv
+    device_class: tv
+    state_template: >-
+      {%- set s = states.sensor.ledwall_s3_status %}
+      {%- set now = (s.attributes.now if s else none) or {} %}
+      {%- if s is none or s.state in ['unavailable', 'unknown'] %}unavailable
+      {%- elif (s.attributes.streams | int(0)) == 0 and now.kind not in ['stream', 'live'] %}unavailable
+      {%- elif now.kind == 'black' %}off
+      {%- else %}on{% endif %}
+    attributes:
+      source: sensor.ledwall_s3_input
+      source_list: sensor.ledwall_s3_input|source_list
+    commands:
+      turn_on:
+        action: script.ledwall_power
+        data:
+          panel: s3
+          "on": true
+      turn_off:
+        action: script.ledwall_power
+        data:
+          panel: s3
+          "on": false
+      select_source:
+        action: script.ledwall_select_preset
+        data:
+          panel: s3
+          preset: "{{ source }}"
+  - platform: universal
+    name: LED M4
+    unique_id: ledwall_m4_tv
+    device_class: tv
+    state_template: >-
+      {%- set s = states.sensor.ledwall_m4_status %}
+      {%- set now = (s.attributes.now if s else none) or {} %}
+      {%- if s is none or s.state in ['unavailable', 'unknown'] %}unavailable
+      {%- elif (s.attributes.streams | int(0)) == 0 and now.kind not in ['stream', 'live'] %}unavailable
+      {%- elif now.kind == 'black' %}off
+      {%- else %}on{% endif %}
+    attributes:
+      source: sensor.ledwall_m4_input
+      source_list: sensor.ledwall_m4_input|source_list
+    commands:
+      turn_on:
+        action: script.ledwall_power
+        data:
+          panel: m4
+          "on": true
+      turn_off:
+        action: script.ledwall_power
+        data:
+          panel: m4
+          "on": false
+      select_source:
+        action: script.ledwall_select_preset
+        data:
+          panel: m4
+          preset: "{{ source }}"
+
+# One accessory-mode HomeKit entry per panel: HomeKit only shows a TV's
+# power and input UI for a Television accessory in accessory mode. Pick free
+# ports; if HA has several network interfaces, add `advertise_ip` with the
+# address your Apple devices can reach. If you also run a HomeKit bridge that
+# includes the media_player domain, exclude these two entities from it, or
+# each TV appears twice.
+homekit:
+  - name: LED S3
+    port: 21068
+    mode: accessory
+    filter:
+      include_entities:
+        - media_player.led_s3
+  - name: LED M4
+    port: 21069
+    mode: accessory
+    filter:
+      include_entities:
+        - media_player.led_m4

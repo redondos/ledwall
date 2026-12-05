@@ -51,9 +51,9 @@ on GitHub-hosted runners; pushes to `main` rerun it on the self-hosted
    - builds the image natively on the `ledwall-build` runners (buildah);
    - pushes `led-visualsgen:0.22.1` to the registry in the repository secret
      `LEDWALL_PUSH_REGISTRY` and writes the digest to the run summary.
-4. Deploy from the gitops repo: bump the tag in
-   `argocd/visuals/led-visualsgen/values/microk8s.yaml` and the chart's
-   `values.yaml`/`appVersion` (plus the chart `version`), and open a PR.
+4. Deploy: bump `version` and `appVersion` in
+   [`deploy/helm/led-visualsgen/Chart.yaml`](../deploy/helm/led-visualsgen/Chart.yaml)
+   in the same PR as `__version__`, or set `image.tag` in your own values.
 
 A release that fails **before** the push published nothing: fix it on `main`,
 then move the tag (`git push origin :refs/tags/v0.22.1`, re-tag the new
@@ -86,25 +86,20 @@ workflow will then refuse to rebuild it, which is the point.
 
 ## Deployment
 
-Manifests live in the private gitops repo at
-`argocd/visuals/led-visualsgen/`:
-
-| File | What it is |
-|---|---|
-| `app.yaml` | Picked up by the `apps-from-local-charts` ApplicationSet (namespace `visuals`, `CreateNamespace=true`). |
-| `led-visualsgen-chart/` | Deployment, Service, PVC. |
-| `values/microk8s.yaml` | Image tag and the pinned LoadBalancer IP. |
-| `resources/global-network-policy.yaml` | Calico: ingress TCP 8080 from the `hermes` namespace and from LAN `192.0.2.0/24`, egress to kube-dns only. |
+The Helm chart is [`deploy/helm/led-visualsgen/`](../deploy/helm/led-visualsgen/)
+(Deployment, Service, PVC, optional Ingress); its README covers install and
+the settings that matter. The reference deployment adds, in its own values:
 
 - LAN: **`192.0.2.159:8080`**, a MetalLB VIP pinned with
-  `metallb.universe.tf/loadBalancerIPs`. This is the board's
-  `MATRIX_LED_SERVER`, so it must never float.
-- In-cluster: `http://led-visualsgen.visuals.svc.cluster.local:8080`, which is
-  what hermes calls.
-- Storage: PVC `led-visualsgen-data` (`nfs`, 100 Mi) at `/data`.
+  `service.loadBalancerIPs`. This is the boards' `MATRIX_LED_SERVER`, so it
+  must never float.
+- In-cluster: `http://led-visualsgen.<namespace>.svc.cluster.local:8080`,
+  which is what an agent or Home Assistant in the cluster calls.
+- Storage: the chart's claim `led-visualsgen-data` (100 Mi) at `/data`.
+- A network policy admitting TCP 8080 from the agent's namespace and from
+  the LAN, with egress to DNS only (plus the boards, for streaming).
 
-Bump the tag in `values/microk8s.yaml` and the chart's `values.yaml` together
-to a version the release workflow published ([Release](#release)).
+Deploy only versions the release workflow published ([Release](#release)).
 
 ## Network topology — three subnets, one of them NATed
 

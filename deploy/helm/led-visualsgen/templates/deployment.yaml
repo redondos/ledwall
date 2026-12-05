@@ -1,0 +1,123 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: led-visualsgen
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: led-visualsgen
+    app.kubernetes.io/part-of: ledwall
+spec:
+  replicas: 1
+  # One writer of a ReadWriteOnce volume: never overlap two pods on it.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: led-visualsgen
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: led-visualsgen
+        app.kubernetes.io/part-of: ledwall
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: led-visualsgen
+          image: "{{ required "image.repository is required: there is no public image, see values.yaml" .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.port }}
+              protocol: TCP
+          env:
+            - name: DATA_DIR
+              value: /data
+            - name: HOST
+              value: 0.0.0.0
+            - name: PORT
+              value: {{ .Values.port | quote }}
+            {{- with .Values.boardWebPassword.existingSecret }}
+            - name: WEB_PASSWORD_S3
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.boardWebPassword.key }}
+                  optional: true
+            {{- end }}
+            {{- if .Values.ownerPassword.existingSecret }}
+            - name: OWNER_PASSWORD_FILE
+              value: /etc/ledwall-owner/password
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # /healthz never touches the volume or waits on a bake, so a long
+          # render cannot get the pod killed.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if .Values.ownerPassword.existingSecret }}
+            - name: owner
+              mountPath: /etc/ledwall-owner
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: led-visualsgen-data
+        {{- with .Values.ownerPassword.existingSecret }}
+        # 0440 with the pod's fsGroup: the non-root server can read it.
+        - name: owner
+          secret:
+            secretName: {{ . }}
+            optional: true
+            defaultMode: 0440
+            items:
+              - key: {{ $.Values.ownerPassword.key }}
+                path: password
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

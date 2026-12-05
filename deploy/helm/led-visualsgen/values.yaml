@@ -1,0 +1,115 @@
+# led-visualsgen: default values. Copy the parts you change into your own
+# values file; every default here is neutral and holds no address or secret.
+
+# There is no public image. Build it from the repo root and push it to a
+# registry your cluster can pull from:
+#   podman build --platform linux/amd64 -f visualsgen/Dockerfile -t <registry>/led-visualsgen:<tag> .
+# (.github/workflows/release.yml does the same on a vX.Y.Z tag.)
+image:
+  repository: ""  # required
+  tag: ""         # defaults to the chart's appVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# One HTTP port for the container and the Service.
+port: 8080
+
+# Boards cannot resolve cluster DNS and their server URL is pinned in each
+# board's settings.toml, so they need an address that never moves: a
+# LoadBalancer with a pinned IP, or a NodePort/hostNetwork setup of your own.
+service:
+  type: ClusterIP
+  port: 8080
+  # Only rendered for type LoadBalancer. Local keeps the boards' real source
+  # address, which a network policy admitting them by subnet relies on.
+  externalTrafficPolicy: Local
+  # A pinned MetalLB address (rendered as metallb.universe.tf/loadBalancerIPs).
+  loadBalancerIPs: ""
+  annotations: {}
+
+# The web UI for people. Boards never use this route: put SSO or any other
+# auth in front of it freely, the boards talk to the Service address directly.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  #  - host: ledwall.example.com
+  tls: []
+  #  - secretName: ledwall-tls
+  #    hosts: [ledwall.example.com]
+
+# Per-panel GIFs and sidecars, the catalog entries you add, presets, scenes
+# and schedules. Small (a few MB), but it is the only copy of what you made:
+# back it up, and the claim survives `helm uninstall` by default.
+persistence:
+  storageClass: ""  # cluster default when empty
+  size: 100Mi
+  annotations:
+    helm.sh/resource-policy: keep
+
+# The S3's CircuitPython web-workflow password, which lets PUT /fx/<name>.py
+# write an effect to the board's flash. Optional: without it that one
+# endpoint answers 503. Create it yourself, e.g.
+#   kubectl create secret generic led-board-web --from-literal=S3_WEB_PASSWORD=...
+boardWebPassword:
+  existingSecret: ""
+  key: S3_WEB_PASSWORD
+
+# The owner's browser sign-in password (POST /owner). Optional: without it
+# sign-in answers 503, and owner writes still work from loopback
+# (kubectl port-forward) and from namespaces listed in LEDWALL_CALLER_NAMES.
+ownerPassword:
+  existingSecret: ""
+  key: password
+
+# Extra container env. The server's own settings (docs/configuration.md):
+#   STREAM_HOST_S3        the S3's address, enables live streaming to it
+#   LEDWALL_CALLER_NAMES  JSON {"<namespace>": "<display name>"} trusted as owner
+#   LEDWALL_TZ            IANA zone for the clock script and new catalog entries' dates
+#   SESSION_LINKS         JSON {"<namespace>": "<url with {session}>"} for the UI's info links
+# DATA_DIR, HOST and PORT are set by the chart.
+env: []
+#  - name: STREAM_HOST_S3
+#    value: "192.0.2.10"
+#  - name: LEDWALL_CALLER_NAMES
+#    value: '{"home-assistant": "Home Assistant"}'
+#  - name: LEDWALL_TZ
+#    value: "America/New_York"
+
+# Extra volumes and mounts, e.g. a CA bundle for an egress proxy.
+extraVolumes: []
+extraVolumeMounts: []
+
+# Pod annotations. Live streaming needs the pod to reach the S3's frame port
+# (TCP 5001); if the boards sit on a network the pod cannot route to, a
+# Multus attachment onto that network goes here.
+podAnnotations: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+# The process writes only to /data.
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

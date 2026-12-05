@@ -1,0 +1,13 @@
+apiVersion: v2
+name: led-visualsgen
+description: |
+  The ledwall server: bakes GIF loops, streams live frames and runs shows,
+  scenes and schedules for HUB75 LED panels driven by Adafruit MatrixPortal
+  boards, with a web UI at / and the JSON API it uses. Boards hold
+  /p/<panel>/stream open and receive pushes; nothing polls.
+home: https://github.com/redondos/ledwall
+sources:
+  - https://github.com/redondos/ledwall
+version: 0.34.3
+appVersion: "0.34.3"
+type: application

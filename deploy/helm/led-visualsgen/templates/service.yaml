@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: led-visualsgen
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: led-visualsgen
+    app.kubernetes.io/part-of: ledwall
+  {{- if or .Values.service.loadBalancerIPs .Values.service.annotations }}
+  annotations:
+    {{- with .Values.service.loadBalancerIPs }}
+    metallb.universe.tf/loadBalancerIPs: {{ . | quote }}
+    {{- end }}
+    {{- with .Values.service.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- if eq .Values.service.type "LoadBalancer" }}
+  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
+  {{- end }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    app.kubernetes.io/name: led-visualsgen

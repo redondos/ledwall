@@ -42,9 +42,9 @@ as a square; aurora is brightened for screens.
   assets; CI builds the container image.
 - **Is made to be driven by other software.** Everything the UI does is a
   plain HTTP call, so home automation, AI agents and `curl` all use the same
-  API. In the author's setup, Home Assistant presents each panel to Apple Home
-  as a TV, and an agent makes and installs new visuals on request. Guests can
-  play things; only the owner can write to flash.
+  API: an agent makes new visuals on request, and Home Assistant presents each
+  panel to Apple Home as a TV ([Integrations](#integrations)). Guests can play
+  things; only the owner can write to flash.
 - **Keeps working offline.** Each board falls back to the GIFs and effects on
   its flash, cycled with its side buttons. Network faults never stall
   playback, and the boards pull firmware updates from the server.
@@ -122,6 +122,74 @@ Video (local file, direct stream URL, or a page URL through yt-dlp):
 
 Useful flags (pass through the launcher): `--port /dev/cu.usbmodemXXX` if
 auto-detection picks wrong, `--opc-port`/`--listen` to move the OPC server.
+
+## Integrations
+
+### Make visuals with an AI agent
+
+[`integrations/agents/led-display/SKILL.md`](integrations/agents/led-display/SKILL.md)
+is a skill for any agent that loads `SKILL.md` files (Claude Code, Hermes and
+others). Give the agent the skill and the server's address in `$VISUALS_API`,
+and it can be asked things like *"something calm and teal on the small
+screen"*, *"make it slower"*, *"put a countdown to midnight on it"*, or
+*"turn the big screen off"*. For something new, it picks the right kind:
+
+- **an on-board effect** (`PUT /fx/<name>.py`): the server runs it under the
+  ulab simulator, refuses it with the broken rule named (too bright, static,
+  no true black) or writes it to the board's flash, where it keeps running
+  with the server down;
+- **a live script** (`PUT /live/<id>.py`) when it needs the time or outside
+  data, streamed and never written to flash;
+- **a catalog GIF** for a specific piece of art, with its generator saved
+  beside it.
+
+It confirms every change from the board's own report, never on a timer, and
+records the request that made each visual (`PUT /info/...`), which the web
+UI shows on the visual's info sheet. The skill also teaches it the one rule
+that protects the hardware: never rebake changing content on a timer, since
+that wears out the flash.
+
+### Home Assistant and Apple Home
+
+[`integrations/home-assistant/`](integrations/home-assistant/) is a Home
+Assistant package that turns each panel into a TV in Apple Home: power on
+and off, an input list of everything the panel can play without a flash
+write (effects, its own GIFs, scenes, saved presets), Siri, and automations.
+New presets show up as inputs within minutes, and the panels can follow your
+house scenes. Its README has the install and pairing steps.
+
+### Chromatik, TouchDesigner and video
+
+The bridge takes frames from anything that speaks OPC: the Chromatik
+projects are in [`integrations/chromatik/`](integrations/chromatik/), a
+TouchDesigner sender is in [`integrations/td/`](integrations/td/), and
+`--video` plays files and YouTube URLs ([Playing video](docs/video.md)).
+
+### Plain HTTP
+
+```sh
+curl -X POST $VISUALS_API/p/s3/show -d '{"kind":"fx","name":"aurora","knobs":{"SPEED":0.5}}'
+curl -X POST $VISUALS_API/p/m4/power -d '{"on":false}'
+curl $VISUALS_API/p/s3/examples   # what this panel can be asked, built from its live state
+```
+
+The full API is in [Server (led-visualsgen)](docs/visualsgen.md).
+
+## Deploy on Kubernetes
+
+[`deploy/helm/led-visualsgen/`](deploy/helm/led-visualsgen/) runs the server
+as one pod with a small volume. Build the image (there is no public one),
+then:
+
+```sh
+helm install ledwall deploy/helm/led-visualsgen -n ledwall --create-namespace \
+  --set image.repository=registry.example/led-visualsgen
+```
+
+The chart's README covers the parts that need care: a fixed address for the
+boards, an Ingress for people only, and a network route to the S3 for live
+streaming. Outside Kubernetes, `podman run -p 8080:8080` on the same image is
+enough.
 
 ## Why USB instead of WiFi
 
