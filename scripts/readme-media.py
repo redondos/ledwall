@@ -4,7 +4,8 @@
 
 generative/: the on-board effects, run through ledwall.fxsim (the same code
 the S3 runs), and the bridge's procedural patterns, each from a mature state
-(Gray-Scott after its seeding phase, fire once lit). visuals/: two catalog
+(Gray-Scott after its seeding phase, fire once lit), plus Gray-Scott's labyrinth
+regime growing from its seed squares. visuals/: two catalog
 GIFs. Everything is a 64x64 frame scaled 3x nearest-neighbor so each LED stays
 a crisp square, then palette-quantized to keep the README light.
 """
@@ -24,15 +25,17 @@ from ledwall.geometry import Geometry  # noqa: E402
 OUT = REPO / "docs" / "screenshots"
 K = 3
 
-# effect, warm-up steps, frames kept, steps per kept frame, brightness gain, ms per frame.
-# Aurora is built dark for a bright LED panel; the gain makes it legible on a screen.
+# output, effect, knobs, warm-up steps, frames kept, steps per kept frame, brightness gain,
+# ms per frame. Aurora is built dark for a bright LED panel; the gain makes it legible on a screen.
 EFFECTS = [
-    ("gray_scott", 1500, 80, 4, 1.0, 80),
-    ("ripples", 240, 60, 1, 1.0, 83),
-    ("aurora", 120, 72, 1, 2.0, 83),
+    ("gray_scott", "gray_scott", {}, 1500, 80, 4, 1.0, 80),
+    # Ends at step 780: the settled labyrinth trips the effect's stall reseed at step 799.
+    ("gray_scott_labyrinth", "gray_scott", {"F": "0.030", "K": "0.057"}, 0, 78, 10, 1.0, 80),
+    ("ripples", "ripples", {}, 240, 60, 1, 1.0, 83),
+    ("aurora", "aurora", {}, 120, 72, 1, 2.0, 83),
 ]
 # pattern, fps, frames rendered and discarded first (fire starts cold)
-PATTERNS = [("plasma", 15, 0), ("fire", 20, 40), ("particles", 20, 0)]
+PATTERNS = [("fire", 20, 40), ("particles", 20, 0)]
 CATALOG = ["disco-ball", "la-palma"]
 
 
@@ -51,8 +54,8 @@ def save(frames, path, ms, colors=128):
 def main() -> int:
     gen = OUT / "generative"
     gen.mkdir(parents=True, exist_ok=True)
-    for name, warm, n, step, gain, ms in EFFECTS:
-        sim = fxsim.Sim(name, seed=1)
+    for out, name, knobs, warm, n, step, gain, ms in EFFECTS:
+        sim = fxsim.Sim(name, seed=1, knobs=knobs)
         for _ in range(warm):
             sim.frame()
         frames = []
@@ -60,7 +63,7 @@ def main() -> int:
             for _ in range(step - 1):
                 sim.frame()
             frames.append(np.clip(np.asarray(sim.rgb(), dtype=np.float32) * gain, 0, 255))
-        save(frames, gen / f"{name}.gif", ms)
+        save(frames, gen / f"{out}.gif", ms)
     geo = Geometry.of("64x64")
     for pat, fps, skip in PATTERNS:
         render, loop = make_test_renderer(pat, "", "plasma", geo)

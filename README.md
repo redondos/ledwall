@@ -9,7 +9,7 @@ panels that keep playing when the network goes away.
   <img src="docs/screenshots/generative/gray_scott.gif" width="160" alt="Gray-Scott reaction-diffusion">
   <img src="docs/screenshots/generative/aurora.gif" width="160" alt="Aurora">
   <img src="docs/screenshots/generative/ripples.gif" width="160" alt="Ripples">
-  <img src="docs/screenshots/generative/plasma.gif" width="160" alt="Plasma">
+  <img src="docs/screenshots/generative/gray_scott_labyrinth.gif" width="160" alt="Gray-Scott labyrinth growing from its seed">
 </p>
 <p align="center">
   <img src="docs/screenshots/generative/fire.gif" width="160" alt="Fire">
@@ -18,9 +18,9 @@ panels that keep playing when the network goes away.
   <img src="docs/screenshots/visuals/la-palma.gif" width="160" alt="La Palma">
 </p>
 <p align="center"><sub>
-Computed live, not played back: Gray-Scott reaction-diffusion (4× speed), aurora and
-ripples run on the board's microcontroller; plasma, fire and particles are rendered on
-the host. The last two are pixel-art loops from the catalog. All at 64×64, each LED drawn
+Computed live, not played back: Gray-Scott reaction-diffusion in two regimes (crawling
+spots at 4× speed, and a labyrinth growing from its seed squares), aurora and ripples run
+on the board's microcontroller; fire and particles are rendered on the host. The last two are pixel-art loops from the catalog. All at 64×64, each LED drawn
 as a square; aurora is brightened for screens.
 </sub></p>
 
