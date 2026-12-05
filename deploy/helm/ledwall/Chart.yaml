@@ -1,5 +1,5 @@
 apiVersion: v2
-name: led-visualsgen
+name: ledwall
 description: |
   The ledwall server: bakes GIF loops, streams live frames and runs shows,
   scenes and schedules for HUB75 LED panels driven by Adafruit MatrixPortal

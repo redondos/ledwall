@@ -229,7 +229,7 @@ of ~1.34 MB — a 4 s clip at 20 fps/64 colours came out at 40 KB, but real
 footage dithers far worse than the synthetic patterns do.
 
 [Server mode](server-mode.md#server-mode-k8s) has the same flash cost *and* cannot bake video
-yet: the `led-visualsgen` image ships `ledwall.gen` but no ffmpeg or
+yet: the server image ships `ledwall.gen` but no ffmpeg or
 yt-dlp binary, so `POST /pattern` has no video source. There is no flash-free
 untethered path today — the board's WiFi route is capped at ~10 Hz by the
 ESP32SPI constraint in [Why this exists](../README.md#why-this-exists), which is why the

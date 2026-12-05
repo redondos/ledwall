@@ -183,17 +183,17 @@ curl -X POST $VISUALS_API/p/m4/power -d '{"on":false}'
 curl $VISUALS_API/p/s3/examples   # what this panel can be asked, built from its live state
 ```
 
-The full API is in [Server (led-visualsgen)](docs/visualsgen.md).
+The full API is in [Server](docs/visualsgen.md).
 
 ## Deploy on Kubernetes
 
-[`deploy/helm/led-visualsgen/`](deploy/helm/led-visualsgen/) runs the server
+[`deploy/helm/ledwall/`](deploy/helm/ledwall/) runs the server
 as one pod with a small volume. Build the image (there is no public one),
 then:
 
 ```sh
-helm install ledwall deploy/helm/led-visualsgen -n ledwall --create-namespace \
-  --set image.repository=registry.example/led-visualsgen
+helm install ledwall deploy/helm/ledwall -n ledwall --create-namespace \
+  --set image.repository=registry.example/ledwall
 ```
 
 The chart's README covers the parts that need care: a fixed address for the
@@ -215,10 +215,10 @@ enough.
 | [Chromatik from an agent](docs/chromatik.md) | chromatik-mcp: setup, skills, restarts, `ImagePattern`, `ScriptPattern` |
 | [USB bridge protocol](docs/usb-protocol.md) | Wire framing bridge → device, measured performance |
 | [Server mode](docs/server-mode.md) | Board side of the held `/stream`: arbitration table, configuration, flash wear |
-| [Server (led-visualsgen)](docs/visualsgen.md) | Writers, running locally, the API, limits and failure modes |
+| [Server](docs/visualsgen.md) | Writers, running locally, the API, limits and failure modes |
 | [Configuration](docs/configuration.md) | Every env var, board `settings.toml` key and CI secret, with neutral defaults |
-| [led-visualsgen deploy](docs/visualsgen-deploy.md) | Test locally, release by tag, CI and runner security, deployment, network topology |
-| [Helm chart](deploy/helm/led-visualsgen/) | Install on Kubernetes and the settings that need care |
+| [Server deploy](docs/visualsgen-deploy.md) | Test locally, release by tag, CI and runner security, deployment, network topology |
+| [Helm chart](deploy/helm/ledwall/) | Install on Kubernetes and the settings that need care |
 | [`firmware/README.md`](firmware/README.md) | The CircuitPython versions each board runs (download them; they are not in the repo) |
 | [Device maintenance](docs/device-maintenance.md) | Updating `code.py`, firmware self-update, firmware versions |
 | [Troubleshooting](docs/troubleshooting.md) | Symptom → cause entries from this hardware |

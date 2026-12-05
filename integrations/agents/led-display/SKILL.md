@@ -6,7 +6,7 @@ description: "Use when the user asks to put something on, change, tune or inspec
 # LED panels (ledwall)
 
 You drive the panels through one HTTP API, the ledwall server, at
-`$VISUALS_API` (for example `http://led-visualsgen.ledwall.svc.cluster.local:8080`).
+`$VISUALS_API` (for example `http://ledwall.ledwall.svc.cluster.local:8080`).
 You never talk to a board directly: boards hold a stream open to the server,
 and the server relays to them.
 

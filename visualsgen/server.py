@@ -1,4 +1,4 @@
-"""led-visualsgen — bake ledwall.gen patterns into GIF loops for both LED panels.
+"""ledwall server: bake ledwall.gen patterns into GIF loops for both LED panels.
 
 This is modality 2 of the LED pipeline. Modality 1 is the Mac-tethered USB
 stream (`ledwall` on the Mac, untouched); modality 3 is each device's own flash
@@ -716,7 +716,7 @@ class Catalog:
                 row["notes"] = it["_notes"]
             patterns.append(row)
         _write_atomic(root / "registry.json",
-                      json.dumps({"_comment": "led-visualsgen writable catalog; seed set "
+                      json.dumps({"_comment": "ledwall writable catalog; seed set "
                                               "is baked into the image", "patterns": patterns},
                                  indent=2).encode() + b"\n")
 
@@ -5557,7 +5557,7 @@ def firmware_etag(panel: Panel) -> str | None:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "led-visualsgen/" + ledwall.__version__
+    server_version = "ledwall/" + ledwall.__version__
     sys_version = ""
 
     bakery: Bakery      # injected on the class by main()
@@ -7850,7 +7850,7 @@ def main():
     Handler.schedules.start()
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     httpd.daemon_threads = True
-    log("[serve] led-visualsgen on http://%s:%d (data %s, ui %d bytes)"
+    log("[serve] ledwall on http://%s:%d (data %s, ui %d bytes)"
         % (args.host, args.port, data_dir, len(ui_body)))
     for panel in PANELS:
         log("[serve]   %-3s %-18s %-6s cap %4dKB  /p/%s/"

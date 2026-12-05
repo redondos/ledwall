@@ -1,11 +1,10 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: led-visualsgen
+  name: {{ include "ledwall.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: led-visualsgen
-    app.kubernetes.io/part-of: ledwall
+    {{- include "ledwall.labels" . | nindent 4 }}
 spec:
   replicas: 1
   # One writer of a ReadWriteOnce volume: never overlap two pods on it.
@@ -13,12 +12,11 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      app.kubernetes.io/name: led-visualsgen
+      app.kubernetes.io/name: {{ include "ledwall.fullname" . }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: led-visualsgen
-        app.kubernetes.io/part-of: ledwall
+        {{- include "ledwall.labels" . | nindent 8 }}
       {{- with .Values.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
@@ -32,7 +30,7 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
-        - name: led-visualsgen
+        - name: {{ include "ledwall.fullname" . }}
           image: "{{ required "image.repository is required: there is no public image, see values.yaml" .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
@@ -94,7 +92,7 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: {{ .Values.persistence.existingClaim | default "led-visualsgen-data" }}
+            claimName: {{ .Values.persistence.existingClaim | default (printf "%s-data" (include "ledwall.fullname" .)) }}
         {{- with .Values.ownerPassword.existingSecret }}
         # 0440 with the pod's fsGroup: the non-root server can read it.
         - name: owner

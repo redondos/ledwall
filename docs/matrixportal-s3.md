@@ -323,7 +323,7 @@ instead; `rx` versus `gif:` is unambiguous:
 
 ## Server mode for both panels
 
-One `led-visualsgen` process serves both boards on panel-scoped paths, so the
+One server process serves both boards on panel-scoped paths, so the
 S3 needs no second instance and no second port:
 
 ```sh
@@ -335,4 +335,4 @@ uv run visualsgen/server.py --port 8080 --data-dir ./data
 derived from its `WIDTH`/`HEIGHT` so a panel swap cannot leave a board
 fetching the other display's loop. The store is one subdirectory per panel
 (`data/m4/`, `data/s3/`), and a bake names its target — see
-[Server (led-visualsgen)](visualsgen.md#server-led-visualsgen).
+[Server](visualsgen.md#server).

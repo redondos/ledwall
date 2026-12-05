@@ -1,7 +1,7 @@
 # Server mode (k8s)
 
-The third way to get pixels on the panel: `led-visualsgen` (namespace
-`visuals`, the private gitops repo) bakes a GIF loop per panel in the cluster and each
+The third way to get pixels on the panel: the server (deployed with
+[the Helm chart](../deploy/helm/ledwall/)) bakes a GIF loop per panel in the cluster and each
 board fetches its own over WiFi — no Mac, no bridge, no cable except power.
 
 Verified end-to-end on hardware 2026-08-16: `POST /pattern {"test":"text",
@@ -32,7 +32,7 @@ existing `CIRCUITPY_WIFI_SSID` / `CIRCUITPY_WIFI_PASSWORD` (which server mode
 reuses; without an SSID it logs one line and stays off):
 
 ```toml
-MATRIX_LED_SERVER = "http://192.0.2.159:8080"   # pinned LoadBalancer IP of led-visualsgen
+MATRIX_LED_SERVER = "http://192.0.2.159:8080"   # pinned LoadBalancer IP of the server
 ```
 
 Since CircuitPython 10.x the whole client stack — `adafruit_esp32spi/`,

@@ -1,18 +1,17 @@
-# led-visualsgen — bakes ledwall.gen patterns into GIF loops for BOTH LED
+# The ledwall server: bakes ledwall.gen patterns into GIF loops for BOTH LED
 # panels (64x32 MatrixPortal M4 + 64x64 MatrixPortal S3) and serves them,
-# plus a web UI, over one HTTP port. Deployed to the microk8s cluster as
-# `visuals/led-visualsgen` (the gitops repo: argocd/visuals/led-visualsgen/).
+# plus a web UI, over one HTTP port. Deployed with deploy/helm/ledwall/.
 #
 # Released images are built by CI, not by hand: pushing tag vX.Y.Z runs
 # .github/workflows/release.yml on the cluster's ledwall-build runners and
-# publishes registry.example.home/led-visualsgen:X.Y.Z. See
+# publishes registry.example.home/ledwall:X.Y.Z. See
 # docs/visualsgen-deploy.md "Release".
 #
 # A local build, to try the image before tagging, runs from the repo root,
 # NOT from visualsgen/ (the image needs the ledwall/ package, which server.py
 # imports rather than duplicating):
 #
-#   podman build --platform linux/amd64 -f visualsgen/Dockerfile -t led-visualsgen:dev .
+#   podman build --platform linux/amd64 -f visualsgen/Dockerfile -t ledwall:dev .
 #
 # The cluster node is linux/amd64; on an Apple Silicon Mac --platform makes
 # that a qemu cross-build. The base is fully qualified because buildah on the

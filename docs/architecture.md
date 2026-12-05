@@ -5,7 +5,7 @@ this file is why the system is shaped that way.
 
 ## Where visuals live, and who makes them
 
-**Every visual lives in led-visualsgen** — the library (`GET /catalog`) is
+**Every visual lives in the server** — the library (`GET /catalog`) is
 the one place to pick from, the web UI is its face, and `POST /show` is
 the one verb that puts anything on a panel. Three kinds of visual, three
 makers, none of them the UI:
@@ -113,7 +113,7 @@ function, not a closure.
   generators and renders each panel at its own geometry, so there is exactly
   one copy of the exact-loop math — a `particles` bake reproduces
   `catalog/gifs/0-particles.gif` exactly when it runs on the architecture that baked
-  it (see [Server](visualsgen.md#server-led-visualsgen) for the 2-byte cross-arch caveat).
+  it (see [Server](visualsgen.md#server) for the 2-byte cross-arch caveat).
 - Reader and writer are decoupled everywhere frames flow: the bridge keeps
   only the newest frame (senders are never back-pressured, the board can
   never be flooded), and the device's framebuffer blit is a single C-level

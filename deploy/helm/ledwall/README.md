@@ -1,4 +1,4 @@
-# led-visualsgen Helm chart
+# ledwall Helm chart
 
 Runs the ledwall server (`visualsgen/`) on Kubernetes: one pod, one small
 volume, a Service the boards talk to and an optional Ingress for people.
@@ -10,8 +10,8 @@ pull from (the release workflow does this on a `vX.Y.Z` tag):
 
 ```sh
 podman build --platform linux/amd64 -f visualsgen/Dockerfile \
-  -t registry.example/led-visualsgen:0.34.3 .
-podman push registry.example/led-visualsgen:0.34.3
+  -t registry.example/ledwall:0.34.3 .
+podman push registry.example/ledwall:0.34.3
 ```
 
 Then, with a values file of your own:
@@ -19,7 +19,7 @@ Then, with a values file of your own:
 ```yaml
 # my-values.yaml
 image:
-  repository: registry.example/led-visualsgen
+  repository: registry.example/ledwall
 service:
   type: LoadBalancer
   loadBalancerIPs: "192.0.2.50"   # the address the boards' settings.toml points at
@@ -31,7 +31,7 @@ env:
 ```
 
 ```sh
-helm install ledwall deploy/helm/led-visualsgen -n ledwall --create-namespace -f my-values.yaml
+helm install ledwall deploy/helm/ledwall -n ledwall --create-namespace -f my-values.yaml
 ```
 
 Every setting is documented in [`values.yaml`](values.yaml); the server's own
@@ -56,5 +56,5 @@ environment variables are in [docs/configuration.md](../../../docs/configuration
   `LEDWALL_CALLER_NAMES`, which is how an agent or Home Assistant running in
   the cluster gets owner rights.
 
-Resource names are fixed (`led-visualsgen`, claim `led-visualsgen-data`), so
-install one release per namespace.
+Objects are named `ledwall` (the claim `ledwall-data`); set `fullnameOverride`
+to change that. Install one release per namespace.

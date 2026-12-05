@@ -1,9 +1,9 @@
-# led-visualsgen: default values. Copy the parts you change into your own
+# ledwall: default values. Copy the parts you change into your own
 # values file; every default here is neutral and holds no address or secret.
 
 # There is no public image. Build it from the repo root and push it to a
 # registry your cluster can pull from:
-#   podman build --platform linux/amd64 -f visualsgen/Dockerfile -t <registry>/led-visualsgen:<tag> .
+#   podman build --platform linux/amd64 -f visualsgen/Dockerfile -t <registry>/ledwall:<tag> .
 # (.github/workflows/release.yml does the same on a vX.Y.Z tag.)
 image:
   repository: ""  # required
@@ -11,6 +11,10 @@ image:
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
+
+# Name for every object (Deployment, Service, Ingress, the claim as <name>-data)
+# and the app.kubernetes.io/name selector label.
+fullnameOverride: ""  # defaults to ledwall
 
 # One HTTP port for the container and the Service.
 port: 8080

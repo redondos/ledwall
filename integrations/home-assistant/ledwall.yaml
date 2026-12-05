@@ -85,7 +85,7 @@ rest:
 
 # The last input chosen from HA: only the tie-break for which input is
 # checked when two inputs show the same thing. "Power on" no longer
-# reads it — led-visualsgen remembers what black replaced.
+# reads it — the server remembers what black replaced.
 input_text:
   ledwall_s3_last_preset:
     name: LED S3 last input
@@ -107,7 +107,7 @@ input_text:
 # Per panel: its inputs (attribute `inputs`: label -> what to POST) and
 # which one is on the panel now. Trigger-based, so state and attributes
 # are restored at boot — HomeKit builds the TVs from whatever list exists
-# when it starts, and must not see an empty list because led-visualsgen
+# when it starts, and must not see an empty list because the server
 # answered later than HA started.
 # Inputs are everything the panel can switch to without a flash write:
 #   - `Server` (the board's server slot, whatever loop is baked there);
@@ -118,9 +118,9 @@ input_text:
 #   - presets that are more than a slot: an fx/gif with knobs on a slot
 #     the panel has, or (s3 only, the m4 has no frame port) a stream or
 #     live script. Pinned to the other panel = not an input;
-#   - `Random mix` (s3 only: streams_ok), led-visualsgen's random mode —
+#   - `Random mix` (s3 only: streams_ok), the server's random mode —
 #     POST /scene {"random": true}; listed right after `Server`;
-#   - every led-visualsgen scene of this panel's model, as "<Name> scene"
+#   - every server scene of this panel's model, as "<Name> scene"
 #     (listed right after `Server`). Not "(Scene)": HomeKit names turn
 #     parentheses into hyphens.
 # Bakes (pattern, catalog) are never inputs: each one is a flash write.
@@ -496,7 +496,7 @@ script:
       - if: "{{ resp is not defined or resp.status not in [200, 202] }}"
         then:
           # `stop` is not templated; the HTTP status is in the script trace.
-          - stop: "led-visualsgen did not take the show (not 200/202, or unreachable)"
+          - stop: "the ledwall server did not take the show (not 200/202, or unreachable)"
             error: true
   ledwall_select_preset:
     alias: "LED wall — select an input"
@@ -532,7 +532,7 @@ script:
           entity_id: "sensor.ledwall_{{ panel }}_status"
       - if: "{{ resp is not defined or resp.status not in [200, 202] }}"
         then:
-          - stop: "led-visualsgen did not take the input (not 200/202, or unreachable)"
+          - stop: "the ledwall server did not take the input (not 200/202, or unreachable)"
             error: true
       - action: input_text.set_value
         target:
@@ -560,7 +560,7 @@ script:
           entity_id: "sensor.ledwall_{{ panel }}_status"
       - if: "{{ resp is not defined or resp.status not in [200, 202] }}"
         then:
-          - stop: "led-visualsgen did not take the power change (not 200/202, or unreachable)"
+          - stop: "the ledwall server did not take the power change (not 200/202, or unreachable)"
             error: true
 
 # state: unavailable when the server or the board is unreachable (HomeKit shows

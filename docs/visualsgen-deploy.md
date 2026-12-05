@@ -1,10 +1,10 @@
-# led-visualsgen: build, deployment, network
+# Server: build, deployment, network
 
 ## Release
 
 Nothing builds on a push. Test on this Mac until the change does what it
 should, merge it, then **tag**: the tag is what builds and publishes the
-image. A published version is never rebuilt, so `led-visualsgen:X.Y.Z` names
+image. A published version is never rebuilt, so `ledwall:X.Y.Z` names
 one set of bytes.
 
 ### 1. Test locally
@@ -22,8 +22,8 @@ talks to it if its `MATRIX_LED_SERVER` points here. To try the image itself
 (a qemu cross-build on Apple Silicon; the node is amd64):
 
 ```sh
-podman build --platform linux/amd64 -f visualsgen/Dockerfile -t led-visualsgen:dev .
-podman run --rm -p 8080:8080 led-visualsgen:dev
+podman build --platform linux/amd64 -f visualsgen/Dockerfile -t ledwall:dev .
+podman run --rm -p 8080:8080 ledwall:dev
 ```
 
 Every PR runs the same `pytest` and `pyflakes` (`.github/workflows/test.yml`)
@@ -33,13 +33,13 @@ on GitHub-hosted runners; pushes to `main` rerun it on the self-hosted
 ### 2. Cut the release
 
 1. Bump `__version__` in `ledwall/__init__.py`. That is the version the
-   server reports (`Server: led-visualsgen/X.Y.Z`). Do it in the PR that
+   server reports (`Server: ledwall/X.Y.Z`). Do it in the PR that
    ships, or in a one-line PR, and merge.
 2. Tag the merge commit and push the tag:
 
    ```sh
    git fetch origin
-   git tag -a v0.22.1 origin/main -m "led-visualsgen 0.22.1: <what changed>"
+   git tag -a v0.22.1 origin/main -m "ledwall 0.22.1: <what changed>"
    git push origin v0.22.1
    gh run watch "$(gh run list -w release -L1 --json databaseId -q '.[0].databaseId')"
    ```
@@ -49,10 +49,10 @@ on GitHub-hosted runners; pushes to `main` rerun it on the self-hosted
    - refuses a version already in the registry;
    - reruns the tests on the tagged commit;
    - builds the image natively on the `ledwall-build` runners (buildah);
-   - pushes `led-visualsgen:0.22.1` to the registry in the repository secret
+   - pushes `ledwall:0.22.1` to the registry in the repository secret
      `LEDWALL_PUSH_REGISTRY` and writes the digest to the run summary.
 4. Deploy: bump `version` and `appVersion` in
-   [`deploy/helm/led-visualsgen/Chart.yaml`](../deploy/helm/led-visualsgen/Chart.yaml)
+   [`deploy/helm/ledwall/Chart.yaml`](../deploy/helm/ledwall/Chart.yaml)
    in the same PR as `__version__`, or set `image.tag` in your own values.
 
 A release that fails **before** the push published nothing: fix it on `main`,
@@ -77,8 +77,8 @@ verification has to be off:
 
 ```sh
 podman build --platform linux/amd64 -f visualsgen/Dockerfile \
-  -t registry.example.home/led-visualsgen:0.22.1 .
-podman push --tls-verify=false registry.example.home/led-visualsgen:0.22.1
+  -t registry.example.home/ledwall:0.22.1 .
+podman push --tls-verify=false registry.example.home/ledwall:0.22.1
 ```
 
 Still tag the commit afterwards, so the version maps to a commit. The release
@@ -100,16 +100,16 @@ never in plain variables, which public run logs print unmasked.
 
 ## Deployment
 
-The Helm chart is [`deploy/helm/led-visualsgen/`](../deploy/helm/led-visualsgen/)
+The Helm chart is [`deploy/helm/ledwall/`](../deploy/helm/ledwall/)
 (Deployment, Service, PVC, optional Ingress); its README covers install and
 the settings that matter. The reference deployment adds, in its own values:
 
 - LAN: **`192.0.2.159:8080`**, a MetalLB VIP pinned with
   `service.loadBalancerIPs`. This is the boards' `MATRIX_LED_SERVER`, so it
   must never float.
-- In-cluster: `http://led-visualsgen.<namespace>.svc.cluster.local:8080`,
+- In-cluster: `http://ledwall.<namespace>.svc.cluster.local:8080`,
   which is what an agent or Home Assistant in the cluster calls.
-- Storage: the chart's claim `led-visualsgen-data` (100 Mi) at `/data`.
+- Storage: the chart's claim `ledwall-data` (100 Mi) at `/data`.
 - A network policy admitting TCP 8080 from the agent's namespace and from
   the LAN, with egress to DNS only (plus the boards, for streaming).
 
@@ -168,5 +168,5 @@ whatever source address the server actually sees:
 
 ```sh
 curl -s --interface 198.51.100.40 "http://192.0.2.159:8080/healthz?probe=mac" >/dev/null
-kubectl -n visuals logs deploy/led-visualsgen --since=60s | grep probe=mac
+kubectl -n ledwall logs deploy/ledwall --since=60s | grep probe=mac
 ```

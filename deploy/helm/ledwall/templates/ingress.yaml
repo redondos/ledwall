@@ -2,11 +2,10 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: led-visualsgen
+  name: {{ include "ledwall.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: led-visualsgen
-    app.kubernetes.io/part-of: ledwall
+    {{- include "ledwall.labels" . | nindent 4 }}
   {{- with .Values.ingress.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -28,7 +27,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: led-visualsgen
+                name: {{ include "ledwall.fullname" . }}
                 port:
                   number: {{ $.Values.service.port }}
     {{- end }}

@@ -14,7 +14,7 @@ of four places, none of them in this repository:
 "Production" below means the value the owner's deployment uses; it is set
 privately and never committed.
 
-## Server (led-visualsgen) environment
+## Server environment
 
 | Name | Meaning | Default | Production |
 |------|---------|---------|------------|

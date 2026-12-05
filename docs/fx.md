@@ -46,7 +46,7 @@ button press, and nothing is written to flash. Stream bytes still preempt
 it.
 
 From anywhere else — the web UI, hermes, a phone off the LAN — the same
-words ride the led-visualsgen stream (server 0.4.0, 2026-10-23):
+words ride the server's stream (server 0.4.0, 2026-10-23):
 
 ```sh
 curl -X POST http://192.0.2.159:8080/p/s3/ctl -d '{"cmd":"fx aurora"}'

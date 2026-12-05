@@ -1,4 +1,4 @@
-# Server (led-visualsgen)
+# Server
 
 How a visual travels from generation (hermes, the web UI, the API) through
 the library, the boards' flash and presets to an Apple Home input:
@@ -70,7 +70,7 @@ takes the others down:
 | **led-picker** | `hermes` ns, its own Deployment + ingress at `led.example.com` / `led.example.home` | `$VISUALS_API` (cluster DNS) | **`m4` only** — every GIF in its 16-entry catalog has a 64×32 logical screen, and `s3` answers those with `422` |
 | **hermes `led-display` skill** | inside the hermes agent | `$VISUALS_API` | either panel, `targets` resolved from the user's words |
 | **the built-in web UI** | served by this server at `/` | same origin, `visuals.example.com` / `visuals.example.home` | either panel, per-panel previews and uploads |
-| **Home Assistant `ledwall` package** | ns `home-assistant` (the gitops repo's `docs/services/home-assistant-ledwall.md`) | cluster DNS `led-visualsgen.visuals.svc.cluster.local:8080` | both panels as Apple Home TVs: power = `black` / last preset, inputs = presets each panel can play without a flash write; only `POST /p/<id>/show`, `GET /status`, `GET /presets` |
+| **Home Assistant `ledwall` package** | ns `home-assistant` (the gitops repo's `docs/services/home-assistant-ledwall.md`) | cluster DNS `ledwall.<namespace>.svc.cluster.local:8080` | both panels as Apple Home TVs: power = `black` / last preset, inputs = presets each panel can play without a flash write; only `POST /p/<id>/show`, `GET /status`, `GET /presets` |
 
 And the boards read at `http://192.0.2.159:8080/p/<geometry>/…` — the pinned
 VIP, never a hostname. They cannot answer a Cloudflare Access SSO challenge,
@@ -164,7 +164,7 @@ uv run visualsgen/server.py --port 8080 --data-dir ./data
 | `GET` | `/firmware`, `/firmware/<panel>/code.py` | **What the boards pull for themselves** (0.11.1). The file is `ledwall.firmware.strip_source` of the image's `boards/<board>/code.py`, with `ETag`, `X-Firmware-Adler32` and `X-Firmware-Bytes` over the bytes sent; `304` on `If-None-Match`. For the M4 (0.24.0) `code.py` is a loader and the program, `app.py`, travels inside it **precompiled**: the image build runs mpy-cross on the stripped source and `ledwall.firmware.m4_bundle` appends the `.mpy` as comment lines, which the loader writes to `/m4app.mpy` and imports — CircuitPython's compiler leaves a source import's heap in pieces too small for the gif decoder (`docs/device-maintenance.md`, "Heap layout"). An image without `m4app.mpy` carries no M4 firmware (`404`). `GET /firmware` lists each panel's `{file, bytes, etag, adler32}` and, for the M4, `mpy` and `mpy_bytes`. |
 
 ```sh
-S=http://192.0.2.159:8080     # in-cluster: http://led-visualsgen.visuals.svc.cluster.local:8080
+S=http://192.0.2.159:8080     # in-cluster: http://ledwall.<namespace>.svc.cluster.local:8080
 
 # One panel, by alias
 curl -X POST $S/pattern -d '{"targets":"the big screen","test":"particles"}'

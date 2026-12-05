@@ -1,5 +1,5 @@
-# Cuts a release: pushing tag vX.Y.Z builds the led-visualsgen image from that
-# commit and pushes it to the deployment's registry as led-visualsgen:X.Y.Z.
+# Cuts a release: pushing tag vX.Y.Z builds the server image from that
+# commit and pushes it to the deployment's registry as ledwall:X.Y.Z.
 # Nothing builds on a branch push; see docs/visualsgen-deploy.md "Release".
 #
 # The tag must equal `v` + ledwall.__version__ (the version the server
@@ -29,7 +29,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IMAGE: led-visualsgen
+  IMAGE: ledwall
 
 jobs:
   preflight:

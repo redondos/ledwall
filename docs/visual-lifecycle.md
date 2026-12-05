@@ -4,7 +4,7 @@ The path from "hermes, make a visual" (or the web UI, or a `curl`) to a
 picture on a panel and an input on its Apple Home TV. Each part is
 documented in detail elsewhere; this page is how they fit together.
 
-- Server API: [Server (led-visualsgen)](visualsgen.md#server-led-visualsgen)
+- Server API: [Server](visualsgen.md#server)
 - Flash rules: [Untethered mode](untethered-gifs.md#untethered-mode-gif-on-flash)
 - Home Assistant side (sensors, TVs, HomeKit rebuilds): the gitops repo
   `docs/services/home-assistant-ledwall.md`
@@ -14,7 +14,7 @@ documented in detail elsewhere; this page is how they fit together.
 sequenceDiagram
   actor Owner
   participant H as hermes (led-display skill)
-  participant V as led-visualsgen
+  participant V as ledwall server
   participant B as Board (M4 / S3)
   participant HA as Home Assistant
   participant AH as Apple Home
@@ -47,7 +47,7 @@ Hermes, the web UI (knob sheet, Slots tab) and the API all write the same
 stores.
 
 **One home per visual (0.22.0).** A visual made through the API lives on the
-server's PVC (`led-visualsgen-data`, `/data/fx`, `/data/live`,
+server's PVC (`ledwall-data`, `/data/fx`, `/data/live`,
 `/data/catalog`) and, for an effect, on the S3's flash. That is its only
 home: it never goes into this repo. The off-site copy is the cluster's
 backup (velero daily, 30 days; weekly, 90 days; mirrored to Backblaze B2).
@@ -232,7 +232,7 @@ server answers `200` once the board reports the change.
 Work down the chain; the first step that's wrong is the cause.
 
 ```bash
-S=http://127.0.0.1:18080   # kubectl port-forward -n visuals svc/led-visualsgen 18080:8080
+S=http://127.0.0.1:18080   # kubectl port-forward -n ledwall svc/ledwall 18080:8080
 curl -s $S/catalog/<id> | jq '{assets}'                     # both "m4" and "s3"?
 curl -s $S/presets | jq '.presets["<Name>"]'                # exists, right kind, right panel?
 curl -s $S/p/m4/gifs | jq '.slots[] | {name, on_board}'     # slot on the board? (or p/s3)
@@ -242,7 +242,7 @@ curl -s $S/p/s3/status | jq '{current, now: .now.key}'      # what the board say
 - Asset missing for a panel → re-upload the GIF at that geometry.
 - Preset missing or wrong → fix it in the web UI or with `PUT /presets`.
 - `on_board: false` → the board hasn't fetched it yet; see [Server
-  (led-visualsgen)](visualsgen.md#api), the `/p/<panel>/gifs` rows.
+](visualsgen.md#api), the `/p/<panel>/gifs` rows.
 - All right here but not in the Home app → the HA side; see the gitops repo
   `docs/services/home-assistant-ledwall.md` → "Adding, renaming or removing a
   preset".
