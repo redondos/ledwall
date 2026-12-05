@@ -7,6 +7,29 @@ and the boards' own firmware. Until 2026-10 this lived as `matrix-stream/`
 inside a scratch repo; the name survives in the boards' banner and in the
 `~/Chromatik/Scripts/matrix-stream` link, which Chromatik projects reference.
 
+<p align="center">
+  <img src="docs/screenshots/visuals/disco-ball.gif" width="128" alt="Disco Ball">
+  <img src="docs/screenshots/visuals/la-palma.gif" width="128" alt="La Palma">
+  <img src="docs/screenshots/visuals/desert-barracuda.gif" width="128" alt="Desert Barracuda">
+  <img src="docs/screenshots/visuals/circles.gif" width="128" alt="Circles">
+  <img src="docs/screenshots/visuals/summit-city.gif" width="128" alt="Summit City Lights">
+  <img src="docs/screenshots/visuals/meteor-shower.gif" width="128" alt="Meteor Shower">
+</p>
+<p align="center"><sub>Six of the catalog's visuals at the S3's 64×64, each pixel drawn as a 4×4 block.</sub></p>
+
+The visualsgen web UI, here run locally with no boards connected (hence
+"never connected"), with two catalog visuals uploaded to the panels:
+
+<p align="center">
+  <img src="docs/screenshots/home-1440x900-dark.png" width="49%" alt="Home: both panels, dark">
+  <img src="docs/screenshots/home-1440x900-light.png" width="49%" alt="Home: both panels, light">
+</p>
+<p align="center">
+  <img src="docs/screenshots/library-1440x900-dark.png" width="62%" alt="Install: the catalog for the S3">
+  <img src="docs/screenshots/home-390x844-dark.png" width="17%" alt="Home on a phone">
+  <img src="docs/screenshots/play-390x844-light.png" width="17%" alt="Play on a phone">
+</p>
+
 Drive the Adafruit Matrix Portal M4 (64×32 HUB75 matrix) from
 [Chromatik](https://chromatik.co) — or anything that speaks OPC — over **USB
 serial** instead of WiFi.
