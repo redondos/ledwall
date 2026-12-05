@@ -8,6 +8,6 @@ description: |
 home: https://github.com/redondos/ledwall
 sources:
   - https://github.com/redondos/ledwall
-version: 0.34.3
-appVersion: "0.34.3"
+version: 0.35.0
+appVersion: "0.35.0"
 type: application
